@@ -62,7 +62,7 @@ PIN_FAILS_FILE = os.path.join(RUN, "pin-fails")
 _pin_lock = threading.Lock()
 lock = threading.Lock()
 busy = {"what": ""}
-NAMES = {"ipk_from_url": "downloading an IPK", "ipk_install": "installing an IPK", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
+NAMES = {"self_update_install": "updating ATL WebOS", "send_log": "sending the log", "ipk_from_url": "downloading an IPK", "ipk_install": "installing an IPK", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
 
 
 def log(*a):
@@ -707,7 +707,7 @@ GENERAL = os.path.join(RUN, "general.conf")
 # towards it), before webOS restarts the TV. On by default, at 10 MB (the runtime's own level is 20 MB): low enough
 # that an app with a burst of memory (4K video) keeps running, still a margin before the TV restarts.
 MEMGUARD_MB = 10
-GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "off", "locale": "uk_UA", "autobackup": "off", "remote": "standard", "uilang": "uk"}
+GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "off", "locale": "uk_UA", "autobackup": "off", "remote": "standard", "uilang": "uk", "logsend": "off"}
 
 
 def read_general():
@@ -728,6 +728,8 @@ def read_general():
                 g["autobackup"] = line.strip().split("=",1)[1] or "off"
             if line.startswith("UILANG="):
                 g["uilang"] = "en" if line.strip().endswith("=en") else "uk"
+            if line.startswith("LOGSEND="):
+                g["logsend"] = "on" if line.strip().endswith("=1") else "off"
     except OSError:
         pass
     return g
@@ -749,10 +751,10 @@ def _general_text(g):
             "# app locale (General settings): launchers export it as LANG/LC_ALL and ATL_LOCALE\n"
             "LOCALE=%s\nENV_LANG=%s.UTF-8\nENV_LC_ALL=%s.UTF-8\nENV_ATL_LOCALE=%s\n"
             "# scheduled backup of all app data while the manager is alive: off|daily|weekly\n"
-            "AUTOBACKUP=%s\nREMOTE=%s\nENV_ATL_REMOTE_MAP=%s\n# manager page language: uk|en (owner choice, General settings / header)\nUILANG=%s\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
+            "AUTOBACKUP=%s\nREMOTE=%s\nENV_ATL_REMOTE_MAP=%s\n# manager page language: uk|en (owner choice, General settings / header)\nUILANG=%s\n# auto-send redacted crash log on crash (owner toggle, default off)\nLOGSEND=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
                               1 if g.get("pinmode", "off") == "on" else 0,
                               g.get("locale","uk_UA"), g.get("locale","uk_UA"), g.get("locale","uk_UA"),
-                              g.get("locale","uk_UA"), g.get("autobackup","off"), g.get("remote","standard"), g.get("remote","standard"), g.get("uilang","uk")))
+                              g.get("locale","uk_UA"), g.get("autobackup","off"), g.get("remote","standard"), g.get("remote","standard"), g.get("uilang","uk"), 1 if g.get("logsend","off") == "on" else 0))
 
 
 def write_general(g):
@@ -770,7 +772,7 @@ def write_general(g):
         return False
 
 
-def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autobackup=None, remote=None, uilang=None):
+def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autobackup=None, remote=None, uilang=None, logsend=None):
     g = read_general()
     if memguard in ("on", "off"):
         g["memguard"] = memguard
@@ -786,6 +788,8 @@ def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autoback
         g["autobackup"] = autobackup
     if uilang in ("uk", "en"):
         g["uilang"] = uilang
+    if logsend in ("on", "off"):
+        g["logsend"] = logsend
     if not write_general(g):
         return False, "cannot save the general settings"
     return True, "saved: applies the next time each app starts"
@@ -4380,6 +4384,240 @@ def update_install(cid):
     """Install catalog update over the existing app; manager install preserves run/ data."""
     return catalog_install(cid)
 
+
+# ---------------------------------------------------------------- self-update + send log
+# Owner request 2026-12-18: "update right on the TV, one tap" and "logs sent to Muse right away".
+# Self-update: the newest GitHub release of Sideb0t/WebOS-ATL (releases are prereleases, so the
+# list endpoint, not /latest) carries the manager IPK + a sha256 digest. The manager downloads it,
+# verifies size+digest+package id+version, then installs itself through the same
+# appInstallService/dev/install route it already uses for wrappers and user IPKs (Developer Mode
+# must be on). Limits, honestly: the check/download need the repo+releases readable without a
+# token (public); a private repo answers 404 and the page says so. During the install webOS may
+# kill/restart this manager process - the install itself is done by the TV service, and the page
+# reconnects to the new version. Nothing downloads or installs without the owner's tap+confirm.
+SELF_REPO = "Sideb0t/WebOS-ATL"
+SELF_API = "https://api.github.com/repos/%s/releases?per_page=5" % SELF_REPO
+_selfupd_cache = {"t": 0, "data": None, "checking": False}
+
+def manager_version():
+    try:
+        return json.load(open(os.path.join(D, "appinfo.json"))).get("version", "") or ""
+    except (OSError, ValueError):
+        return ""
+
+def parse_github_releases(data, current):
+    """Newest release with a manager IPK asset -> state dict (pure, testable)."""
+    for rel in data or []:
+        if rel.get("draft"):
+            continue
+        ver = str(rel.get("tag_name", "")).lstrip("v")
+        for a in rel.get("assets") or []:
+            name = a.get("name", "")
+            if name.endswith(".ipk") and "webosatl" in name:
+                digest = str(a.get("digest", ""))
+                return {"current": current, "latest": ver,
+                        "update": bool(ver and _ver_tuple(ver) > _ver_tuple(current)),
+                        "url": a.get("browser_download_url", ""), "size": a.get("size", 0),
+                        "sha256": digest[7:] if digest.startswith("sha256:") else "",
+                        "name": name, "page": rel.get("html_url", "")}
+    return {"current": current, "latest": "", "update": False, "error": "у релізах немає IPK"}
+
+def self_update_state(force=False):
+    now = time.time()
+    if not force and _selfupd_cache["data"] and now - _selfupd_cache["t"] < 6 * 3600:
+        return _selfupd_cache["data"]
+    if not force and not _selfupd_cache["data"]:
+        # first check runs in a thread so the page never waits on GitHub
+        if not _selfupd_cache["checking"]:
+            _selfupd_cache["checking"] = True
+            threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
+        return {"current": manager_version(), "latest": "", "update": False, "checking": True}
+    data = {"current": manager_version(), "latest": "", "update": False}
+    try:
+        req = urllib.request.Request(SELF_API, headers={"User-Agent": "webosatl-nr/1",
+                                                         "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            data = parse_github_releases(json.loads(r.read(2 << 20).decode("utf-8", "replace")),
+                                         manager_version())
+    except urllib.error.HTTPError as e:
+        data["error"] = ("GitHub відповів %d: репозиторій/релізи зараз не публічні, "
+                         "перевірка без токена неможлива" % e.code) if e.code in (403, 404) else "GitHub HTTP %d" % e.code
+    except Exception as e:
+        data["error"] = "немає зв'язку з GitHub: %s" % str(e)[:100]
+    _selfupd_cache.update(t=now, data=data, checking=False)
+    if data.get("update"):
+        status("Доступне оновлення ATL WebOS %s (у тебе %s): кнопка «Оновити» на сторінці менеджера"
+               % (data["latest"], data["current"]))
+    return data
+
+def self_update_install(confirm):
+    """One tap: download the release IPK, verify, install over ourselves via dev/install."""
+    if confirm is not True:
+        return False, "потрібне підтвердження оновлення"
+    st = self_update_state(force=True)
+    if not st.get("update") or not st.get("url"):
+        return False, st.get("error") or "оновлення немає: у тебе %s, остання %s" % (st.get("current"), st.get("latest") or "?")
+    os.makedirs(WORK, exist_ok=True)
+    tmp = os.path.join(WORK, "self-update.ipk")
+    status("качаю оновлення ATL WebOS %s (%.0f MB)" % (st["latest"], (st.get("size") or 0) / 1048576.0))
+    req = urllib.request.Request(st["url"], headers={"User-Agent": "webosatl-nr/1"})
+    h, n = hashlib.sha256(), 0
+    try:
+        with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
+            while True:
+                b = r.read(1 << 16)
+                if not b:
+                    break
+                n += len(b)
+                if n > MAX_IPK:
+                    return False, "IPK оновлення завеликий (ліміт %d MB)" % (MAX_IPK >> 20)
+                h.update(b); f.write(b)
+    except Exception as e:
+        return False, "оновлення не скачалося: %s" % str(e)[:140]
+    if st.get("size") and n != st["size"]:
+        return False, "розмір не збігається (%d != %d), встановлення скасовано" % (n, st["size"])
+    if st.get("sha256") and h.hexdigest() != st["sha256"]:
+        return False, "sha256 не збігається з релізом GitHub, встановлення скасовано"
+    try:
+        info = ipk_info(tmp)
+    except ValueError as e:
+        return False, str(e)
+    if info["id"] != MANAGER_ID or _ver_tuple(info["version"]) <= _ver_tuple(manager_version()):
+        return False, "це не оновлення менеджера (%s %s), встановлення скасовано" % (info["id"], info["version"])
+    ok, msg = _stage_ipk(tmp, "GitHub release " + SELF_REPO + " v" + st["latest"])
+    try:
+        os.remove(tmp)
+    except OSError:
+        pass
+    if not ok:
+        return False, msg
+    status("встановлюю оновлення ATL WebOS %s: менеджер може перезапуститися, сторінка повернеться сама" % st["latest"])
+    return ipk_install(staged_ipk()["sha256"])
+
+# Send log: a redacted crash log Muse can read. There is no token on the TV (embedding one would
+# hand it to anyone with the IPK), so a GitHub issue/gist cannot be created silently from here.
+# One tap therefore tries anonymous, expiring uploads first (litterbox 72 h, then dpaste 7 days)
+# and always also returns a prefilled GitHub issue link: one tap on the phone + Submit there, and
+# the issue is readable in the repo. The log is redacted (report.redact) before anything leaves
+# the TV, capped, and nothing is sent without the tap - except the explicit auto toggle below,
+# default OFF, which the owner must turn on in General settings.
+LOG_UPLOADERS = ("litterbox", "dpaste")
+
+def _multipart(fields, filename, data):
+    boundary = "atl" + secrets.token_hex(12)
+    out = io.BytesIO()
+    for k, v in fields.items():
+        out.write(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
+                   % (boundary, k, v)).encode())
+    out.write(("--%s\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"%s\"\r\n"
+               "Content-Type: text/plain\r\n\r\n" % (boundary, filename)).encode())
+    out.write(data)
+    out.write(("\r\n--%s--\r\n" % boundary).encode())
+    return out.getvalue(), "multipart/form-data; boundary=" + boundary
+
+def _upload_log_text(text, filename):
+    """Try the anonymous expiring uploaders; return (url, service) or (None, last error)."""
+    errors = []
+    for svc in LOG_UPLOADERS:
+        try:
+            if svc == "litterbox":
+                body, ctype = _multipart({"reqtype": "fileupload", "time": "72h"}, filename,
+                                         text.encode("utf-8", "replace"))
+                req = urllib.request.Request("https://litterbox.catbox.moe/resources/internals/api.php",
+                                             data=body, headers={"User-Agent": "webosatl-nr/1",
+                                                                 "Content-Type": ctype})
+            else:
+                body = urllib.parse.urlencode({"content": text, "syntax": "text",
+                                               "expiry_days": "7"}).encode()
+                req = urllib.request.Request("https://dpaste.com/api/v2/", data=body,
+                                             headers={"User-Agent": "webosatl-nr/1"})
+            with urllib.request.urlopen(req, timeout=30) as r:
+                got = r.read(4096).decode("utf-8", "replace").strip()
+            m = re.search(r"https://\S+", got)
+            if m:
+                return m.group(0).rstrip(").,"), svc
+            errors.append("%s: порожня відповідь" % svc)
+        except Exception as e:
+            errors.append("%s: %s" % (svc, str(e)[:80]))
+    return None, "; ".join(errors)
+
+def log_issue_url(code, title, text):
+    """Prefilled GitHub issue (truncated to fit a URL); the owner taps Submit on the phone."""
+    body = "Код логу: %s\nМенеджер: %s\n\n```\n%s\n```" % (code, manager_version(), text[:5500])
+    return ("https://github.com/%s/issues/new?title=%s&body=%s"
+            % (SELF_REPO, urllib.parse.quote("Лог з телевізора %s: %s" % (code, title)),
+               urllib.parse.quote(body)))
+
+def build_send_log(appid):
+    """(title, redacted text) for one app, or manager+all apps when appid is 'all'/empty."""
+    if appid and appid.startswith(PREFIX) and "/" not in appid and os.path.isdir(os.path.join(APPS, appid)):
+        title = next((a["title"] for a in installed() if a["id"] == appid), appid)
+        text = report.crash_log(title, appid, os.path.join(APPS, appid, "run"))
+    else:
+        title = "всі застосунки"
+        parts = ["ATL WebOS log (all apps)", "Manager: %s" % manager_version(),
+                 "Made: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), ""]
+        for a in installed():
+            parts.append(report.crash_log(a["title"], a["id"], os.path.join(APPS, a["id"], "run"), tail=80))
+            parts.append("\n" + "=" * 60 + "\n")
+        text = "\n".join(parts)
+    text, _n = report.redact(text)
+    return title, text[:120000]
+
+def send_log(appid):
+    """One tap «Надіслати лог»: redacted upload attempt + issue fallback + short code."""
+    title, text = build_send_log(appid)
+    code = "ATL-" + secrets.token_hex(3).upper()
+    text = "Код логу: %s\n%s" % (code, text)
+    url, svc_or_err = _upload_log_text(text, "atl-log-%s.txt" % code)
+    issue = log_issue_url(code, title, text)
+    rec = {"code": code, "url": url, "issue_url": issue, "app": title, "ts": int(time.time())}
+    try:
+        os.makedirs(RUN, exist_ok=True)
+        _publish(os.path.join(RUN, "logsend-last.json"), json.dumps(rec), 0o600)
+    except OSError:
+        pass
+    if url:
+        status("лог надіслано: код %s" % code)
+        return True, json.dumps(dict(rec, msg="Лог надіслано. Код: %s Посилання: %s (діє тимчасово, "
+                                              "надішли код Muse)" % (code, url)), ensure_ascii=False)
+    status("лог не завантажився (%s): код %s, є посилання на GitHub issue" % (svc_or_err[:80], code))
+    return True, json.dumps(dict(rec, msg="Автозавантаження не вдалося (%s). Код: %s — відкрий "
+                                          "посилання GitHub issue і натисни Submit, лог уже вписаний."
+                                          % (svc_or_err, code)), ensure_ascii=False)
+
+def auto_logsend_once(sender=send_log):
+    """Only when the owner turned the toggle ON (default off): send a crash log once per new
+    crashed run. Returns how many were sent."""
+    if read_general().get("logsend", "off") != "on":
+        return 0
+    stamp_path = os.path.join(RUN, "logsend-auto.json")
+    try:
+        seen = json.load(open(stamp_path))
+    except (OSError, ValueError):
+        seen = {}
+    sent = 0
+    for a in installed():
+        pairs = report.last_runs(os.path.join(APPS, a["id"], "run"), n=1)
+        if not pairs or not pairs[0][1]:
+            continue
+        end = pairs[0][1]
+        how = str(end.get("how", ""))
+        crashed = ("signal" in how or "crashed" in how or
+                   (isinstance(end.get("rc"), int) and end["rc"] not in (0,)))
+        key = "%s:%s" % (a["id"], end.get("t") or end.get("up") or "")
+        if crashed and seen.get(a["id"]) != key:
+            seen[a["id"]] = key
+            sender(a["id"])
+            sent += 1
+    if sent:
+        try:
+            _publish(stamp_path, json.dumps(seen), 0o600)
+        except OSError:
+            pass
+    return sent
+
+
 # In-app install bridge: an app that wants to install an APK (mod self-update, Aurora/F-Droid
 # installer intent) cannot install inside ATL. The runtime patch writes run/install.req
 # (key=value: action, data=file path or url, package) and the launcher watcher copies it to
@@ -4552,6 +4790,7 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
 <header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
+<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
 <div class=card><h2 data-uk="Додати застосунок" data-en="Add an app">Додати застосунок</h2>
 <div class=drop id=drop onclick="document.getElementById('file').click()"><b data-uk="Вибери застосунок або кинь сюди" data-en="Choose an app or drop it here">Вибери застосунок або кинь сюди</b>
 <small>APK, APKS, XAPK, APKM або бекап .ab &middot; 32-bit ARM</small></div>
@@ -4576,7 +4815,7 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <div class=more id=genbody></div><div class=msg id=gmsg></div></div>
 <div class=card><h2 data-uk="Встановлені застосунки" data-en="Installed apps">Встановлені застосунки</h2><div id=apps><div class=empty>Loading...</div></div>
 <div id=legacy></div>
-<div class=foot><span class=hint data-uk="Проблема із застосунком? Відтвори її і натисни звіт." data-en="Problem with an app? Make it happen, then tap Get report.">Проблема із застосунком? Відтвори її і натисни звіт.</span><a class="btn ghost" href="/api/report?id=all" data-uk="Звіт по всіх" data-en="Report for all apps">Звіт по всіх</a> <button class=bad onclick="rmAll()" data-uk="Видалити всі" data-en="Remove all apps">Видалити всі</button></div>
+<div class=foot><span class=hint data-uk="Проблема із застосунком? Відтвори її і натисни звіт." data-en="Problem with an app? Make it happen, then tap Get report.">Проблема із застосунком? Відтвори її і натисни звіт.</span><a class="btn ghost" href="/api/report?id=all" data-uk="Звіт по всіх" data-en="Report for all apps">Звіт по всіх</a> <button onclick="sendLog(\'all\')" data-uk="Надіслати лог" data-en="Send log">Надіслати лог</button> <button class=bad onclick="rmAll()" data-uk="Видалити всі" data-en="Remove all apps">Видалити всі</button></div>
 <div class=msg id=rmsg></div><div id=sumwrap hidden><div class=sumbar><span class=t id=sumtitle>Summary</span><span><button id=sumcopy onclick="copyBox()">Copy</button><button class=ghost onclick="$('sumwrap').hidden=true">Hide</button></span></div><textarea id=sumbox readonly></textarea></div></div>
 <div class=card><h2 data-uk="Сховище" data-en="Storage">Сховище</h2><div id=storage><div class=empty>Loading...</div></div><div class=msg id=smsg></div>
 <div class=hint>Use a FAT32, exFAT or NTFS stick, plugged in after the TV has started. Apps moved to it need it to start.</div></div>
@@ -4690,6 +4929,7 @@ function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'"
  const rm2=(v,t)=>'<button class="'+((g.remote||'standard')==v?'sel':'')+'" data-v='+v+' onclick="rset(this)">'+t+'</button>';
  const ab=(v,t)=>'<button class="'+((g.autobackup||'off')==v?'sel':'')+'" data-v='+v+' onclick="aset(this)">'+t+'</button>';
  const ui=(v,tx)=>'<button class="'+((g.uilang||'uk')==v?'sel':'')+'" onclick="setLang(\\''+v+'\\')">'+tx+'</button>';
+ const ls=(v,t)=>'<button class="'+((g.logsend||'off')==v?'sel':'')+'" data-v='+v+' onclick="lsset(this)">'+t+'</button>';
  return '<div class=row2><span class=lbl>'+(LANG=='uk'?'Мова інтерфейсу':'Interface language')+'</span><span class=seg>'+ui('uk','Українська')+ui('en','English')+'</span></div>'+
  '<div class=row2><span class=lbl>Мова застосунків</span><span class=seg>'+l('uk_UA','Українська')+l('en_US','English')+l('de_DE','Deutsch')+'</span></div>'+
  '<div class=hint>Локаль для застосунків (LANG/LC_ALL, ATL_LOCALE). Клавіатура телевізора лишається LG; українські літери вводить пульт або телефон, якщо застосунок їх приймає. Застосовується при наступному старті застосунку.</div>'+
@@ -4702,6 +4942,8 @@ function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'"
  '<div class=row2><span class=lbl>Developer mode</span><span class=seg>'+d('off','Off')+d('on','On')+'</span></div>'+
  '<div class=hint>Off (the default). On: the PIN session of this page gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'+
  '<div class=row2><span class=lbl>PIN code</span><span class=seg>'+p('off','Off')+p('on','On')+'</span></div>'+
+ '<div class=row2><span class=lbl>Авто-лог Muse</span><span class=seg>'+ls('off','Off')+ls('on','On')+'</span></div>'+
+ '<div class=hint>Off (за замовчуванням): лог надсилається тільки кнопкою «Надіслати лог». On: при збої застосунку очищений від секретів лог надсилається сам (тимчасове посилання, код у Активності). Нічого не надсилається без цього перемикача.</div>'+
  '<div class=hint>Off (the default): no PIN, the page opens at once. On: the page asks for the PIN from the TV screen; a correct PIN is remembered on this phone for 30 days. With PIN off — anyone on your home network who opens this address can install and remove apps, and with Developer mode on also use its endpoints. Only turn it off on a network you trust.</div>'}
 async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function dset(e){const j=await api('/api/general',JSON.stringify({devmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
@@ -4709,6 +4951,21 @@ async function lset(e){const j=await api('/api/general',JSON.stringify({locale:e
 async function rset(e){const j=await api('/api/general',JSON.stringify({remote:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function aset(e){const j=await api('/api/general',JSON.stringify({autobackup:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+async function lsset(e){const j=await api('/api/general',JSON.stringify({logsend:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+function selfUpdCard(u){const e=$('selfupd');if(!u){e.innerHTML='';return}
+ let h='<div class=row2><span class=lbl>'+(LANG=='uk'?'Версія':'Version')+'</span><span>'+esc(u.current||'?')+(u.latest?' &middot; '+(LANG=='uk'?'остання':'latest')+': '+esc(u.latest):'')+(u.checking?' &middot; '+(LANG=='uk'?'перевіряю...':'checking...'):'')+'</span></div>';
+ if(u.update)h+='<div class=msg ok>'+(LANG=='uk'?'Доступне оновлення':'Update available')+' '+esc(u.latest)+' ('+Math.round((u.size||0)/104857.6)/10+' MB)</div><div class=btns><button onclick="selfUpdInstall()">'+(LANG=='uk'?'Оновити одним тапом':'Update in one tap')+'</button></div><div class=hint>'+(LANG=='uk'?'Скачаю IPK з GitHub, перевірю sha256 і встановлю сам. Менеджер перезапуститься, сторінка повернеться. Потрібен увімкнений Developer Mode.':'Downloads the IPK from GitHub, verifies sha256, installs itself. The manager restarts and this page returns. Developer Mode must be on.')+'</div>';
+ else if(u.error)h+='<div class=hint>'+esc(u.error)+'</div>';
+ else if(u.latest)h+='<div class=hint>'+(LANG=='uk'?'Оновлення немає, у тебе остання версія.':'No update, you have the latest.')+'</div>';
+ h+='<div class=btns><button class=ghost onclick="selfUpdCheck()">'+(LANG=='uk'?'Перевірити оновлення':'Check for update')+'</button></div>';
+ e.innerHTML=h}
+async function selfUpdCheck(){const j=await api('/api/self-update-check','{}');try{selfUpdCard(JSON.parse(j.msg))}catch(e){}refresh()}
+function selfUpdInstall(){const warn=LANG=='uk'?'Оновити ATL WebOS зараз? Менеджер перезапуститься, застосунки і дані лишаться.':'Update ATL WebOS now? The manager restarts, apps and data stay.';
+ if(confirm(warn))run('/api/self-update-install',JSON.stringify({confirm:true}),null,t('working'))}
+async function sendLog(id){const m=$(id=='all'?'rmsg':'logmsg_'+id.replace(/\./g,'_'));if(m){m.textContent='Надсилаю лог...';m.className='msg'}
+ try{const j=await api('/api/send-log',JSON.stringify({id:id}));let r={};try{r=JSON.parse(j.msg)}catch(e){}
+  if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':'')+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">GitHub issue</a>':'')}}
+ catch(e){if(m){m.textContent=t('lost');m.className='msg err'}}refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
  '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; APK '+a.mb+' MB'+(a.sizes?' &middot; '+t('data')+' '+a.sizes.data_mb+' MB &middot; '+t('cachew')+' '+a.sizes.cache_mb+' MB':'')+'</div></div>'+
@@ -4729,7 +4986,7 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
  (a.gdeps&&a.gdeps.length?'<div class=hint>Google: '+a.gdeps.map(g=>esc(g.name)+' — '+esc(g.note_ua)).join('; ')+'</div>':'')+
  '<div class=btns><a class=btn href="/api/dev/backup?id='+a.id+'">Backup</a><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
- '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
+ '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button><button onclick="sendLog(\\''+a.id+'\\')">Надіслати лог</button></div><div class=msg id="logmsg_'+a.id.replace(/\\./g,'_')+'"></div></div></div>'}
 function catInstall(id,t){run('/api/catalog',JSON.stringify({id:id}),null,'Встановлюю '+t+'...')}
 function cacheClear(id,t){if(confirm('Очистити кеш '+t+'? Дані і налаштування лишаться.'))run('/api/cache-clear',JSON.stringify({id:id}),null,'Чищу кеш...')}
 function updInstall(id,t){run('/api/update',JSON.stringify({id:id}),null,'Оновлюю '+t+' зі збереженням даних...')}
@@ -4744,7 +5001,7 @@ function pendingCard(items){const card=$('pendcard');if(!items||!items.length){c
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>'+t('cantreach')+'</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);alfaCard(s.alfabox);
+ $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);alfaCard(s.alfabox);selfUpdCard(s.self_update);
  if(s.general&&s.general.uilang&&s.general.uilang!=LANG){LANG=s.general.uilang;applyLang();last='';lastGen=''}
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
@@ -4892,7 +5149,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
-                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):
@@ -4973,6 +5230,13 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = work(confirm_install, str(body.get("file", "")))
             elif path.path == "/api/install-dismiss":
                 ok, msg = dismiss_install(str(body.get("file", "")))
+            elif path.path == "/api/self-update-check":
+                st = self_update_state(force=True)
+                ok, msg = True, json.dumps(st, ensure_ascii=False)
+            elif path.path == "/api/self-update-install":
+                ok, msg = work(self_update_install, body.get("confirm") is True)
+            elif path.path == "/api/send-log":
+                ok, msg = work(send_log, str(body.get("id", "all")))
             elif path.path == "/api/alfabox-install":
                 ok, msg = work(alfabox_install, body.get("confirm") is True)
             elif path.path == "/api/ipk-url":
@@ -5005,7 +5269,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                   body.get("locale") if body.get("locale") in ("uk_UA", "en_US", "de_DE", "ru_RU") else None,
                                   body.get("autobackup") if body.get("autobackup") in ("off", "daily", "weekly") else None,
                                   body.get("remote") if body.get("remote") in ("standard", "media", "game") else None,
-                                  uilang=body.get("uilang") if body.get("uilang") in ("uk", "en") else None)
+                                  uilang=body.get("uilang") if body.get("uilang") in ("uk", "en") else None,
+                                  logsend=body.get("logsend") if body.get("logsend") in ("on", "off") else None)
             elif path.path == "/api/settings" and "startup" in body:
                 ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
@@ -5130,6 +5395,15 @@ def main():
                 log("autobackup:", repr(e))
             time.sleep(3600)
     threading.Thread(target=_autobackup_loop, daemon=True).start()
+    def _logsend_loop():
+        while True:
+            try:
+                auto_logsend_once()
+            except Exception as e:
+                log("auto logsend:", repr(e))
+            time.sleep(300)
+    threading.Thread(target=_logsend_loop, daemon=True).start()
+    threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     log("listening on", PORT)

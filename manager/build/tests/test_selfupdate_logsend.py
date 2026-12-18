@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""Self-update from GitHub releases + one-tap send-log (redacted, opt-in auto default off)."""
+import json, os, sys, tempfile, urllib.parse
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "manager"))
+import nrmgr
+
+fails = []
+def check(name, cond):
+    print(("ok  " if cond else "FAIL"), name)
+    if not cond: fails.append(name)
+
+tmp = tempfile.mkdtemp()
+nrmgr.APPS = os.path.join(tmp, "apps"); nrmgr.RUN = os.path.join(tmp, "run")
+nrmgr.WORK = os.path.join(tmp, "work"); nrmgr.GENERAL = os.path.join(nrmgr.RUN, "general.conf")
+os.makedirs(nrmgr.APPS); os.makedirs(nrmgr.RUN); os.makedirs(nrmgr.WORK)
+
+# --- release parsing: prereleases, digest, newest first
+rel = [{"tag_name": "v0.2.249", "draft": False, "prerelease": True,
+        "html_url": "https://github.com/Sideb0t/WebOS-ATL/releases/tag/v0.2.249",
+        "assets": [{"name": "io.github.sarahahzub.webosatl.manifest.json", "size": 661},
+                   {"name": "io.github.sarahahzub.webosatl_0.2.249_arm.ipk", "size": 114000000,
+                    "digest": "sha256:" + "a" * 64,
+                    "browser_download_url": "https://example.invalid/x.ipk"}]}]
+st = nrmgr.parse_github_releases(rel, "0.2.248")
+check("update detected", st["update"] and st["latest"] == "0.2.249")
+check("digest parsed", st["sha256"] == "a" * 64 and st["size"] == 114000000)
+check("same version no update", not nrmgr.parse_github_releases(rel, "0.2.249")["update"])
+check("no ipk asset", nrmgr.parse_github_releases([{"tag_name": "v9", "assets": []}], "0.2.248").get("error"))
+check("install needs confirm", nrmgr.self_update_install(False)[0] is False)
+
+# --- log text: redaction + issue fallback
+appid = nrmgr.PREFIX + "demo"
+os.makedirs(os.path.join(nrmgr.APPS, appid, "run"))
+open(os.path.join(nrmgr.APPS, appid, "run", "app.log"), "w").write(
+    "start token=supersecretvalue123 mail me@example.com ip 192.168.1.50\ncrash signal 6\n")
+nrmgr.installed = lambda: [{"id": appid, "title": "Demo"}]
+title, text = nrmgr.build_send_log(appid)
+check("log redacted", "supersecretvalue123" not in text and "me@example.com" not in text
+      and "192.168.1.50" not in text)
+url = nrmgr.log_issue_url("ATL-ABC123", title, text * 50)
+q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+check("issue url prefilled+truncated", "ATL-ABC123" in q["title"][0] and len(url) < 9000)
+
+# --- send_log: upload success and failure both return code+issue
+nrmgr._upload_log_text = lambda text, fn: ("https://litter.catbox.moe/abc.txt", "litterbox")
+ok, msg = nrmgr.send_log(appid)
+r = json.loads(msg)
+check("send ok code+url", ok and r["code"].startswith("ATL-") and r["url"].endswith("abc.txt")
+      and "issues/new" in r["issue_url"])
+nrmgr._upload_log_text = lambda text, fn: (None, "litterbox: down")
+ok, msg = nrmgr.send_log(appid)
+r = json.loads(msg)
+check("send fallback issue", ok and r["url"] is None and "Submit" in r["msg"])
+
+# --- auto toggle default off; on -> sends once per crashed run
+check("logsend default off", nrmgr.read_general()["logsend"] == "off")
+sent = []
+check("auto off sends nothing", nrmgr.auto_logsend_once(sender=lambda i: sent.append(i)) == 0 and not sent)
+nrmgr.set_general(logsend="on")
+check("logsend persists", nrmgr.read_general()["logsend"] == "on")
+open(os.path.join(nrmgr.APPS, appid, "run", "runs.log"), "w").write(
+    json.dumps({"ev": "start", "t": 100, "up": 10}) + "\n" +
+    json.dumps({"ev": "end", "t": 102, "up": 12, "how": "crashed (signal 6 SIGABRT)", "rc": -6}) + "\n")
+n = nrmgr.auto_logsend_once(sender=lambda i: sent.append(i))
+check("auto on sends crash once", n == 1 and sent == [appid])
+check("auto does not resend", nrmgr.auto_logsend_once(sender=lambda i: sent.append(i)) == 0)
+nrmgr.set_general(logsend="off")
+
+# --- UI wiring present
+page = nrmgr.PAGE
+for needle in ("selfupd", "Оновити одним тапом", "Надіслати лог", "Авто-лог Muse",
+               "/api/self-update-install", "/api/send-log"):
+    check("page has " + needle, needle in page)
+
+print("FAILURES", fails) if fails else print("ALL OK")
+sys.exit(1 if fails else 0)
