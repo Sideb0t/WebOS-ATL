@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vitalii <vitalii@localhost>
+Date: Fri, 18 Dec 2026 23:22:00 +0100
+Subject: [PATCH] tv32: every installed peer player visible, HLS/DASH types match
+ video players, peer list re-read when it changes
+
+HD VideoBox on the TV saw MPV but not Just Player, and a player installed while
+the caller was already running never appeared. Two causes: (1) a stream intent
+typed application/vnd.apple.mpegurl (HLS) or application/dash+xml matched only
+filters naming that exact type (MPV does, Just Player declares video/*), so the
+chooser hid every plain video/* player; streaming types are video for player
+discovery. (2) ATL_PEER_APPS was read once per process, so peer apps installed
+after the caller started stayed invisible until restart; re-read when the list
+file's mtime changes. Peer visibility itself (zz95130) already ignores the
+caller's <queries>: every owner-installed peer is visible.
+---
+ src/api-impl/android/atl/ATLLoadedAppManager.java | 20 ++++++++++++++------
+ src/api-impl/android/content/IntentFilter.java    | 19 +++++++++++++++++++
+ 2 files changed, 38 insertions(+), 6 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -313,17 +313,25 @@ public final class ATLLoadedAppManager {
+ 	/* the other apps installed on this device when each app has its
+ 	 * own data dir (webOS no-root: one wrapper app per APK). The launcher script
+ 	 * writes the list (one "<package>\t<apk path>" line per app) and names it in
+-	 * ATL_PEER_APPS. Read once per process. */
++	 * ATL_PEER_APPS. Re-read when the file changes: a player installed while the
++	 * caller (HD VideoBox) is already running must appear in its external-player
++	 * list without restarting the caller (2026-12-18). */
+ 	private static HashMap<String, File> peer_apks;
++	private static long peer_apks_mtime = -1;
+ 
+ 	private static HashMap<String, File> peerApks() {
+ 		synchronized (load_lock) {
+-			if (peer_apks != null)
+-				return peer_apks;
+-			peer_apks = new HashMap<>();
+ 			String list = System.getenv("ATL_PEER_APPS");
+-			if (list == null || list.isEmpty())
++			if (list == null || list.isEmpty()) {
++				if (peer_apks == null)
++					peer_apks = new HashMap<>();
+ 				return peer_apks;
++			}
++			long mtime = new File(list).lastModified();
++			if (peer_apks != null && mtime == peer_apks_mtime)
++				return peer_apks;
++			peer_apks_mtime = mtime;
++			peer_apks = new HashMap<>();
+ 			try (java.io.BufferedReader r = new java.io.BufferedReader(new java.io.FileReader(list))) {
+ 				String line;
+ 				while ((line = r.readLine()) != null) {
+diff --git a/src/api-impl/android/content/IntentFilter.java b/src/api-impl/android/content/IntentFilter.java
+--- a/src/api-impl/android/content/IntentFilter.java
++++ b/src/api-impl/android/content/IntentFilter.java
+@@ -124,14 +124,33 @@ public class IntentFilter {
+ 	/** @hide wildcard-aware MIME match: "video/*" matches "video/mp4" and vice versa */
+ 	public boolean atlMatchesType(String type) {
+ 		if (dataTypes.isEmpty())
+ 			return true;
+ 		if (type == null)
+ 			return false;
+ 		type = type.toLowerCase();
+ 		int semi = type.indexOf(';');
+ 		if (semi >= 0)
+ 			type = type.substring(0, semi).trim();
++		/* streaming manifests are video for player discovery: an HLS intent typed
++		 * application/vnd.apple.mpegurl matched only filters naming that exact type
++		 * (MPV does, Just Player declares video/*), so HD VideoBox's chooser hid
++		 * every plain video/* player for a stream (2026-12-18). Same for DASH and
++		 * Smooth Streaming; and a video/* query matches a filter that only names
++		 * a streaming type. */
++		boolean typeIsStream = type.equals("application/vnd.apple.mpegurl")
++		    || type.equals("application/x-mpegurl") || type.equals("application/mpegurl")
++		    || type.equals("application/dash+xml")
++		    || type.equals("application/vnd.ms-sstr+xml");
++		if (typeIsStream && (dataTypes.contains("video/*") || dataTypes.contains("*/*")))
++			return true;
++		if (type.equals("video/*")) {
++			for (String t : dataTypes) {
++				if (t.equals("application/vnd.apple.mpegurl") || t.equals("application/x-mpegurl")
++				    || t.equals("application/mpegurl") || t.equals("application/dash+xml")
++				    || t.equals("application/vnd.ms-sstr+xml"))
++					return true;
++			}
++		}
+ 		for (String t : dataTypes) {
+ 			if (t.equals("*/*") || type.equals("*/*") || t.equals(type))
+ 				return true;
+-- 
+2.43.0

@@ -43,7 +43,12 @@ def visible(caller, target):
     return target["package"] in {a["package"] for a in APPS}
 
 
+STREAM = {"application/vnd.apple.mpegurl", "application/x-mpegurl", "application/dash+xml"}
 def mime_match(filter_mime, want):
+    if want in STREAM and ("video/*" in filter_mime or "*/*" in filter_mime):
+        return True
+    if want == "video/*" and STREAM & set(filter_mime):
+        return True
     for t in filter_mime:
         if t == "*/*" or t == want:
             return True
@@ -70,6 +75,10 @@ def query_view_video(caller_pkg):
 
 
 players = query_view_video("dkc.video.hdbox")
+# HLS stream intent: Just Player (video/* only) must be visible, not only MPV (names mpegurl)
+check("HLS type matches video/* player (Just Player)", mime_match(["video/*"], "application/vnd.apple.mpegurl"))
+check("DASH type matches video/* player", mime_match(["video/*"], "application/dash+xml"))
+check("video/* query matches HLS-only filter", mime_match(["application/vnd.apple.mpegurl"], "video/*"))
 check("HD VideoBox sees Just Player", any(p[0] == "com.brouken.player" for p in players))
 check("HD VideoBox sees VLC", any(p[0] == "org.videolan.vlc" for p in players))
 check("players carry labels", all(p[2] for p in players))
@@ -136,15 +145,57 @@ check("registry refreshed right after install", src.count("write_installed_regis
 check("pending web request labelled on page", "Сторінка оновлення" in src)
 
 vlc = next(c for c in nrmgr.CATALOG if c["id"] == "vlc")
-check("VLC catalog url is official armeabi-v7a",
+check("VLC catalog url is official armeabi-v7a .apk",
       vlc["url"] == "https://artifacts.videolan.org/vlc-android/release/VLC-Android-3.7.2-armeabi-v7a.apk")
-def boom(req, timeout=0):
-    raise nrmgr.urllib.error.HTTPError(req.full_url, 404, "Not Found", None, None)
-import tempfile
+check("VLC fallback mirror is official download.videolan.org .apk",
+      vlc.get("mirrors") == ["https://download.videolan.org/pub/videolan/vlc-android/3.7.2/VLC-Android-3.7.2-armeabi-v7a.apk"])
+# audit every catalog URL + mirror: https and path ends .apk (2026-12-18 TV bug looked like
+# a missing .apk because errors truncated the URL at 80 chars)
+import urllib.parse as _up
+for c in nrmgr.CATALOG:
+    for u in [c["url"]] + c.get("mirrors", []):
+        check("catalog %s url ends .apk: %s" % (c["id"], _up.urlparse(u).netloc),
+              u.startswith("https://") and _up.urlparse(u).path.endswith(".apk"))
+check("url label keeps full .apk name", nrmgr._url_label(vlc["url"]).startswith("VLC-Android-3.7.2-armeabi-v7a.apk"))
+
+# DNS failure: retries, then fallback mirror; Ukrainian error naming DNS + host
+import socket, tempfile
 nrmgr.WORK = tempfile.mkdtemp()
-nrmgr.urllib.request.urlopen = boom
-ok, msg = real_from_url(vlc["url"])
-check("download HTTP error is Ukrainian with reason", not ok and "HTTP 404" in msg and "сервер" in msg)
+nrmgr.time.sleep = lambda *_: None
+calls = []
+def dns_boom(url, tmp, max_bytes, label, expect_size=0):
+    calls.append(url)
+    raise ValueError("телевізор не зміг знайти сервер %s (DNS: тимчасова помилка) для %s"
+                     % (_up.urlparse(url).netloc, label))
+real_dl = nrmgr._download_file
+nrmgr._download_file = dns_boom
+ok, msg = real_from_url(vlc["url"], vlc["mirrors"], "VLC APK")
+check("DNS failure tries primary then mirror", calls == [vlc["url"]] + vlc["mirrors"])
+check("DNS error Ukrainian with both hosts", not ok and "DNS" in msg
+      and "artifacts.videolan.org" in msg and "download.videolan.org" in msg)
+# shared downloader itself retries DNS 4 times and raises the Ukrainian DNS error
+attempts = []
+class BoomOpener:
+    def open(self, req, timeout=0):
+        attempts.append(req.full_url)
+        raise nrmgr.urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
+nrmgr.urllib.request.build_opener = lambda *a, **k: BoomOpener()
+try:
+    real_dl(vlc["url"], os.path.join(nrmgr.WORK, "x.apk"), nrmgr.MAX_APK, "VLC APK")
+    dns_msg = ""
+except ValueError as e:
+    dns_msg = str(e)
+check("downloader retries DNS 4x", len(attempts) == 4)
+check("downloader DNS error Ukrainian", "DNS" in dns_msg and "artifacts.videolan.org" in dns_msg)
+
+# launch bridge: registry appid, not $PRE$PKG; failure surfaces log + toast
+check("launch target from registry", 'installed-apps.json' in src and 'TARGET=$BASE' in src)
+check("launch failure logged + toast", "launch peer FAILED" in src and "не відкрився" in src)
+check("old broken PRE$PKG launch gone", 'launch-$PRE$PKG' not in src and '"id\":\"$PRE$PKG\"' not in src)
+p31 = read("runtime-build", "patchset", "atl",
+           "zz95131-tv32-all-peer-players-visible-hls-mime-peer-list-reread.patch")
+check("HLS mime patch", "application/vnd.apple.mpegurl" in p31 and "typeIsStream" in p31)
+check("peer list re-read on mtime", "peer_apks_mtime" in p31)
 
 print("FAILURES:", fails)
 sys.exit(1 if fails else 0)
