@@ -62,7 +62,7 @@ PIN_FAILS_FILE = os.path.join(RUN, "pin-fails")
 _pin_lock = threading.Lock()
 lock = threading.Lock()
 busy = {"what": ""}
-NAMES = {"from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
+NAMES = {"ipk_from_url": "downloading an IPK", "ipk_install": "installing an IPK", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
 
 
 def log(*a):
@@ -707,7 +707,7 @@ GENERAL = os.path.join(RUN, "general.conf")
 # towards it), before webOS restarts the TV. On by default, at 10 MB (the runtime's own level is 20 MB): low enough
 # that an app with a burst of memory (4K video) keeps running, still a margin before the TV restarts.
 MEMGUARD_MB = 10
-GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "off", "locale": "uk_UA", "autobackup": "off", "remote": "standard"}
+GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "off", "locale": "uk_UA", "autobackup": "off", "remote": "standard", "uilang": "uk"}
 
 
 def read_general():
@@ -726,6 +726,8 @@ def read_general():
                 g["remote"] = line.strip().split("=",1)[1] or "standard"
             if line.startswith("AUTOBACKUP="):
                 g["autobackup"] = line.strip().split("=",1)[1] or "off"
+            if line.startswith("UILANG="):
+                g["uilang"] = "en" if line.strip().endswith("=en") else "uk"
     except OSError:
         pass
     return g
@@ -747,10 +749,10 @@ def _general_text(g):
             "# app locale (General settings): launchers export it as LANG/LC_ALL and ATL_LOCALE\n"
             "LOCALE=%s\nENV_LANG=%s.UTF-8\nENV_LC_ALL=%s.UTF-8\nENV_ATL_LOCALE=%s\n"
             "# scheduled backup of all app data while the manager is alive: off|daily|weekly\n"
-            "AUTOBACKUP=%s\nREMOTE=%s\nENV_ATL_REMOTE_MAP=%s\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
+            "AUTOBACKUP=%s\nREMOTE=%s\nENV_ATL_REMOTE_MAP=%s\n# manager page language: uk|en (owner choice, General settings / header)\nUILANG=%s\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
                               1 if g.get("pinmode", "off") == "on" else 0,
                               g.get("locale","uk_UA"), g.get("locale","uk_UA"), g.get("locale","uk_UA"),
-                              g.get("locale","uk_UA"), g.get("autobackup","off"), g.get("remote","standard"), g.get("remote","standard")))
+                              g.get("locale","uk_UA"), g.get("autobackup","off"), g.get("remote","standard"), g.get("remote","standard"), g.get("uilang","uk")))
 
 
 def write_general(g):
@@ -768,7 +770,7 @@ def write_general(g):
         return False
 
 
-def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autobackup=None, remote=None):
+def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autobackup=None, remote=None, uilang=None):
     g = read_general()
     if memguard in ("on", "off"):
         g["memguard"] = memguard
@@ -782,6 +784,8 @@ def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autoback
         g["remote"] = remote
     if autobackup in ("off", "daily", "weekly"):
         g["autobackup"] = autobackup
+    if uilang in ("uk", "en"):
+        g["uilang"] = uilang
     if not write_general(g):
         return False, "cannot save the general settings"
     return True, "saved: applies the next time each app starts"
@@ -3907,6 +3911,209 @@ def from_upload(path, name):
             pass
 
 
+# ------------------------------------------------------------------ webOS IPK install
+# The manager already installs its Android wrappers and the cleanup helper through
+# com.webos.appInstallService/dev/install via luna-send-pub from its sandbox (install_apk,
+# _cleanup_helper_sync), so a user IPK takes the same route. It only works while Developer
+# Mode is on on the TV; the service refusal text is logged and shown, never hidden.
+MAX_IPK = 400 << 20
+IPK_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,127}$")
+
+def _ar_members(path):
+    """[(name, offset, size)] of an ar archive (the IPK container), or raise ValueError."""
+    out = []
+    with open(path, "rb") as f:
+        if f.read(8) != b"!<arch>\n":
+            raise ValueError("не IPK: немає ar-заголовка")
+        while True:
+            h = f.read(60)
+            if len(h) < 60:
+                break
+            try:
+                size = int(h[48:58].decode("ascii", "replace").strip() or 0)
+            except ValueError:
+                raise ValueError("не IPK: битий ar-заголовок")
+            out.append((h[0:16].decode("ascii", "replace").strip().rstrip("/"), f.tell(), size))
+            f.seek(size + (size % 2), 1)
+    return out
+
+def ipk_info(path):
+    """{id, version, title, arch, description} from an IPK control.tar.gz (+ appinfo.json
+    title from data.tar.gz when cheaply readable). Raises ValueError with a Ukrainian reason."""
+    members = _ar_members(path)
+    names = [m[0] for m in members]
+    if "debian-binary" not in names or not any(n.startswith("control.tar") for n in names) \
+            or not any(n.startswith("data.tar") for n in names):
+        raise ValueError("не IPK: немає debian-binary/control/data")
+    info = {}
+    with open(path, "rb") as f:
+        for name, off, size in members:
+            if name.startswith("control.tar"):
+                f.seek(off)
+                raw = f.read(min(size, 4 << 20))
+                try:
+                    t = tarfile.open(fileobj=io.BytesIO(raw), mode="r:*")
+                    ctl = None
+                    for m in t.getmembers():
+                        if os.path.basename(m.name) == "control":
+                            ctl = t.extractfile(m).read().decode("utf-8", "replace")
+                    if ctl is None:
+                        raise ValueError("не IPK: у control.tar немає control")
+                except (tarfile.TarError, EOFError, OSError) as e:
+                    raise ValueError("не IPK: control не читається (%s)" % e)
+                for line in ctl.splitlines():
+                    if ":" in line and not line.startswith((" ", "\t")):
+                        k, v = line.split(":", 1)
+                        info[k.strip().lower()] = v.strip()
+                break
+    pkg, ver = info.get("package", ""), info.get("version", "")
+    if not IPK_ID_RE.match(pkg):
+        raise ValueError("не IPK: поганий Package у control (%r)" % pkg[:60])
+    if not ver or len(ver) > 64:
+        raise ValueError("не IPK: немає Version у control")
+    title = pkg
+    # appinfo.json title from the data tar (streamed, stops at the first appinfo.json)
+    try:
+        with open(path, "rb") as f:
+            for name, off, size in members:
+                if name.startswith("data.tar"):
+                    f.seek(off)
+                    raw = f.read(size)
+                    t = tarfile.open(fileobj=io.BytesIO(raw), mode="r:*")
+                    for m in t:
+                        if m.name.endswith("/appinfo.json") and m.size < 65536:
+                            aj = json.loads(t.extractfile(m).read().decode("utf-8", "replace"))
+                            if aj.get("id") == pkg and aj.get("title"):
+                                title = str(aj["title"])[:80]
+                            break
+                    break
+    except Exception:
+        pass
+    return {"id": pkg, "version": ver, "title": title,
+            "arch": info.get("architecture", ""), "description": info.get("description", "")[:200]}
+
+def _staged_ipk_path():
+    return os.path.join(WORK, "staged.ipk")
+
+def _staged_ipk_meta_path():
+    return os.path.join(WORK, "staged-ipk.json")
+
+def staged_ipk():
+    try:
+        meta = json.load(open(_staged_ipk_meta_path()))
+        if os.path.isfile(_staged_ipk_path()):
+            return meta
+    except (OSError, ValueError):
+        pass
+    return None
+
+def _stage_ipk(path, source):
+    """Validate + park an IPK for the confirmation card. Returns (ok, Ukrainian msg)."""
+    try:
+        size = os.path.getsize(path)
+    except OSError as e:
+        return False, "файл не читається: %s" % e
+    if size <= 0 or size > MAX_IPK:
+        return False, "IPK завеликий або порожній (ліміт %d MB)" % (MAX_IPK >> 20)
+    try:
+        info = ipk_info(path)
+    except ValueError as e:
+        return False, str(e)
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    os.makedirs(WORK, exist_ok=True)
+    if os.path.abspath(path) != os.path.abspath(_staged_ipk_path()):
+        shutil.copyfile(path, _staged_ipk_path())
+    os.chmod(_staged_ipk_path(), 0o644)
+    os.chmod(WORK, 0o755)
+    meta = dict(info, size=size, sha256=h.hexdigest(), source=source[:200], ts=int(time.time()),
+                installed_version=app_version(info["id"]))
+    with open(_staged_ipk_meta_path(), "w") as f:
+        json.dump(meta, f)
+    status("IPK готовий до підтвердження: %s %s" % (info["title"], info["version"]))
+    return True, ("IPK %s (%s) версія %s, %.1f MB — підтвердь встановлення нижче"
+                  % (info["title"], info["id"], info["version"], size / 1048576.0))
+
+def ipk_from_upload(path, name):
+    try:
+        return _stage_ipk(path, "файл з телефона: " + name)
+    finally:
+        try:
+            if os.path.abspath(path) != os.path.abspath(_staged_ipk_path()):
+                os.remove(path)
+        except OSError:
+            pass
+
+def ipk_from_url(url):
+    if not re.match(r"^https?://", url or ""):
+        return False, "потрібне посилання http(s):// на .ipk"
+    os.makedirs(WORK, exist_ok=True)
+    tmp = os.path.join(WORK, "dl.ipk")
+    status("качаю IPK %s" % url[:80])
+    req = urllib.request.Request(url, headers={"User-Agent": "webosatl-nr/1"})
+    n = 0
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            while True:
+                b = r.read(1 << 16)
+                if not b:
+                    break
+                n += len(b)
+                if n > MAX_IPK:
+                    return False, "IPK завеликий (ліміт %d MB)" % (MAX_IPK >> 20)
+                f.write(b)
+    except Exception as e:
+        return False, "не скачався IPK: %s" % e
+    try:
+        return _stage_ipk(tmp, url)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+def ipk_dismiss():
+    for p in (_staged_ipk_path(), _staged_ipk_meta_path()):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
+    return True, "IPK скасовано, файл видалено з телевізора"
+
+def ipk_install(sha256):
+    """Confirmed install of the staged IPK through dev/install (data preserved on update)."""
+    meta = staged_ipk()
+    if not meta:
+        return False, "немає IPK, готового до встановлення — спочатку файл або посилання"
+    if sha256 and sha256 != meta.get("sha256"):
+        return False, "sha256 не збігається з показаним — встановлення скасовано"
+    appid, ver = meta["id"], meta["version"]
+    status("встановлюю IPK %s %s" % (meta["title"], ver))
+    fin = lambda t: re.search(r'"state"\s*:\s*"(installed|install failed|failed|.*fail.*)"', t) or '"errorText"' in t
+    out = lunapub_until("luna://com.webos.appInstallService/dev/install",
+                        {"id": appid, "ipkUrl": _staged_ipk_path(), "subscribe": True}, fin, timeout=600,
+                        poll=lambda: app_version(appid) == ver)
+    log("ipk dev/install", appid, ver, out.replace("\n", " ")[-600:])
+    ok = app_version(appid) == ver or re.search(r'"state"\s*:\s*"installed"', out) is not None
+    if ok:
+        ipk_dismiss()
+        status("IPK встановлено: %s %s" % (meta["title"], ver))
+        return True, "встановлено %s %s (%s), дані застосунку збережені" % (meta["title"], ver, appid)
+    m = re.search(r'"(?:errorText|reason)"\s*:\s*"([^"]*)"', out)
+    reason = m.group(1) if m else out.strip()[-300:]
+    hint = ""
+    low = (reason + out).lower()
+    if "extraction" in low:
+        hint = " Телевізор не зміг розпакувати пакет: файл битий, не для цієї архітектури або замало місця."
+    elif "developer" in low or "dev" in low and "mode" in low:
+        hint = " Схоже, Developer Mode вимкнений: увімкни його у застосунку Developer Mode на телевізорі."
+    status("IPK не встановився: %s" % reason[:120])
+    return False, ("служба встановлення телевізора відмовила: %s.%s IPK лишився готовим до повторної спроби, "
+                   "повна відповідь служби — у Activity/логі менеджера" % (reason, hint))
+
+
 # ---------------------------------------------------------------- catalog, sizes, cache, backup-all, updates, install bridge
 # One-tap catalog: official direct APK links only (no mirrors). Installed state comes from installed().
 CATALOG = [
@@ -4068,6 +4275,64 @@ def update_check():
                     "update": bool(latest and _ver_tuple(latest) > _ver_tuple(c["ver"]))})
     return out
 
+
+# HD AlfaBox fresh-version check from a third-party mirror (owner request 2026-12-18).
+# NOT an official source: the page only shows the version; downloading/installing happens
+# solely after the user confirms on the page, and only if a direct .apk link is on the page.
+ALFABOX_PAGE = "https://android-igry.ru/69329-hd-alfabox.html"
+ALFABOX_PKG = "com.hd.videoboxalfa"
+_alfabox_cache = {"t": 0, "data": None}
+
+def parse_alfabox_page(html):
+    """(version, apk_url_or_None) from the mirror page HTML."""
+    m = re.search(r"HD\s*AlfaBox\s+(\d+\.\d+(?:\.\d+)?)", html or "")
+    ver = m.group(1) if m else ""
+    apk = None
+    for href in re.findall(r'href=["\']([^"\']+\.apk(?:\?[^"\']*)?)["\']', html or "", re.I):
+        u = urllib.parse.urljoin(ALFABOX_PAGE, href)
+        if "alfabox" in u.lower() or "hd" in u.lower():
+            apk = u
+            break
+    return ver, apk
+
+def alfabox_state(force=False):
+    now = time.time()
+    if not force and _alfabox_cache["data"] and now - _alfabox_cache["t"] < 6 * 3600:
+        return _alfabox_cache["data"]
+    inst = next((a for a in installed() if a.get("pkg") == ALFABOX_PKG), None)
+    inst_ver = ""
+    if inst:
+        try:
+            inst_ver = apkinfo.info(os.path.join(APPS, inst["id"], "app.apk")).get("version_name") or ""
+        except Exception:
+            inst_ver = ""
+    data = {"page": ALFABOX_PAGE, "latest": "", "apk_url": None, "installed": bool(inst),
+            "installed_ver": inst_ver, "update": False,
+            "note": "стороннє дзеркало, не офіційне джерело"}
+    try:
+        req = urllib.request.Request(ALFABOX_PAGE, headers={"User-Agent": "webosatl-nr/1"})
+        with urllib.request.urlopen(req, timeout=20) as r:
+            html = r.read(2 << 20).decode("utf-8", "replace")
+        ver, apk = parse_alfabox_page(html)
+        data["latest"], data["apk_url"] = ver, apk
+        data["update"] = bool(ver and inst_ver and _ver_tuple(ver) > _ver_tuple(inst_ver))
+    except Exception as e:
+        data["error"] = str(e)[:120]
+    _alfabox_cache.update(t=now, data=data)
+    return data
+
+def alfabox_install(confirm):
+    """Download+install the mirror APK over the existing app. Confirmation is mandatory:
+    the page asks first (mirror warning), the endpoint refuses without confirm=true."""
+    if confirm is not True:
+        return False, "потрібне підтвердження: це стороннє дзеркало, не офіційне джерело"
+    st = alfabox_state(force=True)
+    if not st.get("apk_url"):
+        return False, ("прямого посилання на APK на сторінці дзеркала немає — відкрий сторінку "
+                       "і скачай вручну: " + ALFABOX_PAGE)
+    status("качаю HD AlfaBox %s з дзеркала (підтверджено)" % st.get("latest", ""))
+    return from_url(st["apk_url"])
+
 def update_install(cid):
     """Install catalog update over the existing app; manager install preserves run/ data."""
     return catalog_install(cid)
@@ -4194,36 +4459,72 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
-<header><img src=/logo.png alt=""><div><h1>ATL WebOS</h1><small>Android apps on your TV</small></div></header>
-<div class=card><h2>Add an app</h2>
-<div class=drop id=drop onclick="document.getElementById('file').click()"><b>Choose an app or drop it here</b>
+<header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
+<div class=card><h2 data-uk="Додати застосунок" data-en="Add an app">Додати застосунок</h2>
+<div class=drop id=drop onclick="document.getElementById('file').click()"><b data-uk="Вибери застосунок або кинь сюди" data-en="Choose an app or drop it here">Вибери застосунок або кинь сюди</b>
 <small>APK, APKS, XAPK, APKM або бекап .ab &middot; 32-bit ARM</small></div>
 <input type=file id=file accept=".apk,.apks,.xapk,.apkm,.aab,.ab,application/vnd.android.package-archive,application/zip,application/octet-stream" hidden>
-<div class=or>or from a link</div>
-<div class=urlrow><input type=text id=url placeholder="https://example.com/app.apk"><button id=go>Install</button></div>
-<div class=prog id=prog><span id=pt>Working...</span><div class=bar><i></i></div><small style="color:var(--mut)">Keep ATL WebOS open on the TV.</small></div>
+<div class=or data-uk="або за посиланням" data-en="or from a link">або за посиланням</div>
+<div class=urlrow><input type=text id=url placeholder="https://example.com/app.apk"><button id=go data-uk="Встановити" data-en="Install">Встановити</button></div>
+<div class=prog id=prog><span id=pt>Working...</span><div class=bar><i></i></div><small style="color:var(--mut)" data-uk="Тримай ATL WebOS відкритим на телевізорі." data-en="Keep ATL WebOS open on the TV.">Тримай ATL WebOS відкритим на телевізорі.</small></div>
 <div class=msg id=msg></div></div>
-<div class=card><h2>Каталог одним тапом</h2><div id=catalog><div class=empty>Loading...</div></div>
-<div class=btns><a class=btn href="/api/backup-all">Бекап усіх застосунків</a></div>
-<div class=hint>Бекап усіх: один архів з даними кожного застосунку. Файл містить ваші дані і токени, тримайте локально.</div></div>
-<div class=card id=pendcard hidden><h2>Запити встановлення з застосунків</h2><div id=pending></div></div>
-<div class="card gen" id=gen><div class=head onclick="$('gen').classList.toggle('open')"><div class=txt><h2 style="margin:0">General settings</h2></div><div class=chev id=genchev></div></div>
+<div class=card><h2 data-uk="Каталог одним тапом" data-en="One-tap catalog">Каталог одним тапом</h2><div id=catalog><div class=empty>Loading...</div></div>
+<div id=alfabox></div><div class=btns><a class=btn href="/api/backup-all" data-uk="Бекап усіх застосунків" data-en="Back up all apps">Бекап усіх застосунків</a></div>
+<div class=hint data-uk="Бекап усіх: один архів з даними кожного застосунку. Файл містить ваші дані і токени, тримайте локально." data-en="Back up all: one archive with every app data. It holds your data and tokens, keep it local.">Бекап усіх: один архів з даними кожного застосунку. Файл містить ваші дані і токени, тримайте локально.</div></div>
+<div class=card><h2 data-uk="Встановити IPK (webOS)" data-en="Install an IPK (webOS)">Встановити IPK (webOS)</h2>
+<div class=drop id=ipkdrop onclick="document.getElementById('ipkfile').click()"><b data-uk="Вибери .ipk файл або кинь сюди" data-en="Choose an .ipk file or drop it here">Вибери .ipk файл або кинь сюди</b>
+<small data-uk="застосунок самого webOS; потрібен увімкнений Developer Mode на телевізорі" data-en="a webOS app itself; Developer Mode must be on on the TV">застосунок самого webOS; потрібен увімкнений Developer Mode на телевізорі</small></div>
+<input type=file id=ipkfile accept=".ipk,application/octet-stream" hidden>
+<div class=or data-uk="або за посиланням" data-en="or from a link">або за посиланням</div>
+<div class=urlrow><input type=text id=ipkurl placeholder="https://example.com/app.ipk"><button id=ipkgo data-uk="Скачати" data-en="Download">Скачати</button></div>
+<div id=ipkstaged></div>
+<div class=hint data-uk="Нічого не ставиться само: спочатку покажу назву, версію, розмір і sha256, встановлення тільки після твого підтвердження. При оновленні дані застосунку зберігаються." data-en="Nothing installs by itself: name, version, size and sha256 first, install only after your confirmation. App data is kept on update.">Нічого не ставиться само: спочатку покажу назву, версію, розмір і sha256, встановлення тільки після твого підтвердження. При оновленні дані застосунку зберігаються.</div></div>
+<div class=card id=pendcard hidden><h2 data-uk="Запити встановлення з застосунків" data-en="Install requests from apps">Запити встановлення з застосунків</h2><div id=pending></div></div>
+<div class="card gen" id=gen><div class=head onclick="$('gen').classList.toggle('open')"><div class=txt><h2 style="margin:0" data-uk="Загальні налаштування" data-en="General settings">Загальні налаштування</h2></div><div class=chev id=genchev></div></div>
 <div class=more id=genbody></div><div class=msg id=gmsg></div></div>
-<div class=card><h2>Installed apps</h2><div id=apps><div class=empty>Loading...</div></div>
+<div class=card><h2 data-uk="Встановлені застосунки" data-en="Installed apps">Встановлені застосунки</h2><div id=apps><div class=empty>Loading...</div></div>
 <div id=legacy></div>
-<div class=foot><span class=hint>Problem with an app? Make it happen, then tap Get report.</span><a class="btn ghost" href="/api/report?id=all">Report for all apps</a> <button class=bad onclick="rmAll()">Remove all apps</button></div>
+<div class=foot><span class=hint data-uk="Проблема із застосунком? Відтвори її і натисни звіт." data-en="Problem with an app? Make it happen, then tap Get report.">Проблема із застосунком? Відтвори її і натисни звіт.</span><a class="btn ghost" href="/api/report?id=all" data-uk="Звіт по всіх" data-en="Report for all apps">Звіт по всіх</a> <button class=bad onclick="rmAll()" data-uk="Видалити всі" data-en="Remove all apps">Видалити всі</button></div>
 <div class=msg id=rmsg></div><div id=sumwrap hidden><div class=sumbar><span class=t id=sumtitle>Summary</span><span><button id=sumcopy onclick="copyBox()">Copy</button><button class=ghost onclick="$('sumwrap').hidden=true">Hide</button></span></div><textarea id=sumbox readonly></textarea></div></div>
-<div class=card><h2>Storage</h2><div id=storage><div class=empty>Loading...</div></div><div class=msg id=smsg></div>
+<div class=card><h2 data-uk="Сховище" data-en="Storage">Сховище</h2><div id=storage><div class=empty>Loading...</div></div><div class=msg id=smsg></div>
 <div class=hint>Use a FAT32, exFAT or NTFS stick, plugged in after the TV has started. Apps moved to it need it to start.</div></div>
-<div class=card><h2>Activity</h2><div class=log id=log></div></div>
+<div class=card><h2 data-uk="Активність" data-en="Activity">Активність</h2><div class=log id=log></div></div>
 </div><script>
-const $=id=>document.getElementById(id);let busy=false;
+const $=id=>document.getElementById(id);let busy=false;let LANG='uk';
+const I18N={uk:{loading:'Завантаження...',noapps:'Поки немає застосунків. Додай перший вище.',cantreach:'Не можу дістатися менеджера телевізора. ATL WebOS відкритий на телевізорі?',installed:'встановлено',install:'Встановити',reinstall:'Перевстановити',update:'Оновити до',cache:'Очистити кеш',uninstall:'Видалити',appset:'Налаштування застосунку',logging:'Логування',data:'дані',cachew:'кеш',confirmIpK:'Встановити цей IPK на телевізор?',ipkInstall:'Встановити IPK',cancel:'Скасувати',source:'Джерело',size:'Розмір',version:'Версія',nowver:'зараз на телевізорі',selfupd:'Це оновлення самого ATL WebOS: менеджер перезапуститься, сторінка тимчасово зникне.',lost:'Втрачено звязок: ATL WebOS відкритий на телевізорі?',working:'Працюю...'},
+en:{loading:'Loading...',noapps:'No apps yet. Add your first one above.',cantreach:'Cannot reach the TV manager. Is ATL WebOS still open on the TV?',installed:'installed',install:'Install',reinstall:'Reinstall',update:'Update to',cache:'Clear cache',uninstall:'Uninstall',appset:'App settings',logging:'Logging',data:'data',cachew:'cache',confirmIpK:'Install this IPK on the TV?',ipkInstall:'Install IPK',cancel:'Cancel',source:'Source',size:'Size',version:'Version',nowver:'currently on the TV',selfupd:'This updates ATL WebOS itself: the manager will restart and this page will vanish for a bit.',lost:'Lost the connection: is ATL WebOS still open on the TV?',working:'Working...'}};
+function t(k){return (I18N[LANG]||I18N.uk)[k]||k}
+function applyLang(){document.querySelectorAll('[data-uk]').forEach(e=>{e.textContent=e.dataset[LANG]||e.dataset.uk});
+ $('languk').className=LANG=='uk'?'sel':'';$('langen').className=LANG=='en'?'sel':'';document.documentElement.lang=LANG}
+async function setLang(l){LANG=l;applyLang();last='';lastGen='';await api('/api/general',JSON.stringify({uilang:l}));refresh()}
+function ipkCard(m){const e=$('ipkstaged');if(!m){e.innerHTML='';return}
+ e.innerHTML='<div class=more style="display:block"><div class=t style="font-weight:700;font-size:17px">'+esc(m.title)+' '+esc(m.version)+'</div>'+
+ '<div class=p style="color:var(--mut);font-size:13px;word-break:break-all">'+esc(m.id)+(m.arch?' &middot; '+esc(m.arch):'')+' &middot; '+t('size')+' '+Math.round(m.size/104857.6)/10+' MB'+(m.installed_version?' &middot; '+t('nowver')+': '+esc(m.installed_version):'')+'</div>'+
+ '<div class=hint>'+t('source')+': '+esc(m.source)+'</div><div class=hint style="word-break:break-all">sha256: '+esc(m.sha256)+'</div>'+
+ (m.id=='io.github.sarahahzub.webosatl'?'<div class=msg err>'+t('selfupd')+'</div>':'')+
+ '<div class=btns><button onclick="ipkInstall(\\''+m.sha256+'\\')">'+t('ipkInstall')+'</button><button class=bad onclick="ipkDismiss()">'+t('cancel')+'</button></div></div>'}
+function ipkInstall(sha){if(confirm(t('confirmIpK')))run('/api/ipk-install',JSON.stringify({sha256:sha}),null,t('working'))}
+function ipkDismiss(){run('/api/ipk-dismiss','{}',null,t('working'))}
+function alfaCard(a){const e=$('alfabox');if(!a||!a.latest){e.innerHTML='';return}
+ const warn=LANG=='uk'?'стороннє дзеркало, не офіційне джерело':'third-party mirror, not an official source';
+ let h='<div class=row2><span class=lbl>HD AlfaBox</span><span>'+(LANG=='uk'?'на дзеркалі':'on the mirror')+': '+esc(a.latest)+
+ (a.installed_ver?' &middot; '+(LANG=='uk'?'у тебе':'yours')+': '+esc(a.installed_ver):'')+
+ (a.update?' <span class=tag>'+(LANG=='uk'?'доступна':'available')+' '+esc(a.latest)+'</span>':'')+'</span></div>'+
+ '<div class=hint>'+warn+': <a href="'+esc(a.page)+'" target=_blank style="color:var(--acc)">android-igry.ru</a></div>';
+ if(a.update&&a.apk_url)h+='<div class=btns><button onclick="alfaInstall()">'+(LANG=='uk'?'Скачати і встановити':'Download and install')+' '+esc(a.latest)+'</button></div>';
+ else if(a.update)h+='<div class=hint>'+(LANG=='uk'?'Прямого посилання на APK на сторінці немає: скачай зі сторінки вручну і постав файлом вище.':'No direct APK link on the page: download it manually and install the file above.')+'</div>';
+ e.innerHTML=h}
+function alfaInstall(){const warn=LANG=='uk'?'Встановити HD AlfaBox зі стороннього дзеркала? Це не офіційне джерело, файл міг бути змінений. Дані застосунку збережуться.':'Install HD AlfaBox from a third-party mirror? Not an official source, the file may be modified. App data is kept.';
+ if(confirm(warn))run('/api/alfabox-install',JSON.stringify({confirm:true}),null,t('working'))}
+function ipkUpload(f){if(!f)return;if(!/\\.ipk$/i.test(f.name)){msg(LANG=='uk'?'Це не .ipk файл':'That is not an .ipk file','err');return}
+ run('/api/ipk-upload?name='+encodeURIComponent(f.name),f,{'Content-Type':'application/octet-stream'},t('working')+' '+f.name)}
+
 function msg(t,c){const m=$('msg');m.textContent=t||'';m.className='msg '+(c||'')}
 function prog(on,t){$('prog').className='prog'+(on?' on':'');if(t)$('pt').textContent=t;busy=on;$('go').disabled=on}
 async function api(u,body,h){const r=await fetch(u,{method:'POST',body:body,headers:h||{'Content-Type':'application/json'}});
  if(r.status==403){location.reload();return {ok:false,msg:'PIN needed'}}return r.json()}
 async function run(u,body,h,label){if(busy)return;msg('');prog(true,label);try{const j=(body instanceof File)?await uploadXhr(u,body,h):await api(u,body,h);msg(j.msg,j.ok?'ok':'err')}
- catch(e){msg('Lost the connection: is ATL WebOS still open on the TV?','err')}prog(false);refresh()}
+ catch(e){msg(t('lost'),'err')}prog(false);refresh()}
 $('go').onclick=()=>{const u=$('url').value.trim();if(!/^https?:\\/\\//.test(u)){msg('Paste a link that starts with http(s)://','err');return}
  run('/api/url',JSON.stringify({url:u}),null,'Downloading and installing...')};
 function uploadXhr(u,f,h){return new Promise((res,rej)=>{const x=new XMLHttpRequest();x.open('POST',u);
@@ -4233,6 +4534,12 @@ function uploadXhr(u,f,h){return new Promise((res,rej)=>{const x=new XMLHttpRequ
 function upload(f){if(!f)return;if(/\\.ab$/i.test(f.name)){run('/api/dev/restore-ab',f,{'Content-Type':'application/octet-stream'},'Відновлюю бекап '+f.name+'...');return}if(!/\\.(apk|apks|xapk|apkm|aab|zip)$/i.test(f.name)&&f.type!='application/vnd.android.package-archive'&&f.type!='application/zip'&&f.type!='application/octet-stream'&&f.type!=''){msg('That is not an APK or bundle (.apk, .apks, .xapk)','err');return}
  run('/api/upload?name='+encodeURIComponent(f.name),f,{'Content-Type':'application/octet-stream'},'Uploading '+f.name+' and installing...')}
 $('file').onchange=e=>upload(e.target.files[0]);const d=$('drop');
+$('ipkfile').onchange=e=>ipkUpload(e.target.files[0]);const id2=$('ipkdrop');
+['dragenter','dragover'].forEach(n=>id2.addEventListener(n,e=>{e.preventDefault();id2.classList.add('on')}));
+['dragleave','drop'].forEach(n=>id2.addEventListener(n,e=>{e.preventDefault();id2.classList.remove('on')}));
+id2.addEventListener('drop',e=>ipkUpload(e.dataTransfer.files[0]));
+$('ipkgo').onclick=()=>{const u=$('ipkurl').value.trim();if(!/^https?:\/\//.test(u)){msg(LANG=='uk'?'Встав посилання http(s):// на .ipk':'Paste an http(s):// link to an .ipk','err');return}
+ run('/api/ipk-url',JSON.stringify({url:u}),null,t('working'))};
 ['dragenter','dragover'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.add('on')}));
 ['dragleave','drop'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.remove('on')}));
 d.addEventListener('drop',e=>upload(e.dataTransfer.files[0]));
@@ -4290,7 +4597,9 @@ function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'"
  const l=(v,t)=>'<button class="'+((g.locale||'uk_UA')==v?'sel':'')+'" data-v='+v+' onclick="lset(this)">'+t+'</button>';
  const rm2=(v,t)=>'<button class="'+((g.remote||'standard')==v?'sel':'')+'" data-v='+v+' onclick="rset(this)">'+t+'</button>';
  const ab=(v,t)=>'<button class="'+((g.autobackup||'off')==v?'sel':'')+'" data-v='+v+' onclick="aset(this)">'+t+'</button>';
- return '<div class=row2><span class=lbl>Мова застосунків</span><span class=seg>'+l('uk_UA','Українська')+l('en_US','English')+l('de_DE','Deutsch')+'</span></div>'+
+ const ui=(v,tx)=>'<button class="'+((g.uilang||'uk')==v?'sel':'')+'" onclick="setLang(\\''+v+'\\')">'+tx+'</button>';
+ return '<div class=row2><span class=lbl>'+(LANG=='uk'?'Мова інтерфейсу':'Interface language')+'</span><span class=seg>'+ui('uk','Українська')+ui('en','English')+'</span></div>'+
+ '<div class=row2><span class=lbl>Мова застосунків</span><span class=seg>'+l('uk_UA','Українська')+l('en_US','English')+l('de_DE','Deutsch')+'</span></div>'+
  '<div class=hint>Локаль для застосунків (LANG/LC_ALL, ATL_LOCALE). Клавіатура телевізора лишається LG; українські літери вводить пульт або телефон, якщо застосунок їх приймає. Застосовується при наступному старті застосунку.</div>'+
  '<div class=row2><span class=lbl>Автобекап даних</span><span class=seg>'+ab('off','Off')+ab('daily','Щодня')+ab('weekly','Щотижня')+'</span></div>'+
  '<div class=hint>Бекап усіх даних на USB або у менеджер, тільки поки ATL відкритий або у фоні до 30 хвилин. Зі сну телевізор не будить. Тримаються 3 останні архіви.</div>'+
@@ -4310,9 +4619,9 @@ async function aset(e){const j=await api('/api/general',JSON.stringify({autoback
 async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
- '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; APK '+a.mb+' MB'+(a.sizes?' &middot; дані '+a.sizes.data_mb+' MB &middot; кеш '+a.sizes.cache_mb+' MB':'')+'</div></div>'+
+ '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; APK '+a.mb+' MB'+(a.sizes?' &middot; '+t('data')+' '+a.sizes.data_mb+' MB &middot; '+t('cachew')+' '+a.sizes.cache_mb+' MB':'')+'</div></div>'+
  '<div class=chev>'+CHEV+'</div></div><div class=more>'+
- '<div class=sec>App settings</div>'+
+ '<div class=sec>'+t('appset')+'</div>'+
  '<div class=row2><span class=lbl>Movement</span>'+seg(a.id,'dpad',a.dpad,[['keys','Focus'],['mouse','Cursor']])+'</div>'+
  (a.dpad=='mouse'?'<div class=row2><span class=lbl>Cursor arrow</span>'+seg(a.id,'cursor',a.cursor?'on':'off',[['on','Show'],['off','Hide']])+'</div>':'')+
  '<div class=row2><span class=lbl>Video</span>'+seg(a.id,'hw',a.hw?'on':'off',[['on','Hardware'],['off','Software']])+'</div>'+
@@ -4321,8 +4630,8 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Startup</span>'+seg(a.id,'startup',a.startup,[['normal','Normal'],['speed','Optimize']])+'</div>'+
  '<div class=row2><span class=lbl>CPU buffers</span>'+seg(a.id,'buffers',a.buffers,[['auto','Auto'],['small','Low RAM']])+'</div>'+
  '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
- '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=ghost onclick="cacheClear(\\''+a.id+'\\',\\''+q+'\\')">Очистити кеш</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
- '<div class=sec>Logging</div>'+
+ '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">'+t('reinstall')+'</button><button class=ghost onclick="cacheClear(\\''+a.id+'\\',\\''+q+'\\')">'+t('cache')+'</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">'+t('uninstall')+'</button></div>'+
+ '<div class=sec>'+t('logging')+'</div>'+
  '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
  '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
  (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
@@ -4335,20 +4644,21 @@ function updInstall(id,t){run('/api/update',JSON.stringify({id:id}),null,'Оно
 function instConfirm(f){run('/api/install-confirm',JSON.stringify({file:f}),null,'Встановлюю зі збереженням даних...')}
 function instDismiss(f){run('/api/install-dismiss',JSON.stringify({file:f}),null,'Відхиляю...')}
 function catalogCard(items,updates){if(!items)return '<div class=empty>Loading...</div>';const up={};(updates||[]).forEach(u=>{if(u.update)up[u.id]=u});
- return items.map(c=>'<div class=row2><span class=lbl>'+esc(c.title)+(c.installed?' <span class=tag>встановлено '+esc(c.ver||'')+'</span>':'')+'</span><span>'+
- (up[c.id]?'<button onclick="updInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">Оновити до '+esc(up[c.id].latest_ver)+'</button> ':'')+
- '<button class="'+(c.installed?'ghost':'')+'" onclick="catInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+(c.installed?'Перевстановити':'Встановити')+'</button></span></div><div class=hint>'+esc(c.note)+'</div>').join('')}
+ return items.map(c=>'<div class=row2><span class=lbl>'+esc(c.title)+(c.installed?' <span class=tag>'+t('installed')+' '+esc(c.ver||'')+'</span>':'')+'</span><span>'+
+ (up[c.id]?'<button onclick="updInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+t('update')+' '+esc(up[c.id].latest_ver)+'</button> ':'')+
+ '<button class="'+(c.installed?'ghost':'')+'" onclick="catInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+(c.installed?t('reinstall'):t('install'))+'</button></span></div><div class=hint>'+esc(c.note)+'</div>').join('')}
 function pendingCard(items){const card=$('pendcard');if(!items||!items.length){card.hidden=true;return}
  card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+esc(p.data)+'</span></div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
-async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>Cannot reach the TV manager. Is ATL WebOS still open on the TV?</div>';return}
+async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>'+t('cantreach')+'</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);
+ $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);alfaCard(s.alfabox);
+ if(s.general&&s.general.uilang&&s.general.uilang!=LANG){LANG=s.general.uilang;applyLang();last='';lastGen=''}
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
- $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>No apps yet. Add your first one above.</div>'
+ $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>'+t('noapps')+'</div>'
  $('legacy').innerHTML=legacyCard(s.legacy);}
-refresh();setInterval(refresh,3000);
+applyLang();refresh();setInterval(refresh,3000);
 </script></body></html>"""
 
 LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
@@ -4490,7 +4800,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
-                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):
@@ -4519,6 +4829,24 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.send(400, json.dumps({"ok": False, "msg": "archive too big or empty"}), "application/json")
             appid = urllib.parse.parse_qs(path.query).get("id", [""])[0]
             ok, msg = dev_restore(appid, self.rfile.read(n))
+            return self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
+        if path.path == "/api/ipk-upload":
+            if n <= 0 or n > MAX_IPK:
+                return self.send(400, json.dumps({"ok": False, "msg": "IPK завеликий або порожній"}), "application/json")
+            if lock.locked():
+                return self.send(200, json.dumps({"ok": False, "msg": "busy: %s" % busy["what"]}), "application/json")
+            os.makedirs(WORK, exist_ok=True)
+            tmp = os.path.join(WORK, "up-%d.ipk" % threading.get_ident())
+            left = n
+            with open(tmp, "wb") as f:
+                while left > 0:
+                    b = self.rfile.read(min(left, 1 << 16))
+                    if not b:
+                        break
+                    f.write(b)
+                    left -= len(b)
+            name = urllib.parse.parse_qs(path.query).get("name", ["upload.ipk"])[0][:60]
+            ok, msg = ipk_from_upload(tmp, name)
             return self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
         if path.path == "/api/upload":
             if n <= 0 or n > MAX_APK:
@@ -4553,6 +4881,14 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = work(confirm_install, str(body.get("file", "")))
             elif path.path == "/api/install-dismiss":
                 ok, msg = dismiss_install(str(body.get("file", "")))
+            elif path.path == "/api/alfabox-install":
+                ok, msg = work(alfabox_install, body.get("confirm") is True)
+            elif path.path == "/api/ipk-url":
+                ok, msg = work(ipk_from_url, str(body.get("url", "")).strip())
+            elif path.path == "/api/ipk-install":
+                ok, msg = work(ipk_install, str(body.get("sha256", "")))
+            elif path.path == "/api/ipk-dismiss":
+                ok, msg = ipk_dismiss()
             elif path.path == "/api/url":
                 ok, msg = work(from_url, str(body.get("url", "")).strip())
             elif path.path == "/api/remove":
@@ -4576,7 +4912,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                   body.get("pinmode") if body.get("pinmode") in ("on", "off") else None,
                                   body.get("locale") if body.get("locale") in ("uk_UA", "en_US", "de_DE", "ru_RU") else None,
                                   body.get("autobackup") if body.get("autobackup") in ("off", "daily", "weekly") else None,
-                                  body.get("remote") if body.get("remote") in ("standard", "media", "game") else None)
+                                  body.get("remote") if body.get("remote") in ("standard", "media", "game") else None,
+                                  uilang=body.get("uilang") if body.get("uilang") in ("uk", "en") else None)
             elif path.path == "/api/settings" and "startup" in body:
                 ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
