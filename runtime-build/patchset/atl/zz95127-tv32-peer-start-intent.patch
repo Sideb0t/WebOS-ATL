@@ -16,7 +16,7 @@ Untested on a TV; needs a runtime rebuild.
 diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
 --- a/src/api-impl/android/app/Activity.java
 +++ b/src/api-impl/android/app/Activity.java
-@@ -137,6 +137,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+@@ -137,6 +137,13 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
  			System.err.println("Failed to find main Activity");
  			System.exit(1);
  		}
