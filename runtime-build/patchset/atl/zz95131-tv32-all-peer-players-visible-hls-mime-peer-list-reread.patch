@@ -55,7 +55,7 @@ diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/an
 diff --git a/src/api-impl/android/content/IntentFilter.java b/src/api-impl/android/content/IntentFilter.java
 --- a/src/api-impl/android/content/IntentFilter.java
 +++ b/src/api-impl/android/content/IntentFilter.java
-@@ -124,14 +124,33 @@ public class IntentFilter {
+@@ -124,13 +124,33 @@ public class IntentFilter {
  	/** @hide wildcard-aware MIME match: "video/*" matches "video/mp4" and vice versa */
  	public boolean atlMatchesType(String type) {
  		if (dataTypes.isEmpty())
