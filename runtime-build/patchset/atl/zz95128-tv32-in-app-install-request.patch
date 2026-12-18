@@ -1,0 +1,51 @@
+Subject: [PATCH] in-app APK install intents go to install.req for the manager bridge
+
+An app that self-updates (mod update prompt, Aurora/F-Droid installer) fires
+ACTION_INSTALL_PACKAGE or ACTION_VIEW on an .apk file/URL. There is no package
+installer inside ATL, so the intent died silently. Write it to install.req next
+to ATL_LAUNCH_REQ instead; the launcher watcher hands it to the manager, which
+lists it on the page and installs only after the owner confirms (data preserved
+by the normal manager install path).
+
+---
+ src/api-impl/android/atl/ATLExternalLaunch.java | 34 +++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+--- a/src/api-impl/android/atl/ATLExternalLaunch.java
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -38,6 +38,40 @@ public final class ATLExternalLaunch {
+ 		String req = System.getenv("ATL_LAUNCH_REQ");
+ 		if (req == null || req.isEmpty() || intent == null)
+ 			return false;
++		/* in-app install: no package installer exists inside ATL, hand it to the manager */
++		String act = intent.getAction();
++		String data = intent.getData() == null ? "" : intent.getData().toString();
++		String type = intent.getType() == null ? "" : intent.getType();
++		boolean install = "android.intent.action.INSTALL_PACKAGE".equals(act)
++		    || "android.intent.action.VIEW".equals(act)
++		        && (type.equals("application/vnd.android.package-archive")
++		            || data.toLowerCase().endsWith(".apk")
++		            || data.toLowerCase().contains(".apk?"));
++		if (install) {
++			String dir = new File(req).getParent();
++			File f = new File(dir, "install.req"), tmp = new File(dir, "install.req.tmp");
++			StringBuilder sb = new StringBuilder();
++			sb.append("action=").append(act).append('\n');
++			sb.append("data=").append(data).append('\n');
++			sb.append("type=").append(type).append('\n');
++			sb.append("package=").append(intent.getPackage() == null ? "" : intent.getPackage()).append('\n');
++			try (FileOutputStream out = new FileOutputStream(tmp)) {
++				out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
++			} catch (IOException e) {
++				Slog.w(TAG, "cannot write install request: " + e);
++				return false;
++			}
++			if (!tmp.renameTo(f))
++				return false;
++			Slog.i(TAG, "install request for manager: " + data);
++			return true;
++		}
+ 		String pkgName = null, className = "";
+ 		ComponentName cn = intent.getComponent();
+ 		if (cn != null) {
