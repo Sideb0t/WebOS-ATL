@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vitalii <vitalii@localhost>
+Date: Fri, 18 Dec 2026 23:32:00 +0100
+Subject: [PATCH] tv32: SDK_INT floor 21 (Lollipop), matching the 5.0 identity
+
+The Build identity says release 5.0 (zzz93635) but the SDK_INT floor for
+apps with a lower minSdk was still KITKAT (19): apps checking both saw an
+inconsistent device and some took pre-Lollipop paths ATL does not need.
+Floor at LOLLIPOP (21) where safe: higher floors (PairIP 30, per-package
+28, ATL_DEFAULT_SDK_INT) still win via their own Math.max.
+---
+ src/api-impl/android/os/Build.java | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/os/Build.java b/src/api-impl/android/os/Build.java
+--- a/src/api-impl/android/os/Build.java
++++ b/src/api-impl/android/os/Build.java
+@@ -139,4 +139,5 @@ public class Build {
+ 					// Always ensure the SDK int is at least KitKat for older applications
+ 					// (libGDX refuses < 14, bundled Conscrypt < 19 loads the removed Harmony OpenSSLSocketImpl).
+-					SDK_INT_tmp = Math.max(SDK_INT_tmp, Build.VERSION_CODES.KITKAT);
++					// Floor 21: matches the reported release 5.0 identity (zzz93635), was 19.
++					SDK_INT_tmp = Math.max(SDK_INT_tmp, Build.VERSION_CODES.LOLLIPOP);
+ 					// PairIP licensecheck (the 55-app
+-- 
+2.43.0
