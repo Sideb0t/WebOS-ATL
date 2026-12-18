@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vitalii fixes <sidebot@local>
+Date: Sat, 19 Dec 2026 00:14:00 +0100
+Subject: [PATCH] tv32: toast via luna-send-pub first, failure logged once
+
+Log ATL-FC78F3 (HD VideoBox): every toast tried /usr/bin/luna-send and
+got Permission denied from the app jail, spamming app.log. The manager
+and launcher already use luna-send-pub successfully. Try it first, fall
+back to luna-send, and log only the first failure per process.
+---
+ src/api-impl/android/widget/Toast.java | 22 +++++++++++++++-------
+ 1 file changed, 15 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl/android/widget/Toast.java b/src/api-impl/android/widget/Toast.java
+--- a/src/api-impl/android/widget/Toast.java
++++ b/src/api-impl/android/widget/Toast.java
+@@ -58,19 +58,29 @@ public class Toast {
+ 	/* webOS system toast (the TV has no notification daemon) */
++	private static boolean toastFailed;
+ 	private static void tvToast(final String t) {
+-		if ("0".equals(System.getenv("ATL_TOAST")) || !new java.io.File("/usr/bin/luna-send").exists())
++		if ("0".equals(System.getenv("ATL_TOAST")))
+ 			return;
+ 		new Thread(new Runnable() { public void run() {
+-			try {
+-				ProcessBuilder pb = new ProcessBuilder("/usr/bin/luna-send", "-n", "1", "luna://com.webos.notification/createToast",
++			String[] bins = {"/usr/bin/luna-send-pub", "/usr/bin/luna-send"};
++			for (String bin : bins) {
++				if (!new java.io.File(bin).exists())
++					continue;
++				try {
++					ProcessBuilder pb = new ProcessBuilder(bin, "-n", "1", "luna://com.webos.notification/createToast",
+ 				                                       "{\"sourceId\":\"tld.ghar.atl\",\"message\":" + json(t.length() > 300 ? t.substring(0, 300) : t) + "}");
+-				pb.environment().clear();
+-				pb.environment().put("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
+-				pb.redirectErrorStream(true);
+-				Process pr = pb.start();
+-				pr.getInputStream().close();
+-				pr.waitFor();
+-			} catch (Exception e) {
+-				System.out.println("toast: luna-send failed: " + e);
++					pb.environment().clear();
++					pb.environment().put("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
++					pb.redirectErrorStream(true);
++					Process pr = pb.start();
++					pr.getInputStream().close();
++					if (pr.waitFor() == 0)
++						return;
++				} catch (Exception e) {
++					if (!toastFailed) {
++						toastFailed = true;
++						System.out.println("toast: " + bin + " failed (logged once): " + e);
++					}
++				}
+ 			}
+ 		}}, "atl-toast").start();
+ 	}
+-- 
+2.43.0

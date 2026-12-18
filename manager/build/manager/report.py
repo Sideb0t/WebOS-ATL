@@ -203,6 +203,9 @@ _SECRET_KEYS = (r"access[_-]?token|refresh[_-]?token|id[_-]?token|auth[_-]?token
                 r"user(?:name)?|login|account|e-?mail|phone|msisdn|"
                 r"serial|device[_-]?id|android[_-]?id|imei|imsi|adid|gaid|advertising[_-]?id|uuid|guid|mac")
 _REDACT = [
+    (re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"), "<github-token>"),
+    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----"), "<private-key>"),
+    (re.compile(r"(?i)\b(cookie|set-cookie)\s*:\s*[^\r\n]+"), r"\1: <hidden>"),
     # header / JSON / key=value forms of secret names (value of 4+ chars; "key 108" style lines stay)
     (re.compile(r"(?i)(\"?\b(?:%s)\"?\s*[=:]\s*\"?)([^\s\"&,;}{\]\[]{4,})" % _SECRET_KEYS), r"\1<hidden>"),
     (re.compile(r"(?i)\b(bearer|basic)\s+[A-Za-z0-9._~+/=-]{8,}"), r"\1 <hidden>"),
@@ -298,6 +301,10 @@ _CAUSES = [
     (r"SIGSEGV|signal 11\b", "native crash (SIGSEGV)"),
     (r"SIGABRT|signal 6\b|Abort message", "native abort (SIGABRT)"),
     (r"FATAL EXCEPTION|Uncaught exception|AndroidRuntime", "uncaught Java exception"),
+    (r"helper exited with 134", "TV WebView helper aborted (134/SIGABRT) before opening its control port; "
+     "cbe/atlcbe.log tail is now included in send-log, Google sign-in/microG checkin cannot complete without it"),
+    (r"luna-send failed:.*Permission denied", "toast luna-send is not executable from the app jail "
+     "(Permission denied); toast patch now tries luna-send-pub first and logs the failure once"),
     (r"WebView.*(not|unavailable|placeholder)|ATL_UGLY_ENABLE_WEBVIEW", "the app needs a WebView"),
 ]
 _EXC = re.compile(r"\b((?:[a-z][\w$]*\.)+[A-Z][\w$]*(?:Exception|Error))\b(?::\s*(.{0,140}))?")

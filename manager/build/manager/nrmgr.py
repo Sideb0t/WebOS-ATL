@@ -4671,12 +4671,17 @@ def _upload_log_text(text, filename):
             errors.append("%s: %s" % (svc, str(e)[:80]))
     return None, "; ".join(errors)
 
-def log_issue_url(code, title, text):
-    """Prefilled GitHub issue (truncated to fit a URL); the owner taps Submit on the phone."""
-    body = "Код логу: %s\nМенеджер: %s\n\n```\n%s\n```" % (code, manager_version(), text[:2800])  # URL-encoded Ukrainian triples in size
+def log_issue_url(code, title, text, url=None):
+    """Prefilled GitHub issue, title exactly the ATL code. Anonymous issue creation is
+    impossible and no token is embedded in the IPK: the owner opens this and taps Submit
+    (phone or TV browser). The repo is PUBLIC, so the body warns and carries only the
+    redacted log (truncated for URL length) plus the expiring full-log link."""
+    body = ("Код логу: %s\nЗастосунок: %s\nМенеджер: %s\n"
+            "Увага: репозиторій публічний, лог очищено від секретів.\n"
+            "Повний лог (тимчасово): %s\n\n```\n%s\n```"
+            % (code, title, manager_version(), url or "(автозавантаження не вдалося)", text[:2400]))
     return ("https://github.com/%s/issues/new?title=%s&body=%s"
-            % (SELF_REPO, urllib.parse.quote("Лог з телевізора %s: %s" % (code, title)),
-               urllib.parse.quote(body)))
+            % (SELF_REPO, urllib.parse.quote(code), urllib.parse.quote(body)))
 
 def build_send_log(appid):
     """(title, redacted text) for one app, or manager+all apps when appid is 'all'/empty."""
@@ -4701,13 +4706,20 @@ def build_send_log(appid):
     mgr = _tail(LOG, 300)
     bridge = [l for l in _tail(LOG, 3000)
               if re.search(r"launch|peer|external|intent|bridge|web update|self-update|оновлен", l, re.I)]
+    # the watcher's blog() goes to watcher.log and the manager copy to launch-bridge.log;
+    # neither was in send-log, so VideoBox launch attempts were invisible (ATL-FC78F3)
+    bridge += ["launch-bridge.log: " + l for l in _tail(os.path.join(RUN, "launch-bridge.log"), 200)]
     for a in installed():
+        bridge += ["%s watcher.log: %s" % (a["title"], l)
+                   for l in _tail(os.path.join(APPS, a["id"], "run", "watcher.log"), 200)]
+        bridge += ["%s cbe/atlcbe.log: %s" % (a["title"], l)
+                   for l in _tail(os.path.join(APPS, a["id"], "run", "cbe", "atlcbe.log"), 120)]
         for name in ("nr.log", "app.log"):
             bridge += ["%s %s: %s" % (a["title"], name, l)
                        for l in _tail(os.path.join(APPS, a["id"], "run", name), 1500)
-                       if re.search(r"launch request|peer|external player|start intent|ATLLoadedAppManager|query.*player|chooser", l, re.I)]
+                       if re.search(r"launch bridge|launch request|peer|external player|start intent|ATLLoadedAppManager|query.*player|chooser|startActivity.*VIEW|helper exited", l, re.I)]
     text += ("\n\n== Manager log (nrmgr.log) last 300 lines ==\n" + "\n".join(mgr or ["(empty)"]) +
-             "\n\n== Launch bridge / update lines ==\n" + "\n".join(bridge[-150:] or ["(none)"]))
+             "\n\n== Launch bridge / update / watcher / WebView helper lines ==\n" + "\n".join(bridge[-400:] or ["(none)"]))
     text, _n = report.redact(text)
     return title, text[:160000]
 
@@ -4717,7 +4729,7 @@ def send_log(appid):
     code = "ATL-" + secrets.token_hex(3).upper()
     text = "Код логу: %s\n%s" % (code, text)
     url, svc_or_err = _upload_log_text(text, "atl-log-%s.txt" % code)
-    issue = log_issue_url(code, title, text)
+    issue = log_issue_url(code, title, text, url)
     rec = {"code": code, "url": url, "issue_url": issue, "app": title, "ts": int(time.time())}
     try:
         os.makedirs(RUN, exist_ok=True)
@@ -4726,8 +4738,8 @@ def send_log(appid):
         pass
     if url:
         status("лог надіслано: код %s" % code)
-        return True, json.dumps(dict(rec, msg="Лог надіслано. Код: %s Посилання: %s (діє тимчасово, "
-                                              "надішли код Muse)" % (code, url)), ensure_ascii=False)
+        return True, json.dumps(dict(rec, msg="Лог готовий. Код: %s. Натисни «Створити GitHub issue» і Submit — "
+                                              "issue буде публічним, лог очищено. Тимчасовий повний лог: %s" % (code, url)), ensure_ascii=False)
     status("лог не завантажився (%s): код %s, є посилання на GitHub issue" % (svc_or_err[:80], code))
     return True, json.dumps(dict(rec, msg="Автозавантаження не вдалося (%s). Код: %s — відкрий "
                                           "посилання GitHub issue і натисни Submit, лог уже вписаний."
@@ -5119,7 +5131,7 @@ function selfUpdInstall(){const warn=LANG=='uk'?'Оновити ATL WebOS зар
  if(confirm(warn))run('/api/self-update-install',JSON.stringify({confirm:true}),null,t('working'))}
 async function sendLog(id){const m=$(id=='all'?'rmsg':'logmsg_'+id.replace(/\./g,'_'));if(m){m.textContent='Надсилаю лог...';m.className='msg'}
  try{const j=await api('/api/send-log',JSON.stringify({id:id}));let r={};try{r=JSON.parse(j.msg)}catch(e){}
-  if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':'')+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">GitHub issue</a>':'')}}
+  if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':'')+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">Створити GitHub issue (публічно, Submit)</a>':'')}}
  catch(e){if(m){m.textContent=t('lost');m.className='msg err'}}refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
