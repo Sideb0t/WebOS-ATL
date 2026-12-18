@@ -411,8 +411,8 @@ static const char *machine_id_path(const char *path)
 		return path;
 	if (strcmp(path, "/etc/machine-id") && strcmp(path, "/var/lib/dbus/machine-id"))
 		return path;
-	if (access(path, R_OK) == 0)
-		return path; /* the TV has a real one: use it */
+	if (syscall(SYS_faccessat, AT_FDCWD, path, R_OK, 0) == 0)
+		return path; /* the TV has a real one: use it (raw syscall: access() is interposed below) */
 	alt = getenv("ATL_MACHINE_ID_FILE");
 	return alt && *alt ? alt : path;
 }
@@ -458,7 +458,45 @@ EXPORT int atlfix_openat(int dirfd, const char *path, int flags, ...)
 	return real_openat(dirfd, machine_id_path(path), flags, mode);
 }
 
-/* asm labels: with _FILE_OFFSET_BITS=64 (the default on newer toolchains) the headers redirect fopen to fopen64 */
+/* portal/glib may stat/access the path before opening it (ATL-6AF9C9: per-app id ready, portal
+ * still failed): redirect those checks too, plus openat64. */
+#include <sys/stat.h>
+static int (*real_access)(const char *, int);
+EXPORT int atlfix_access(const char *path, int mode) __asm__("access");
+EXPORT int atlfix_access(const char *path, int mode)
+{
+	if (!real_access)
+		real_access = dlsym(RTLD_NEXT, "access");
+	return real_access(machine_id_path(path), mode);
+}
+static int (*real_stat)(const char *, struct stat *);
+EXPORT int atlfix_stat(const char *path, struct stat *st) __asm__("stat");
+EXPORT int atlfix_stat(const char *path, struct stat *st)
+{
+	if (!real_stat)
+		real_stat = dlsym(RTLD_NEXT, "stat");
+	return real_stat(machine_id_path(path), st);
+}
+static int (*real_lstat)(const char *, struct stat *);
+EXPORT int atlfix_lstat(const char *path, struct stat *st) __asm__("lstat");
+EXPORT int atlfix_lstat(const char *path, struct stat *st)
+{
+	if (!real_lstat)
+		real_lstat = dlsym(RTLD_NEXT, "lstat");
+	return real_lstat(machine_id_path(path), st);
+}
+static int (*real_openat64)(int, const char *, int, ...);
+EXPORT int atlfix_openat64(int dirfd, const char *path, int flags, ...) __asm__("openat64");
+EXPORT int atlfix_openat64(int dirfd, const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & (O_CREAT | O_TMPFILE)) {
+		va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
+	}
+	if (!real_openat64)
+		real_openat64 = dlsym(RTLD_NEXT, "openat64");
+	return real_openat64 ? real_openat64(dirfd, machine_id_path(path), flags, mode) : -1;
+}
 EXPORT FILE *atlfix_fopen(const char *path, const char *mode) __asm__("fopen");
 EXPORT FILE *atlfix_fopen(const char *path, const char *mode)
 {
@@ -623,6 +661,8 @@ EXPORT unsigned atlfix_eglTerminate(void *dpy)
 __attribute__((constructor)) static void init(void)
 {
 	logit = getenv("ATLFIX_LOG") != NULL;
+	if (getenv("ATL_MACHINE_ID_FILE"))
+		fprintf(stderr, "atlfix: loaded, machine-id redirect -> %s\n", getenv("ATL_MACHINE_ID_FILE"));
 	const char *so = getenv("ATLFIX_STDOUT");
 	if (!so || strcmp(so, "full"))
 		setvbuf(stdout, NULL, _IOLBF, 0);
