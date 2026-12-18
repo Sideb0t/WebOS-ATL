@@ -141,3 +141,7 @@ closed after 3 s (`XDGSHIM_HOME_CLOSE`), because nothing tells it to pause.
 - **Android Backup (.ab):** `atldev.py restore <file.ab>` auto-matches the package inside to the
   installed app; `atldev.py backup <appid> <file.ab> --ab` exports unencrypted .ab. Encrypted .ab
   is refused clearly (password decryption not built). Keystore-bound secrets may not restore usable.
+- **Google-dependency check:** app cards list detected Google services (apkinfo.google_deps,
+  manifest+dex markers) with honest ATL impact in Ukrainian: degraded (runtime gstub patches
+  answer/no-op: ads, analytics, FCM, Cast, availability) vs blocker (Maps, Sign-In, Play
+  Integrity, Billing, Widevine -- never faked, no per-APK rewriting).
