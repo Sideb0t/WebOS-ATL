@@ -395,6 +395,109 @@ def dev_shell(appid, cmd):
         return False, "cannot run: %s" % e
 
 
+# ---------------------------------------------------------------- backup / restore (ADB-style, not ADB)
+# Developer mode + PIN only. FULL backup by default: the whole app folder -- app.apk, appinfo/icon,
+# launcher (bin/), run/home (private data, shared prefs, databases, files, cache), run/data,
+# run/settings.conf. Cache (run/home/.cache, run/data/app.apk_) is excluded only with cache=0.
+# Anything the manager user cannot read (app private data is 0700, another uid) is listed in the
+# manifest as excluded with the reason -- never silently partial. NOT redacted: it is the user's
+# own data and may contain tokens/accounts -- keep the file local, never upload it.
+CACHE_DIRS = (os.path.join("run", "home", ".cache"), os.path.join("run", "data", "app.apk_"))
+
+
+def dev_backup(appid, include_cache=True):
+    if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
+        return None, "unknown app"
+    base = os.path.join(APPS, appid)
+    entries, excluded = [], []
+    for root, dirs, files in os.walk(base):
+        rel_root = os.path.relpath(root, base)
+        if not include_cache and any(rel_root == c or rel_root.startswith(c + os.sep) for c in CACHE_DIRS):
+            excluded.append({"path": rel_root, "reason": "cache excluded by flag"})
+            dirs[:] = []
+            continue
+        for fn in files:
+            full = os.path.join(root, fn)
+            rel = os.path.relpath(full, base)
+            if os.path.islink(full):
+                excluded.append({"path": rel, "reason": "symlink -> %s" % os.readlink(full)})
+                continue
+            try:
+                with open(full, "rb") as f:
+                    f.read(1)
+            except OSError as e:
+                excluded.append({"path": rel, "reason": "unreadable by manager: %s" % e.strerror})
+                continue
+            entries.append(rel)
+    manifest = {"package": appid[len(PREFIX):], "appid": appid, "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "full": True, "include_cache": bool(include_cache), "files": {}, "excluded": excluded}
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for rel in sorted(entries):
+            full = os.path.join(base, rel)
+            data = open(full, "rb").read()
+            manifest["files"][rel] = {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data)}
+            tar.add(full, arcname=rel)
+        data = json.dumps(manifest, indent=1).encode()
+        ti = tarfile.TarInfo("manifest.json"); ti.size = len(data); ti.mtime = int(time.time())
+        tar.addfile(ti, io.BytesIO(data))
+    return buf.getvalue(), "full backup: %d files, %d excluded, %d bytes" % (len(entries), len(excluded), len(buf.getvalue()))
+
+
+def dev_restore(appid, data):
+    if not appid.startswith(PREFIX) or "/" in appid:
+        return False, "unknown app"
+    base = os.path.join(APPS, appid)
+    try:
+        tar = tarfile.open(fileobj=io.BytesIO(data), mode="r:gz")
+        manifest = json.loads(tar.extractfile("manifest.json").read().decode())
+    except Exception as e:
+        return False, "corrupt archive: %s" % e
+    if manifest.get("package") != appid[len(PREFIX):]:
+        return False, "manifest package %r does not match %r; refused" % (manifest.get("package"), appid[len(PREFIX):])
+    members = {m.name: m for m in tar.getmembers() if m.isfile() and m.name != "manifest.json"}
+    for name in members:
+        if name.startswith("/") or ".." in name.split("/"):
+            return False, "unsafe path in archive: %s; refused" % name
+    for name, meta in manifest.get("files", {}).items():
+        want = meta["sha256"] if isinstance(meta, dict) else meta
+        if name not in members:
+            return False, "archive is missing %s; refused" % name
+        if hashlib.sha256(tar.extractfile(members[name]).read()).hexdigest() != want:
+            return False, "hash mismatch for %s; refused" % name
+    if not os.path.isdir(base):
+        # clean install: install the APK from the archive through the normal manager path first,
+        # which regenerates launcher/registry; then data+config are restored over it.
+        if "app.apk" not in members:
+            return False, "app not installed and archive has no app.apk; refused"
+        os.makedirs(WORK, exist_ok=True)
+        tmp = os.path.join(WORK, "restore-%d.apk" % threading.get_ident())
+        with open(tmp, "wb") as f:
+            f.write(tar.extractfile(members["app.apk"]).read())
+        ok, msg = work(from_upload, tmp, "restore.apk")
+        if not ok or not os.path.isdir(base):
+            return False, "clean install from archive failed: %s" % msg
+    try:
+        dev_stop(appid)
+    except Exception:
+        pass
+    n = 0
+    for name, m in members.items():
+        if name in ("app.apk",) or name.startswith("bin/") or name in ("appinfo.json", "icon.png"):
+            continue  # regenerated by install; the archive copies stay as record
+        dest = os.path.join(base, name)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "wb") as f:
+            f.write(tar.extractfile(m).read())
+        try:
+            os.chmod(dest, m.mode or 0o644)
+        except OSError:
+            pass
+        n += 1
+    write_installed_registry()
+    return True, "restored %d data/config files from full backup of %s (%d excluded at backup time)" % (
+        n, manifest.get("date", "?"), len(manifest.get("excluded", [])))
+
 def app_version(appid):
     try:
         return json.load(open(os.path.join(APPS, appid, "appinfo.json"))).get("version")
@@ -3798,7 +3901,7 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
  '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
  (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
- '<div class=btns><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
+ '<div class=btns><a class=btn href="/api/dev/backup?id='+a.id+'">Backup</a><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
  '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
  if(s.auth===false){location.reload();return}
@@ -3866,6 +3969,17 @@ class H(http.server.BaseHTTPRequestHandler):
             q = urllib.parse.parse_qs(u.query)
             ok, msg = dev_log(q.get("id", [""])[0], q.get("file", ["app.log"])[0], q.get("tail", ["200"])[0])
             return self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
+        if u.path == "/api/dev/backup":
+            if not dev_enabled():
+                return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+            q = urllib.parse.parse_qs(u.query)
+            appid = q.get("id", [""])[0]
+            data, msg = dev_backup(appid, q.get("cache", ["1"])[0] != "0")
+            if data is None:
+                return self.send(404, json.dumps({"ok": False, "msg": msg}), "application/json")
+            name = "backup-%s.tar.gz" % appid[len(PREFIX):]
+            return self.send(200, data, "application/gzip",
+                             {"Content-Disposition": 'attachment; filename="%s"' % name})
         if u.path == "/icon":
             i = urllib.parse.parse_qs(u.query).get("id", [""])[0]
             if i.startswith(PREFIX) and "/" not in i:
@@ -3916,6 +4030,14 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, LOGIN % (CSS, "<p class='msg err'>Wrong PIN</p>"))
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
+        if path.path == "/api/dev/restore":
+            if not dev_enabled():
+                return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+            if n <= 0 or n > MAX_APK:
+                return self.send(400, json.dumps({"ok": False, "msg": "archive too big or empty"}), "application/json")
+            appid = urllib.parse.parse_qs(path.query).get("id", [""])[0]
+            ok, msg = dev_restore(appid, self.rfile.read(n))
+            return self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
         if path.path == "/api/upload":
             if n <= 0 or n > MAX_APK:
                 return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
