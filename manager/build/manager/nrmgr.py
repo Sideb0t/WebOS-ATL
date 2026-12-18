@@ -340,12 +340,17 @@ def write_installed_registry():
         # can parse the manifest; its private data stays 0700.
         peers = "".join("%s\t%s\n" % (a["package"], os.path.join(APPS, a["appid"], "app.apk"))
                         for a in apps if a["package"])
+        def _current(path):
+            try:
+                return open(path).read()
+            except OSError:
+                return None  # first run: no registry/cache/peer file yet, publish them below
         try:
-            if open(REGISTRY).read() != data:
+            if _current(REGISTRY) != data:
                 _publish(REGISTRY, data, 0o644)
             _publish(os.path.join(RUN, "registry-cache.json"), json.dumps(new_cache), 0o600)
             peer_path = os.path.join(RUN, "peer-apps.txt")
-            if not os.path.exists(peer_path) or open(peer_path).read() != peers:
+            if _current(peer_path) != peers:
                 _publish(peer_path, peers, 0o644)
         except OSError as e:
             log("registry not written:", repr(e))
@@ -702,7 +707,7 @@ GENERAL = os.path.join(RUN, "general.conf")
 # towards it), before webOS restarts the TV. On by default, at 10 MB (the runtime's own level is 20 MB): low enough
 # that an app with a burst of memory (4K video) keeps running, still a margin before the TV restarts.
 MEMGUARD_MB = 10
-GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off"}
+GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "on"}
 
 
 def read_general():
@@ -713,6 +718,8 @@ def read_general():
                 g["memguard"] = "on" if line.strip().endswith("=1") else "off"
             if line.startswith("DEVMODE="):
                 g["devmode"] = "on" if line.strip().endswith("=1") else "off"
+            if line.startswith("PINMODE="):
+                g["pinmode"] = "on" if line.strip().endswith("=1") else "off"
     except OSError:
         pass
     return g
@@ -728,7 +735,10 @@ def _general_text(g):
             "# memory guard: close an app below this many MB free on the TV (0 = never)\n"
             "ENV_ATL_LOWMEM_EXIT_MB=%d\n"
             "# developer mode (page /api/dev/*, atldev.py; not ADB): off unless the General switch is on\n"
-            "DEVMODE=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0))
+            "DEVMODE=%d\n"
+            "# PIN code for the manager page: on unless the owner turned it off in General settings\n"
+            "PINMODE=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
+                              1 if g.get("pinmode", "on") == "on" else 0))
 
 
 def write_general(g):
@@ -746,12 +756,14 @@ def write_general(g):
         return False
 
 
-def set_general(memguard=None, devmode=None):
+def set_general(memguard=None, devmode=None, pinmode=None):
     g = read_general()
     if memguard in ("on", "off"):
         g["memguard"] = memguard
     if devmode in ("on", "off"):
         g["devmode"] = devmode
+    if pinmode in ("on", "off"):
+        g["pinmode"] = pinmode
     if not write_general(g):
         return False, "cannot save the general settings"
     return True, "saved: applies the next time each app starts"
@@ -4011,12 +4023,16 @@ const CHEV='<svg width=18 height=18 viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" f
 $('genchev').innerHTML=CHEV;let lastGen='';
 function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'" data-v='+v+' onclick="gset(this)">'+t+'</button>';
  const d=(v,t)=>'<button class="'+((g.devmode||'off')==v?'sel':'')+'" data-v='+v+' onclick="dset(this)">'+t+'</button>';
+ const p=(v,t)=>'<button class="'+((g.pinmode||'on')==v?'sel':'')+'" data-v='+v+' onclick="pset(this)">'+t+'</button>';
  return '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
  '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'+
  '<div class=row2><span class=lbl>Developer mode</span><span class=seg>'+d('off','Off')+d('on','On')+'</span></div>'+
- '<div class=hint>Off (the default). On: this page\'s PIN session gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'}
+ '<div class=hint>Off (the default). On: the PIN session of this page gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'+
+ '<div class=row2><span class=lbl>PIN code</span><span class=seg>'+p('off','Off')+p('on','On')+'</span></div>'+
+ '<div class=hint>On (the default): the page asks for the PIN from the TV screen; a correct PIN is remembered on this phone for 30 days. Off: no PIN at all — anyone on your home network who opens this address can install and remove apps, and with Developer mode on also use its endpoints. Only turn it off on a network you trust.</div>'}
 async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function dset(e){const j=await api('/api/general',JSON.stringify({devmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
  '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; '+a.mb+' MB</div></div>'+
@@ -4038,7 +4054,7 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  (a.gdeps&&a.gdeps.length?'<div class=hint>Google: '+a.gdeps.map(g=>esc(g.name)+' — '+esc(g.note_ua)).join('; ')+'</div>':'')+
  '<div class=btns><a class=btn href="/api/dev/backup?id='+a.id+'">Backup</a><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
  '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
-async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
+async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>Cannot reach the TV manager. Is ATL WebOS still open on the TV?</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
  $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;
@@ -4057,11 +4073,35 @@ LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport co
 <form method=post action=/pin><input name=pin inputmode=numeric maxlength=4 autocomplete=off autofocus><br><button>Continue</button></form>%s</div></body></html>"""
 
 _session_secret = secrets.token_hex(24)
+_remembered_secret = {"v": None}
 
 
 def session_token():
-    """login cookie value: valid for this run of the manager only (the secret lives in memory, the PIN is new)"""
+    """login cookie value for this run of the manager (the secret lives in memory, the PIN is new)"""
     return hashlib.sha256((_session_secret + ":" + pin()).encode()).hexdigest()[:40]
+
+
+def remembered_token():
+    """long-lived login cookie value: a secret kept in run/secret (0600), so a phone that entered the PIN
+    once is remembered for 30 days across manager restarts and new PINs. Deleting run/secret forgets all."""
+    if _remembered_secret["v"] is None:
+        p = os.path.join(RUN, "secret")
+        try:
+            v = open(p).read().strip()
+        except OSError:
+            v = ""
+        if len(v) < 32:
+            v = secrets.token_hex(24)
+            try:
+                _publish(p, v, 0o600)
+            except OSError:
+                pass  # flash full: remembered login just will not survive a restart
+        _remembered_secret["v"] = v
+    return hashlib.sha256(("remembered:" + _remembered_secret["v"]).encode()).hexdigest()[:40]
+
+
+def pin_required():
+    return read_general().get("pinmode", "on") == "on"
 
 
 
@@ -4070,7 +4110,10 @@ class H(http.server.BaseHTTPRequestHandler):
         pass
 
     def authed(self):
-        return ("nrsid=" + session_token()) in (self.headers.get("Cookie") or "")
+        if not pin_required():
+            return True  # owner turned the PIN off in General settings (LAN risk warned there)
+        cookie = self.headers.get("Cookie") or ""
+        return ("nrsid=" + session_token()) in cookie or ("nrsid=" + remembered_token()) in cookie
 
     def send(self, code, body, ctype="text/html; charset=utf-8", extra=None):
         b = body.encode() if isinstance(body, str) else body
@@ -4167,7 +4210,7 @@ class H(http.server.BaseHTTPRequestHandler):
             body = self.rfile.read(min(n, 1000)).decode(errors="replace")
             result, left = pin_attempt(urllib.parse.parse_qs(body).get("pin", [""])[0])
             if result == "ok":
-                return self.send(303, "", extra={"Location": "/", "Set-Cookie": "nrsid=%s; Path=/; HttpOnly; SameSite=Strict" % session_token()})
+                return self.send(303, "", extra={"Location": "/", "Set-Cookie": "nrsid=%s; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000" % remembered_token()})
             if result == "locked":
                 m = max(1, int((left + 59) // 60))
                 return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minute%s</p>" % (m, "" if m == 1 else "s")))
@@ -4231,7 +4274,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = work(storage_move, str(body.get("id", "")), str(body.get("to", "")))
             elif path.path == "/api/general":
                 ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None,
-                                  body.get("devmode") if body.get("devmode") in ("on", "off") else None)
+                                  body.get("devmode") if body.get("devmode") in ("on", "off") else None,
+                                  body.get("pinmode") if body.get("pinmode") in ("on", "off") else None)
             elif path.path == "/api/settings" and "startup" in body:
                 ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
@@ -4324,10 +4368,7 @@ def main():
     except Exception as e:
         log("usb startup check:", repr(e))
     pin()
-    try:  # the long-lived cookie secret of earlier versions
-        os.remove(os.path.join(RUN, "secret"))
-    except OSError:
-        pass
+    remembered_token()  # create run/secret once; remembered phones stay logged in across restarts
     # /tmp/atlnr/atl is shared in sticky /tmp. A removed manager can leave it pointing at a deleted rt, and
     # another uid can't unlink it. Repair it if we can, otherwise say so on the page (a TV restart clears /tmp).
     try:
