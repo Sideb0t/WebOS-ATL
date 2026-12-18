@@ -14,9 +14,11 @@ Features" - PackageManager reported none; report the TV's real set.
  2 files changed, 34 insertions(+), 2 deletions(-)
 
 diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+index 157dfec..f135257 100644
 --- a/src/api-impl/android/atl/ATLExternalLaunch.java
 +++ b/src/api-impl/android/atl/ATLExternalLaunch.java
-@@ -36,7 +36,9 @@ public final class ATLExternalLaunch {
+@@ -28,8 +28,10 @@ public final class ATLExternalLaunch {
+ 	/* true when the intent was handed to another app (the caller must not handle it) */
  	public static boolean tryLaunch(Intent intent) {
  		String req = System.getenv("ATL_LAUNCH_REQ");
 -		if (req == null || req.isEmpty() || intent == null)
@@ -24,10 +26,10 @@ diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/andr
 +			Slog.i(TAG, "launch bridge: no ATL_LAUNCH_REQ, intent stays in app: " + intent);
  			return false;
 +		}
- 		String pkgName = null, className = "";
- 		ComponentName cn = intent.getComponent();
- 		if (cn != null) {
-@@ -52,8 +54,10 @@ public final class ATLExternalLaunch {
+ 		/* in-app install: no package installer exists inside ATL, hand it to the manager */
+ 		String act = intent.getAction();
+ 		String data = intent.getData() == null ? "" : intent.getData().toString();
+@@ -116,8 +118,10 @@ public final class ATLExternalLaunch {
  			    || (intent.getData() == null && intent.getType() == null))
  				return false;
  			String[] peer = resolvePeer(intent, primary.pkg.packageName);
@@ -39,7 +41,7 @@ diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/andr
  			pkgName = peer[0];
  			className = peer[1];
  		}
-@@ -63,8 +67,10 @@ public final class ATLExternalLaunch {
+@@ -127,8 +131,10 @@ public final class ATLExternalLaunch {
  			return false;
  		/* null when not installed or not visible to the caller (Android 11 rules) */
  		PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(pkgName);
