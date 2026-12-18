@@ -1,0 +1,104 @@
+From: Vitalii fixes <sidebot@local>
+Date: Sat, 19 Dec 2026 00:40:00 +0100
+Subject: [PATCH] tv32: stream VIEW goes to external player, not web-update;
+ log every play intent handoff
+
+Log ATL-FC78F3 (Manager 0.2.251): HD VideoBox invoked no player, internal
+or external, and no play intent/stream lines were visible. Root cause in
+zz95129: every implicit http/https VIEW whose host the caller does not
+claim is handed to the manager as install.req kind=web BEFORE implicit
+peer resolution - including an https .m3u8 stream typed video/*, which
+is exactly the external-player intent. A stream is not an update page:
+video/stream MIME or a media path (.m3u8/.mpd/.mp4/.mkv/.avi/.mov/.ts/
+.webm/.mp3/.aac/.flac) skips the web intercept and falls through to peer
+player resolution. resolvePeer now matches MIME (wildcard + HLS/DASH via
+atlMatchesType) and scheme, not action alone, and logs candidates.
+tryLaunch logs every decision: action/data/type/component at entry.
+---
+ src/api-impl/android/atl/ATLExternalLaunch.java | 45 +++++++++++++++++++++----
+ 1 file changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+--- a/src/api-impl/android/atl/ATLExternalLaunch.java
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -28,6 +28,10 @@ public final class ATLExternalLaunch {
+ 	/* true when the intent was handed to another app (the caller must not handle it) */
+ 	public static boolean tryLaunch(Intent intent) {
++		/* every play/launch decision is logged (ATL-FC78F3: VideoBox silence) */
++		Slog.i(TAG, "launch bridge: tryLaunch action=" + (intent == null ? null : intent.getAction())
++		    + " data=" + (intent == null ? null : intent.getData())
++		    + " type=" + (intent == null ? null : intent.getType())
++		    + " component=" + (intent == null ? null : intent.getComponent())
++		    + " package=" + (intent == null ? null : intent.getPackage()));
+ 		String req = System.getenv("ATL_LAUNCH_REQ");
+ 		if (req == null || req.isEmpty() || intent == null) {
+ 			Slog.i(TAG, "launch bridge: no ATL_LAUNCH_REQ, intent stays in app: " + intent);
+@@ -61,9 +65,20 @@ public final class ATLExternalLaunch {
+ 			Slog.i(TAG, "install request for manager: " + data);
+ 			return true;
+ 		}
++		/* a stream/media VIEW is a play intent, not an update page: zz95129 handed every
++		 * foreign-host http/https VIEW to the manager kind=web before peer resolution,
++		 * so an https .m3u8 typed video/* never reached an external player and HD
++		 * VideoBox playback silently did nothing (ATL-FC78F3, 2026-12-19). */
++		String lowData = data.toLowerCase();
++		String lowType = type == null ? "" : type.toLowerCase();
++		boolean media = lowType.startsWith("video/") || lowType.startsWith("audio/")
++		    || lowType.equals("application/vnd.apple.mpegurl") || lowType.equals("application/x-mpegurl")
++		    || lowType.equals("application/mpegurl") || lowType.equals("application/dash+xml")
++		    || lowData.contains(".m3u8") || lowData.contains(".mpd") || lowData.contains(".mp4")
++		    || lowData.contains(".mkv") || lowData.contains(".avi") || lowData.contains(".mov")
++		    || lowData.contains(".webm") || lowData.contains(".ts?") || lowData.endsWith(".ts")
++		    || lowData.contains(".mp3") || lowData.contains(".aac") || lowData.contains(".flac");
++		if (media)
++			Slog.i(TAG, "launch bridge: media VIEW, external-player path (not web update): " + intent);
+ 		/* web link (app update page etc.): an implicit http/https VIEW whose host this app does not
+ 		 * claim in any activity filter must not resolve back to its own activity (YouTube Pro update
+ 		 * dialog loop, 2026-12-18). Hand it to the manager as a web install request: the manager
+ 		 * fetches the page, finds an .apk link and installs only after the owner confirms, or opens
+ 		 * the TV browser. Own deep links (filter names this host and path) stay with the app. */
+-		if ("android.intent.action.VIEW".equals(act) && intent.getComponent() == null
++		if (!media && "android.intent.action.VIEW".equals(act) && intent.getComponent() == null
+ 		    && (data.startsWith("http://") || data.startsWith("https://"))) {
+ 			ATLLoadedApp self = ATLLoadedApp.getPrimaryApplication();
+ 			String host = intent.getData().getHost();
+@@ -180,18 +195,34 @@ public final class ATLExternalLaunch {
+ 		return true;
+ 	}
+ 
+-	/* first visible peer package with an exported activity matching the intent action */
++	/* first visible peer whose exported activity filter matches action + MIME + scheme;
++	 * action alone could pick any VIEW handler instead of a player (ATL-FC78F3) */
+ 	private static String[] resolvePeer(Intent intent, String self) {
++		String scheme = intent.getData() == null ? null : intent.getData().getScheme();
+ 		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
+ 			if (p.packageName.equals(self) || ATLLoadedApp.play_services.contains(p.packageName))
+ 				continue;
+ 			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
+ 				continue;
+ 			for (PackageParser.Activity activity : p.activities) {
+ 				if (!activity.info.exported)
+ 					continue;
+ 				for (PackageParser.IntentInfo filter : activity.intents) {
+-					if (filter.matchAction(intent.getAction()))
++					if (!filter.matchAction(intent.getAction()))
++						continue;
++					if (intent.getType() != null && filter.countDataTypes() > 0
++					    && !filter.atlMatchesType(intent.getType()))
++						continue;
++					if (scheme != null && filter.countDataSchemes() > 0
++					    && !filter.hasDataScheme(scheme))
++						continue;
++					Slog.i(TAG, "launch bridge: peer candidate " + p.packageName + "/"
++					    + activity.className + " for " + intent);
++					if (intent.getType() == null || filter.countDataTypes() > 0)
+ 						return new String[] { p.packageName, activity.className };
+ 				}
+ 			}
+ 		}
++		Slog.i(TAG, "launch bridge: resolvePeer found no candidate for " + intent);
+ 		return null;
+ 	}
+ 
+-- 
+2.43.0

@@ -242,6 +242,148 @@ def lunapub(uri, payload, n=1, wait_ms=0, timeout=60):
         return "error: %r" % (e,)
 
 
+
+# ---- TV remote / screen / touch from the phone page (v253) ----
+# Manager may stay alive while panel is dark (standby/background). Wake panel is a Luna call;
+# true power-off needs Wake-on-LAN (LG setting) and then manager must start again. Private Luna
+# services may be denied to a developer app: try luna-send then luna-send-pub, log both, honest UI.
+TV_REMOTE_FILE=os.path.join(RUN,"tv-remote.json")
+def _luna_try(uri,payload,timeout=8):
+    outs=[]
+    for exe in ("luna-send","luna-send-pub"):
+        try:
+            r=subprocess.run([exe,"-n","1",uri,json.dumps(payload)],stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=timeout,universal_newlines=True)
+            out=(r.stdout or "").strip(); outs.append(exe+": "+out[:300])
+            if '"returnValue":true' in out.replace(" ","") or '"returnValue": true' in out:
+                log("tv-remote ok",uri,exe,out[:200]); return True,out
+        except Exception as e:
+            outs.append(exe+": "+repr(e))
+    log("tv-remote FAILED",uri," | ".join(outs)[:600])
+    return False," | ".join(outs)
+
+def tv_network():
+    macs=[]
+    try:
+        for name in sorted(os.listdir("/sys/class/net")):
+            if name=="lo": continue
+            try:
+                mac=open("/sys/class/net/%s/address"%name).read().strip()
+                state=open("/sys/class/net/%s/operstate"%name).read().strip()
+            except OSError: continue
+            if re.match(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$",mac,re.I) and mac!="00:00:00:00:00:00":
+                macs.append((0 if state=="up" else 1,name,mac))
+    except OSError: pass
+    macs.sort(); mac=macs[0][2] if macs else ""; ip=""
+    try: ip=tv_ip()
+    except Exception: pass
+    data={"mac":mac,"ip":ip,"iface":macs[0][1] if macs else ""}
+    try:
+        old=json.load(open(TV_REMOTE_FILE))
+        if isinstance(old,dict):
+            data["mac"]=mac or old.get("mac",""); data["ip"]=ip or old.get("ip","")
+    except Exception: pass
+    try:
+        os.makedirs(RUN,exist_ok=True); _publish(TV_REMOTE_FILE,json.dumps(data),0o600)
+    except Exception: pass
+    return data
+
+def wol_send(mac,ip=""):
+    try: raw=bytes.fromhex(mac.replace(":","").replace("-",""))
+    except Exception: return False,"немає MAC телевізора"
+    if len(raw)!=6: return False,"поганий MAC телевізора"
+    pkt=b"\xff"*6+raw*16; targets=["255.255.255.255"]
+    if ip and ip.count(".")==3: targets.append(ip.rsplit(".",1)[0]+".255")
+    sent=0
+    for host in targets:
+        for port in (9,7):
+            try:
+                so=socket.socket(socket.AF_INET,socket.SOCK_DGRAM); so.setsockopt(socket.SOL_SOCKET,socket.SO_BROADCAST,1)
+                so.sendto(pkt,(host,port)); so.close(); sent+=1
+            except OSError as e: log("wol failed",host,port,repr(e))
+    log("wol sent",mac,targets,sent)
+    return sent>0,("Wake-on-LAN надіслано на %s. У LG має бути увімкнено Wake on LAN / Mobile TV On."%mac if sent else "Wake-on-LAN не надіслано")
+
+_TV_KEYS={"up":("UP",103),"down":("DOWN",108),"left":("LEFT",105),"right":("RIGHT",106),"ok":("ENTER",28),"back":("BACK",412),"home":("HOME",102),"menu":("MENU",139),"exit":("EXIT",174),"info":("INFO",358),"power":("POWER",116),"volup":("VOLUMEUP",115),"voldown":("VOLUMEDOWN",114),"mute":("MUTE",113)}
+def tv_remote(action,body=None):
+    body=body or {}; net=tv_network()
+    if action=="wol": return wol_send(net.get("mac",""),net.get("ip",""))
+    if action in ("wake_panel","sleep_panel"):
+        meth="turnOnScreen" if action=="wake_panel" else "turnOffScreen"
+        ok,out=_luna_try("luna://com.webos.service.tvpower/power/"+meth,{})
+        if ok: return True,("екран телевізора увімкнено" if meth=="turnOnScreen" else "екран телевізора вимкнено, менеджер лишається живим")
+        return False,"webOS не дозволив керувати екраном з менеджера: "+out[:240]
+    if action=="launch_atl":
+        ok,out=_luna_try("luna://com.webos.applicationManager/launch",{"id":MANAGER_ID})
+        return ok,("ATL WebOS відкрито на телевізорі" if ok else "не вдалося відкрити ATL: "+out[:200])
+    if action=="home":
+        ok,out=_luna_try("luna://com.webos.applicationManager/launch",{"id":"com.webos.app.home"})
+        if ok: return True,"домашній екран телевізора"
+    if action in ("volup","voldown","mute"):
+        meth={"volup":"volumeUp","voldown":"volumeDown","mute":"setMute"}[action]
+        payload={"mute":True} if action=="mute" else {}
+        ok,out=_luna_try("luna://com.webos.audio/"+meth,payload)
+        if ok: return True,"гучність: "+action
+    if action in _TV_KEYS:
+        name,code=_TV_KEYS[action]
+        ok,out=_luna_try("luna://com.webos.service.networkinput/sendSpecialKey",{"key":name})
+        if not ok: ok,out=_luna_try("luna://com.webos.service.networkinput/test/sendKeyCode",{"keyCode":code})
+        return ok,(("клавіша "+name+" надіслана") if ok else "webOS не прийняв клавішу "+name+": "+out[:240])
+    if action in ("tap","swipe"):
+        try:
+            x=max(0,min(1919,int(float(body.get("x",0))*1920))); y=max(0,min(1079,int(float(body.get("y",0))*1080)))
+            x2=max(0,min(1919,int(float(body.get("x2",body.get("x",0)))*1920))); y2=max(0,min(1079,int(float(body.get("y2",body.get("y",0)))*1080)))
+        except Exception: return False,"погані координати дотику"
+        # Pointer socket is the documented webOS path; some firmwares deny it to dev apps.
+        ok,out=_luna_try("luna://com.webos.service.networkinput/getPointerInputSocket",{})
+        sock=""
+        m=re.search(r'"socketPath"\s*:\s*"([^"]+)"',out or "")
+        if m: sock=m.group(1)
+        if sock:
+            try:
+                so=socket.socket(socket.AF_UNIX,socket.SOCK_STREAM); so.settimeout(3); so.connect(sock)
+                def send(t,xx,yy): so.sendall(("type:%s\nx:%d\ny:%d\n\n"%(t,xx,yy)).encode())
+                send("move",x,y); send("button",x,y)
+                if action=="swipe":
+                    for i in range(1,9): send("move",int(x+(x2-x)*i/8),int(y+(y2-y)*i/8)); time.sleep(0.03)
+                so.close(); log("tv touch ok",action,x,y,x2,y2)
+                return True,("тап %d,%d на телевізорі"%(x,y) if action=="tap" else "свайп на телевізорі")
+            except Exception as e:
+                log("tv touch socket failed",repr(e)); out=repr(e)
+        return False,"webOS не дав сенсорний ввід менеджеру (pointer socket): "+str(out)[:240]
+    return False,"невідома команда пульта"
+
+def tv_screen():
+    """(jpeg_bytes,error) low-res capture; panel off / denied service = honest error."""
+    path=os.path.join(RUN,"tv-screen.jpg")
+    for svc in ("com.webos.service.tv.capture","com.webos.service.capture"):
+        for method in ("DISPLAY","SCREEN"):
+            try: os.unlink(path)
+            except OSError: pass
+            ok,out=_luna_try("luna://%s/executeOneShot"%svc,{"path":path,"method":method,"format":"JPG","width":960,"height":540},timeout=10)
+            try:
+                data=open(path,"rb").read()
+            except OSError: data=b""
+            if data[:2]==b"\xff\xd8" and len(data)>1000:
+                log("tv screen ok",svc,method,len(data)); return data,""
+            log("tv screen no image",svc,method,ok,out[:200],len(data))
+    return b"","екран недоступний: панель вимкнена або webOS забороняє capture менеджеру. Спочатку Wake / увімкни екран."
+
+def diagnostics_state():
+    try:
+        lights,line=tv_status()
+    except Exception as e:
+        return {"lights":[],"line":"","explain":"діагностика не прочиталася: %r"%e}
+    d={x[1]:x for x in lights}
+    gpu=d.get("Screen on GPU",("none","","")); skia=d.get("Skia on GPU",("none","","")); vid=d.get("HW video",("none","","")); av=d.get("A/V pipeline",("none","",""))
+    if gpu[0]=="bad":
+        expl="Червоний GPU = інтерфейс малюється на CPU (Mali-G52 / webOS 8.4 перевірка вікна не пройшла). Skia-warning — наслідок цього. Відео декодує окремий TV-декодер Starfish/NDL, не GPU: сірий A/V означає, що кадр відео ще не дійшов до декодера, а не що GPU блокує фільм. Старт фільму ламає передача stream/player intent."
+    elif gpu[0]=="ok":
+        expl="GPU малює інтерфейс. Відео окремо декодує TV-декодер Starfish/NDL; A/V стане зеленим тільки після першого показаного кадру."
+    else:
+        expl="GPU ще не перевірено реальним застосунком. Відео декодує окремий TV-декодер Starfish/NDL; сірий A/V = кадр ще не показано."
+    return {"lights":[{"state":a,"label":b,"detail":c} for a,b,c in lights],"line":line,"explain":expl,
+            "gpu":gpu[0],"skia":skia[0],"video":vid[0],"av":av[0]}
+
 # ------------------------------------------------------------------ apps
 _GDEPS_CACHE = {}
 
@@ -3324,7 +3466,7 @@ def _video_outcome(v):
         m = re.search(pat, last)
         if m:
             return "bad", codec, m.group(1)[:80]
-    return None  # opened, but nothing shown yet (closed at once): says nothing
+    return "warn", codec, "decoder opened but no frame was shown (stream/player handoff, not GPU)"
 
 
 def tv_status():
@@ -3386,6 +3528,8 @@ def tv_status():
         vo = _video_outcome(v) if v else None
         if not video and vo:
             video = (vo[0], "HW video", "%s: %s %s (%s)" % (title, vo[1].upper(), vo[2], when(t)))
+        if not av and vo and vo[0] == "warn":
+            av = ("warn", "A/V pipeline", "%s: video opened, no frame shown yet (%s)" % (title, when(t)))
         if not av and vo and vo[0] == "ok":
             last = v[v.rfind("] atlvdec: OPEN codec="):]
             if "Mode B: loaded with the app's audio" in last:
@@ -4829,6 +4973,24 @@ def auto_logsend_once(sender=send_log):
 # /tmp/atlnr/install-<appid>.req; the manager polls that folder, lists pending requests on the
 # page, and only installs after the owner taps confirm. Data is preserved by normal install.
 INSTALL_REQ_DIR = "/tmp/atlnr"
+_pending_seen=set()
+def pending_installs_watch():
+    """New in-app install/web-update request must be visible even if phone page is closed:
+    TV toast + status + log once per file. Install still only after owner confirm."""
+    while True:
+        try:
+            for p in pending_installs():
+                if p["file"] in _pending_seen: continue
+                _pending_seen.add(p["file"])
+                what=("сторінка оновлення" if p.get("kind")=="web" else "запит встановлення")
+                msg="ATL: %s від %s — відкрий менеджер на телефоні і підтвердь встановлення" % (what,p.get("from") or p.get("package") or "застосунку")
+                log("pending install visible:",p); status(msg)
+                out=lunapub("luna://com.webos.notification/createToast",{"message":msg[:180]},timeout=10)
+                log("pending install toast reply:",out[:200])
+            _pending_seen.intersection_update({p["file"] for p in pending_installs()})
+        except Exception as e:
+            log("pending install watch failed:",repr(e))
+        time.sleep(2)
 
 def pending_installs():
     out = []
@@ -4849,7 +5011,8 @@ def pending_installs():
             continue
         out.append({"file": n, "from": n[len("install-"):-len(".req")],
                     "kind": req.get("kind", ""), "action": req.get("action", ""), "data": req.get("data", ""),
-                    "package": req.get("package", "")})
+                    "package": req.get("package", ""),
+                    "hint": ("Натисни підтвердження: менеджер сам відкриє сторінку, знайде .apk, скачає і встановить зі збереженням даних. Без підтвердження нічого не качається." if req.get("kind")=="web" else "Встановлення тільки після твого підтвердження, дані збережуться.")})
     return out
 
 def _web_update_install(url, package):
@@ -5004,6 +5167,18 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
 <header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
 <div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
+<div class=card><h2>Пульт і екран телевізора</h2>
+<div class=hint id=tvnet>MAC/IP завантажуються...</div>
+<div class=hint>Панель темна, але менеджер живий: «Увімкнути екран» будить тільки панель. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; тап/свайп по картинці йде в координати ТВ, якщо webOS дозволить pointer socket.</div>
+<div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
+<div style="text-align:center;margin:10px 0"><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none">
+<div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
+<div style="display:grid;grid-template-columns:repeat(3,72px);gap:8px;justify-content:center">
+<span></span><button onclick="tvRemote('up')">▲</button><span></span>
+<button onclick="tvRemote('left')">◀</button><button onclick="tvRemote('ok')">OK</button><button onclick="tvRemote('right')">▶</button>
+<span></span><button onclick="tvRemote('down')">▼</button><span></span></div>
+<div class=btns style="justify-content:center"><button class=ghost onclick="tvRemote('back')">Назад</button><button class=ghost onclick="tvRemote('home')">Home</button><button class=ghost onclick="tvRemote('menu')">Menu</button><button class=ghost onclick="tvRemote('voldown')">Гучн −</button><button class=ghost onclick="tvRemote('mute')">Mute</button><button class=ghost onclick="tvRemote('volup')">Гучн +</button></div></div>
+<div class=card><h2>Діагностика GPU / відео</h2><div id=diag><div class=empty>Loading...</div></div></div>
 <div class=card><h2 data-uk="Додати застосунок" data-en="Add an app">Додати застосунок</h2>
 <div class=drop id=drop onclick="document.getElementById('file').click()"><b data-uk="Вибери застосунок або кинь сюди" data-en="Choose an app or drop it here">Вибери застосунок або кинь сюди</b>
 <small>APK, APKS, XAPK, APKM або бекап .ab &middot; 32-bit ARM</small></div>
@@ -5210,11 +5385,23 @@ function catalogCard(items,updates){if(!items)return '<div class=empty>Loading..
  (up[c.id]?'<button onclick="updInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+t('update')+' '+esc(up[c.id].latest_ver)+'</button> ':'')+
  '<button class="'+(c.installed?'ghost':'')+'" onclick="catInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+(c.installed?t('reinstall'):t('install'))+'</button></span></div><div class=hint>'+esc(c.note)+'</div>').join('')}
 function pendingCard(items){const card=$('pendcard');if(!items||!items.length){card.hidden=true;return}
- card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+(p.kind=='web'?'Сторінка оновлення: ':'')+esc(p.data)+'</span></div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
+ card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+(p.kind=='web'?'Сторінка оновлення: ':'')+esc(p.data)+'</span></div><div class=hint>'+esc(p.hint||'')+'</div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
+let tvTimer=null,tvTouch=null;
+async function tvRemote(a,extra){const m=$('tvmsg');try{const j=await (await fetch('/api/tv-remote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action:a},extra||{}))})).json();m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err')}catch(e){m.textContent='менеджер недоступний';m.className='msg err'}}
+function tvScreen(on){const img=$('tvscreen');if(tvTimer){clearInterval(tvTimer);tvTimer=null}if(!on){img.removeAttribute('src');return}
+ const load=()=>{img.src='/api/tv-screen?t='+Date.now()};load();tvTimer=setInterval(load,700);
+ img.onerror=()=>{$('tvmsg').textContent='Екран недоступний: спочатку Wake / увімкни екран, або webOS забороняє capture.';$('tvmsg').className='msg err'}}
+(function(){const img=document.getElementById('tvscreen');if(!img)return;
+ const pos=e=>{const r=img.getBoundingClientRect();const t=e.touches?e.touches[0]:e;return{x:Math.max(0,Math.min(1,(t.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(t.clientY-r.top)/r.height))}};
+ img.addEventListener('pointerdown',e=>{tvTouch=pos(e)});img.addEventListener('pointerup',e=>{if(!tvTouch)return;const p=pos(e);const d=Math.hypot(p.x-tvTouch.x,p.y-tvTouch.y);
+  if(d<0.02)tvRemote('tap',p);else tvRemote('swipe',{x:tvTouch.x,y:tvTouch.y,x2:p.x,y2:p.y});tvTouch=null})})();
+function diagCard(d){if(!d||!d.lights)return '<div class=empty>Loading...</div>';
+ const icon=s=>s=='ok'?'● зелений':s=='warn'?'● жовтий':s=='bad'?'● червоний X':'● сірий';
+ return '<div class=hint>'+esc(d.line||'')+'</div>'+d.lights.map(x=>'<div class=row2><span class=lbl>'+esc(x.label)+'</span><span>'+icon(x.state)+' — '+esc(x.detail)+'</span></div>').join('')+'<div class=hint>'+esc(d.explain||'')+'</div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>'+t('cantreach')+'</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);alfaCard(s.alfabox);selfUpdCard(s.self_update);
+ $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);
  if(s.general&&s.general.uilang&&s.general.uilang!=LANG){LANG=s.general.uilang;applyLang();last='';lastGen=''}
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
@@ -5299,6 +5486,11 @@ class H(http.server.BaseHTTPRequestHandler):
             if u.path == "/api/state":
                 return self.send(200, json.dumps({"auth": False}), "application/json")
             return self.send(200, LOGIN % (CSS, ""))
+        if u.path == "/api/tv-screen":
+            data, err = tv_screen()
+            if data:
+                return self.send(200, data, "image/jpeg")
+            return self.send(503, json.dumps({"ok": False, "msg": err}, ensure_ascii=False), "application/json")
         if u.path == "/api/dev/log":
             if not dev_enabled():
                 return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
@@ -5362,7 +5554,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
-                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):
@@ -5433,7 +5625,9 @@ class H(http.server.BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(min(n, 10000)) or b"{}")
             except ValueError:
                 body = {}
-            if path.path == "/api/catalog":
+            if path.path == "/api/tv-remote":
+                ok, msg = tv_remote(str(body.get("action", "")), body)
+            elif path.path == "/api/catalog":
                 ok, msg = work(catalog_install, str(body.get("id", "")))
             elif path.path == "/api/cache-clear":
                 ok, msg = clear_cache(str(body.get("id", "")))
@@ -5620,6 +5814,8 @@ def main():
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
+    threading.Thread(target=pending_installs_watch, daemon=True).start()  # YouTube/web update visible: toast+status
+    log("tv network", tv_network())
     log("listening on", PORT)
     srv.serve_forever()
 
