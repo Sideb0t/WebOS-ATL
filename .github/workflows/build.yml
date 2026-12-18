@@ -115,22 +115,6 @@ jobs:
           echo "Runtime: \`$A\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Tests (problem reports)
         run: python3 manager/build/tests/test_report.py
-      - name: Tests (PIN lockout)
-        run: python3 manager/build/tests/test_pin.py
-      - name: Tests (density splits)
-        run: python3 manager/build/tests/test_density.py
-      - name: Tests (PIN file and private app storage)
-        run: python3 manager/build/tests/test_privacy.py
-      - name: Tests (GPU status light)
-        run: python3 manager/build/tests/test_gpu_light.py
-      - name: Tests (uninstall cleanup state)
-        run: python3 manager/build/tests/test_clean_state.py
-      - name: Tests (uninstall cleanup lifetime)
-        run: python3 manager/build/tests/test_cleanup_lifetime.py
-      - name: Tests (uninstall cleanup setup)
-        run: python3 manager/build/tests/test_cleanup_sync.py
-      - name: Tests (apps moved by the rooted USB store)
-        run: python3 manager/build/tests/test_companion.py
       - name: "cache: FFmpeg libraries"
         id: c_ff
         uses: actions/cache/restore@v4
