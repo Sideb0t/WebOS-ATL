@@ -188,5 +188,18 @@ if [ -n "$bad" ]; then
 	M=${M# / }
 	fail "${M:-$DEF}"
 fi
-kill $UI $WEB $SHIM 2>/dev/null
+kill $UI $SHIM 2>/dev/null
+# Background page: the window closed normally (Home / another app hid it), but the phone page keeps
+# serving for a while, so installing from the phone works with ATL minimized on the TV. SAM's TERM
+# (app removed, TV shutting down) still stops it at once. After the timeout the app ends fully and
+# the next open is a fresh start with a new PIN (remembered phones stay logged in).
+if [ -n "${WEB:-}" ] && kill -0 $WEB 2>/dev/null; then
+	U=$(head -n 1 "$R/url" 2>/dev/null)
+	o "window closed; phone page stays up in the background (${ATL_BG_PAGE_S:-1800} s)${U:+ at $U}"
+	trap 'o "background page stopped (TERM)"; kill $WEB 2>/dev/null; exit 0' TERM INT HUP
+	i=0
+	while [ $i -lt "${ATL_BG_PAGE_S:-1800}" ] && kill -0 $WEB 2>/dev/null; do sleep 1 & wait $!; i=$((i+1)); done
+	o "background page stopped after $i s"
+fi
+kill $WEB 2>/dev/null
 exit 0
