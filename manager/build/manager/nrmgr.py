@@ -4543,10 +4543,32 @@ def self_update_state(force=False):
     except Exception as e:
         data["error"] = "немає зв'язку з GitHub: %s" % str(e)[:100]
     _selfupd_cache.update(t=now, data=data, checking=False)
+    try:  # the TV window (nrui) shows the update banner from this file; OK on the remote writes
+        # run/selfupdate-install.req and tv_update_loop below runs the same install as the page
+        _publish(os.path.join(RUN, "selfupdate.txt"),
+                 "update\t%s\t%s\t%d\n" % (data["latest"], data["current"], data.get("size") or 0)
+                 if data.get("update") else "none\t%s\t%s\n" % (data.get("latest") or "", data["current"]))
+    except OSError:
+        pass
     if data.get("update"):
-        status("Доступне оновлення ATL WebOS %s (у тебе %s): кнопка «Оновити» на сторінці менеджера"
+        status("Доступне оновлення ATL WebOS %s (у тебе %s): натисни OK на пульті на екрані телевізора або «Оновити» на сторінці менеджера"
                % (data["latest"], data["current"]))
     return data
+
+def tv_update_loop():
+    """Remote OK on the TV update banner: nrui writes run/selfupdate-install.req."""
+    req = os.path.join(RUN, "selfupdate-install.req")
+    while True:
+        time.sleep(1)
+        if not os.path.exists(req):
+            continue
+        try:
+            os.remove(req)
+        except OSError:
+            continue
+        status("оновлення з пульта: починаю, прогрес буде на екрані телевізора")
+        ok, msg = work(self_update_install, True)
+        status(("оновлення: " if ok else "оновлення не вдалося: ") + str(msg)[:220])
 
 def self_update_install(confirm):
     """One tap: download the release IPK, verify, install over ourselves via dev/install."""
@@ -4632,7 +4654,7 @@ def _upload_log_text(text, filename):
 
 def log_issue_url(code, title, text):
     """Prefilled GitHub issue (truncated to fit a URL); the owner taps Submit on the phone."""
-    body = "Код логу: %s\nМенеджер: %s\n\n```\n%s\n```" % (code, manager_version(), text[:5500])
+    body = "Код логу: %s\nМенеджер: %s\n\n```\n%s\n```" % (code, manager_version(), text[:2800])  # URL-encoded Ukrainian triples in size
     return ("https://github.com/%s/issues/new?title=%s&body=%s"
             % (SELF_REPO, urllib.parse.quote("Лог з телевізора %s: %s" % (code, title)),
                urllib.parse.quote(body)))
@@ -4641,17 +4663,34 @@ def build_send_log(appid):
     """(title, redacted text) for one app, or manager+all apps when appid is 'all'/empty."""
     if appid and appid.startswith(PREFIX) and "/" not in appid and os.path.isdir(os.path.join(APPS, appid)):
         title = next((a["title"] for a in installed() if a["id"] == appid), appid)
-        text = report.crash_log(title, appid, os.path.join(APPS, appid, "run"))
+        text = report.crash_log(title, appid, os.path.join(APPS, appid, "run"), tail=400)
     else:
         title = "всі застосунки"
         parts = ["ATL WebOS log (all apps)", "Manager: %s" % manager_version(),
                  "Made: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), ""]
         for a in installed():
-            parts.append(report.crash_log(a["title"], a["id"], os.path.join(APPS, a["id"], "run"), tail=80))
+            parts.append(report.crash_log(a["title"], a["id"], os.path.join(APPS, a["id"], "run"), tail=200))
             parts.append("\n" + "=" * 60 + "\n")
         text = "\n".join(parts)
+    # manager log tail + launch-bridge lines: the manager side of external-player launches and
+    # web updates was missing from send-log (ATL-827D3B, 2026-12-18), so bridge failures were blind
+    def _tail(path, n):
+        try:
+            return open(path, encoding="utf-8", errors="replace").read().splitlines()[-n:]
+        except OSError:
+            return []
+    mgr = _tail(LOG, 300)
+    bridge = [l for l in _tail(LOG, 3000)
+              if re.search(r"launch|peer|external|intent|bridge|web update|self-update|оновлен", l, re.I)]
+    for a in installed():
+        for name in ("nr.log", "app.log"):
+            bridge += ["%s %s: %s" % (a["title"], name, l)
+                       for l in _tail(os.path.join(APPS, a["id"], "run", name), 1500)
+                       if re.search(r"launch request|peer|external player|start intent|ATLLoadedAppManager|query.*player|chooser", l, re.I)]
+    text += ("\n\n== Manager log (nrmgr.log) last 300 lines ==\n" + "\n".join(mgr or ["(empty)"]) +
+             "\n\n== Launch bridge / update lines ==\n" + "\n".join(bridge[-150:] or ["(none)"]))
     text, _n = report.redact(text)
-    return title, text[:120000]
+    return title, text[:160000]
 
 def send_log(appid):
     """One tap «Надіслати лог»: redacted upload attempt + issue fallback + short code."""
@@ -4741,6 +4780,7 @@ def _web_update_install(url, package):
     fetch the page, find .apk links, install the best match preserving data; no .apk link ->
     open the page in the TV browser instead. Every decision is logged."""
     log("web update: fetching", url, "for", package or "?")
+    status("оновлення застосунку: відкриваю сторінку оновлення %s" % url[:120])
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36"})
         with urllib.request.urlopen(req, timeout=60) as r:
@@ -4749,6 +4789,7 @@ def _web_update_install(url, package):
             body = r.read(4 << 20)
     except Exception as e:
         log("web update: fetch failed", repr(e))
+        status("оновлення застосунку не вдалося: сторінку не завантажено (%s)" % str(e)[:140])
         return False, "сторінку оновлення не вдалося завантажити: %s" % e
     if final.lower().split("?")[0].endswith((".apk", ".apks", ".xapk", ".apkm")) or ctype == "application/vnd.android.package-archive":
         log("web update: page redirected straight to an APK:", final)
@@ -4760,6 +4801,7 @@ def _web_update_install(url, package):
         if re.search(r"\.(apk|apks|xapk|apkm)(\?|$)", u, re.I) and u not in links:
             links.append(u)
     log("web update: %d apk link(s) on %s: %s" % (len(links), final, links[:5]))
+    status("оновлення застосунку: на сторінці знайдено APK-посилань: %d" % len(links))
     if links:
         def score(u):
             low = u.lower()
@@ -4774,13 +4816,18 @@ def _web_update_install(url, package):
             return sc
         best = max(links, key=score)
         log("web update: installing", best)
-        return from_url(best)
+        status("оновлення застосунку: качаю і встановлюю %s (дані збережуться)" % best.rsplit("/", 1)[-1][:80])
+        ok, msg = from_url(best)
+        status(("оновлення застосунку готове: " if ok else "оновлення застосунку не вдалося: ") + str(msg)[:180])
+        return ok, msg
     # no APK on the page: TV browser fallback
     out = lunapub("luna://com.webos.applicationManager/launch",
                   {"id": "com.webos.app.browser", "params": {"target": url}}, timeout=15)
     log("web update: no apk link, TV browser launch reply:", out[:200])
     if '"returnValue":true' in out.replace(" ", ""):
+        status("оновлення застосунку: прямого .apk на сторінці нема, відкрив її в браузері телевізора")
         return True, "на сторінці нема прямого .apk — відкрив її в браузері телевізора"
+    status("оновлення застосунку не вдалося: на сторінці нема прямого .apk, браузер телевізора не відкрився")
     return False, "на сторінці оновлення нема прямого посилання .apk, і браузер телевізора не відкрився"
 
 def confirm_install(fname):
@@ -5493,6 +5540,7 @@ def main():
             time.sleep(300)
     threading.Thread(target=_logsend_loop, daemon=True).start()
     threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
+    threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     log("listening on", PORT)

@@ -17,6 +17,9 @@ static gboolean opening; /* an app is being opened: its line stays until the win
 static gint64 note_until; /* a refusal to open an app stays on the status line until then (monotonic us) */
 #define NLIGHTS 6
 static GtkWidget *pill[NLIGHTS], *pill_l[NLIGHTS], *pill_i[NLIGHTS], *sum_l, *again_b, *again_l;
+static GtkWidget *upd_b, *upd_l; /* update banner: remote OK starts the manager self-update */
+static char *upd_seen; /* version the banner was shown/focused for */
+static gboolean upd_busy;
 static int pill_state[NLIGHTS]; /* 0 none, 1 ok, 2 warn, 3 bad */
 static gboolean checking;
 /* webOS hides the Magic Remote's pointer while the arrows are used and shows it again when the remote moves; until
@@ -237,6 +240,43 @@ static void refresh_lights(void)
 	g_free(t);
 }
 
+/* run/selfupdate.txt from nrmgr: "update\t<latest>\t<current>\t<size>" or "none\t...".
+ * OK/click writes run/selfupdate-install.req; nrmgr runs the same verified self-update as the
+ * phone page and its Ukrainian progress/errors land on the status line below. */
+static void refresh_update(void)
+{
+	char *t = read_run("selfupdate.txt");
+	char **f = t ? g_strsplit(t, "\t", 4) : NULL;
+	gboolean upd = f && f[0] && f[1] && !strcmp(f[0], "update");
+	gtk_widget_set_visible(upd_b, upd || upd_busy);
+	if (upd && !upd_busy) {
+		double mb = f[3] ? atof(f[3]) / 1048576.0 : 0;
+		char *m = g_strdup_printf("Доступне оновлення ATL WebOS %s (у тебе %s, %.0f MB) — натисни OK, щоб оновити",
+		                          f[1], f[2] ? f[2] : "?", mb);
+		gtk_label_set_text(GTK_LABEL(upd_l), m);
+		g_free(m);
+		if (g_strcmp0(upd_seen, f[1])) { /* first sight of this version: the remote starts on it */
+			g_free(upd_seen);
+			upd_seen = g_strdup(f[1]);
+			gtk_widget_grab_focus(upd_b);
+		}
+	}
+	g_strfreev(f);
+	g_free(t);
+}
+
+static void on_update(GtkButton *b, gpointer data)
+{
+	char *p = g_build_filename(dir, "run", "selfupdate-install.req", NULL);
+	if (g_file_set_contents(p, "remote\n", -1, NULL)) {
+		upd_busy = TRUE;
+		gtk_widget_set_sensitive(upd_b, FALSE);
+		gtk_label_set_text(GTK_LABEL(upd_l), "Оновлюю ATL WebOS: качаю, перевіряю і встановлюю. Прогрес — у рядку нижче, менеджер може перезапуститися.");
+		gtk_label_set_text(GTK_LABEL(status_l), "Оновлення з пульта: починаю…");
+	}
+	g_free(p);
+}
+
 static void on_again(GtkButton *b, gpointer data)
 {
 	char *p = g_build_filename(dir, "run", "recheck", NULL);
@@ -300,7 +340,9 @@ static void on_win_motion(GtkEventControllerMotion *m, double x, double y, gpoin
  * from the top row as GTK_DIR_DOWN (it has counted the step down to 0 before it picks the direction) */
 static gboolean on_grid_keynav_failed(GtkWidget *w, GtkDirectionType dir, gpointer data)
 {
-	if ((last_keyval == GDK_KEY_Up || last_keyval == GDK_KEY_KP_Up) && gtk_widget_get_sensitive(again_b)) {
+	if ((last_keyval == GDK_KEY_Up || last_keyval == GDK_KEY_KP_Up) && gtk_widget_get_visible(upd_b) && gtk_widget_get_sensitive(upd_b)) {
+		gtk_widget_grab_focus(upd_b);
+	} else if ((last_keyval == GDK_KEY_Up || last_keyval == GDK_KEY_KP_Up) && gtk_widget_get_sensitive(again_b)) {
 		GtkWidget *c = gtk_widget_get_focus_child(grid);
 		up_from = c ? gtk_flow_box_child_get_index(GTK_FLOW_BOX_CHILD(c)) : 0;
 		gtk_widget_grab_focus(again_b);
@@ -384,6 +426,7 @@ static gboolean refresh(gpointer data)
 		gtk_label_set_text(GTK_LABEL(status_l), last ? last + 1 : (st ? st : ""));
 	rebuild_grid();
 	refresh_lights();
+	refresh_update();
 	g_free(u);
 	g_free(p);
 	g_free(st);
@@ -466,6 +509,10 @@ static gboolean on_key(GtkEventControllerKey *ctl, guint keyval, guint keycode, 
 	last_keyval = keyval;
 	key_x = ptr_x;
 	key_y = ptr_y;
+	if ((keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) && gtk_widget_has_focus(upd_b)) {
+		focus_tile(gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(grid), 0));
+		return TRUE;
+	}
 	if ((keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) && gtk_widget_has_focus(again_b)) {
 		GtkFlowBoxChild *c = gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(grid), up_from);
 		focus_tile(c ? c : gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(grid), 0));
@@ -510,7 +557,11 @@ static void activate(GtkApplication *app, gpointer data)
 	    ".sline{font-size:21px;color:#9aa6b2;}"
 	    "button.again{font-size:22px;font-weight:600;padding:8px 22px;border-radius:999px;border:1px solid #3a4550;"
 	    "background:#1a2128;color:#e8edf2;box-shadow:none;outline:none;}"
-	    "button.again:focus-visible,button.again:focus{box-shadow:0 0 0 4px #ffffff;}button.again:hover{background:#24303a;}");
+	    "button.again:focus-visible,button.again:focus{box-shadow:0 0 0 4px #ffffff;}button.again:hover{background:#24303a;}"
+	    "button.update{font-size:30px;font-weight:700;padding:18px 34px;border-radius:24px;border:2px solid #3ddc84;"
+	    "background:rgba(61,220,132,0.16);color:#eafff2;box-shadow:none;outline:none;}"
+	    "button.update:focus-visible,button.update:focus{box-shadow:0 0 0 5px #ffffff;background:rgba(61,220,132,0.30);}"
+	    "button.update:hover{background:rgba(61,220,132,0.26);}");
 	gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
 	                                           GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	GtkWidget *w = gtk_application_window_new(app);
@@ -579,6 +630,15 @@ static void activate(GtkApplication *app, gpointer data)
 	gtk_box_append(GTK_BOX(card), c1);
 	gtk_box_append(GTK_BOX(card), c2);
 	gtk_box_append(GTK_BOX(root), card);
+
+	upd_b = gtk_button_new();
+	gtk_widget_add_css_class(upd_b, "update");
+	upd_l = gtk_label_new("");
+	gtk_label_set_wrap(GTK_LABEL(upd_l), TRUE);
+	gtk_button_set_child(GTK_BUTTON(upd_b), upd_l);
+	g_signal_connect(upd_b, "clicked", G_CALLBACK(on_update), NULL);
+	gtk_widget_set_visible(upd_b, FALSE);
+	gtk_box_append(GTK_BOX(root), upd_b);
 
 	status_l = label("", "status");
 	gtk_label_set_ellipsize(GTK_LABEL(status_l), PANGO_ELLIPSIZE_END);
