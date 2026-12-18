@@ -598,3 +598,38 @@ if __name__ == "__main__":
         open(sys.argv[2], "wb").write(png)
     i["icon_bytes"] = len(png) if png else 0
     print(json.dumps(i, indent=1))
+
+
+# Google-dependency check: markers in manifest + dex strings. Honest impact classes for ATL:
+# "degraded" = runtime gstub patches answer/no-op it; "blocker" = cannot work in ATL.
+GDEPS = [
+    ("com.google.android.gms.maps", "Google Maps", "blocker", "карти Google не працюватимуть"),
+    ("com.google.android.gms.auth", "Google Sign-In", "blocker", "вхід через Google не працюватиме"),
+    ("com.google.android.play.core.integrity", "Play Integrity", "blocker", "перевірка Play Integrity не пройде"),
+    ("com.android.billingclient", "Google Play Billing", "blocker", "оплата через Google Play не працюватиме"),
+    ("com.google.firebase.messaging", "Firebase push (FCM)", "degraded", "push-сповіщення не приходитимуть"),
+    ("com.google.firebase.analytics", "Firebase Analytics", "degraded", "аналітика вимкнена, застосунок має працювати"),
+    ("com.google.android.gms.ads", "Google Ads", "degraded", "реклама не показуватиметься"),
+    ("com.google.android.gms.location", "Google Location", "degraded", "геолокація Google недоступна"),
+    ("com.google.android.gms.cast", "Google Cast", "degraded", "Cast-пристроїв не буде"),
+    ("com.google.android.gms", "Google Play Services", "degraded", "частина сервісів Google відповідає заглушками runtime"),
+]
+
+
+def google_deps(apk):
+    """[{marker,name,impact,note_ua}] detected in manifest/dex strings of an APK."""
+    found = []
+    try:
+        with zipfile.ZipFile(apk) as z:
+            blob = b""
+            for n in z.namelist():
+                if n == "AndroidManifest.xml" or (n.startswith("classes") and n.endswith(".dex")):
+                    blob += z.read(n)
+    except Exception:
+        return found
+    for marker, name, impact, note in GDEPS:
+        if marker.encode() in blob or marker.replace(".", "/").encode() in blob:
+            if name == "Google Play Services" and found:
+                continue  # specific entries already cover it
+            found.append({"marker": marker, "name": name, "impact": impact, "note_ua": note})
+    return found

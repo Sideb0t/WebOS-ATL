@@ -241,6 +241,25 @@ def lunapub(uri, payload, n=1, wait_ms=0, timeout=60):
 
 
 # ------------------------------------------------------------------ apps
+_GDEPS_CACHE = {}
+
+
+def google_deps_cached(appid):
+    """Google-dependency report for an installed app (apkinfo.google_deps), cached by APK size/mtime."""
+    apk = os.path.join(APPS, appid, "app.apk")
+    try:
+        st = os.stat(apk)
+        key = (appid, st.st_size, int(st.st_mtime))
+    except OSError:
+        return []
+    if key not in _GDEPS_CACHE:
+        try:
+            _GDEPS_CACHE[key] = apkinfo.google_deps(apk)
+        except Exception:
+            _GDEPS_CACHE[key] = []
+    return _GDEPS_CACHE[key]
+
+
 def installed():
     out = []
     for d in sorted(os.listdir(APPS)):
@@ -273,6 +292,7 @@ def installed():
                     "ver": app_version(d) or "",
                     "xl": report.extra_requested(os.path.join(APPS, d, "run")),
                     "xl_once": not launcher_keeps_extra(d),
+                    "gdeps": google_deps_cached(d),
                     "usb": app_usb_state(d),
                     "usb_cache_bad": _usb_cache_has_zero_bytes(os.path.join(APPS, d))})
     return out
@@ -4015,6 +4035,7 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
  '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
  (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
+ (a.gdeps&&a.gdeps.length?'<div class=hint>Google: '+a.gdeps.map(g=>esc(g.name)+' — '+esc(g.note_ua)).join('; ')+'</div>':'')+
  '<div class=btns><a class=btn href="/api/dev/backup?id='+a.id+'">Backup</a><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
  '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
