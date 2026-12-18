@@ -21,7 +21,7 @@ tryLaunch logs every decision: action/data/type/component at entry.
 diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
 --- a/src/api-impl/android/atl/ATLExternalLaunch.java
 +++ b/src/api-impl/android/atl/ATLExternalLaunch.java
-@@ -28,6 +28,10 @@ public final class ATLExternalLaunch {
+@@ -28,5 +28,11 @@ public final class ATLExternalLaunch {
  	/* true when the intent was handed to another app (the caller must not handle it) */
  	public static boolean tryLaunch(Intent intent) {
 +		/* every play/launch decision is logged (ATL-FC78F3: VideoBox silence) */
@@ -33,7 +33,7 @@ diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/andr
  		String req = System.getenv("ATL_LAUNCH_REQ");
  		if (req == null || req.isEmpty() || intent == null) {
  			Slog.i(TAG, "launch bridge: no ATL_LAUNCH_REQ, intent stays in app: " + intent);
-@@ -61,9 +65,20 @@ public final class ATLExternalLaunch {
+@@ -61,12 +65,27 @@ public final class ATLExternalLaunch {
  			Slog.i(TAG, "install request for manager: " + data);
  			return true;
  		}
@@ -62,7 +62,7 @@ diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/andr
  		    && (data.startsWith("http://") || data.startsWith("https://"))) {
  			ATLLoadedApp self = ATLLoadedApp.getPrimaryApplication();
  			String host = intent.getData().getHost();
-@@ -180,18 +195,34 @@ public final class ATLExternalLaunch {
+@@ -180,22 +195,35 @@ public final class ATLExternalLaunch {
  		return true;
  	}
  
