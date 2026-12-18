@@ -11,6 +11,8 @@ blanked), "Copy summary" and an "Extra logging" switch (stays on until turned of
 """
 import glob
 import hashlib
+import base64
+import struct
 import http.server
 import io
 import json
@@ -303,37 +305,213 @@ def wol_send(mac,ip=""):
     log("wol sent",mac,targets,sent)
     return sent>0,("Wake-on-LAN надіслано на %s. У LG має бути увімкнено Wake on LAN / Mobile TV On."%mac if sent else "Wake-on-LAN не надіслано")
 
+
+# ---- SSAP websocket route (LG remote protocol on the TV itself) ----
+# v253 Luna private services are denied to a dev app on this firmware (pointer socket
+# PermissionError, nav keys refused, capture no image). SSAP is the route LG phone
+# remotes use: ws://127.0.0.1:3000 / wss://127.0.0.1:3001, one pairing prompt on the
+# TV screen, client-key kept in run/ssap-client-key (0600). Pointer input then comes
+# from ssap getPointerInputSocket (a websocket, not the denied unix socket).
+SSAP_KEY_FILE=os.path.join(RUN,"ssap-client-key")
+_ssap={"ws":None,"ptr":None,"lock":threading.Lock(),"seq":0}
+class _WS:
+    def __init__(self,url,timeout=6):
+        u=urllib.parse.urlparse(url); self.buf=b""
+        host=u.hostname or "127.0.0.1"; port=u.port or (443 if u.scheme=="wss" else 80)
+        raw=socket.create_connection((host,port),timeout=timeout)
+        if u.scheme=="wss":
+            ctx=ssl.create_default_context(); ctx.check_hostname=False; ctx.verify_mode=ssl.CERT_NONE
+            raw=ctx.wrap_socket(raw,server_hostname=host)
+        self.sock=raw; self.sock.settimeout(timeout)
+        key=base64.b64encode(os.urandom(16)).decode()
+        path=u.path or "/"
+        if u.query: path+="?"+u.query
+        req=("GET %s HTTP/1.1\r\nHost: %s:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
+             "Sec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n\r\n"%(path,host,port,key))
+        self.sock.sendall(req.encode()); data=b""
+        while b"\r\n\r\n" not in data:
+            chunk=self.sock.recv(4096)
+            if not chunk: raise OSError("websocket handshake closed")
+            data+=chunk
+            if len(data)>65536: raise OSError("websocket handshake too big")
+        head,self.buf=data.split(b"\r\n\r\n",1)
+        if b" 101" not in head.split(b"\r\n")[0]: raise OSError("websocket refused: "+head.split(b"\r\n")[0].decode("utf-8","replace"))
+    def _read(self,n):
+        while len(self.buf)<n:
+            chunk=self.sock.recv(65536)
+            if not chunk: raise OSError("websocket closed")
+            self.buf+=chunk
+        out,self.buf=self.buf[:n],self.buf[n:]; return out
+    def send_text(self,text):
+        data=text.encode(); mask=os.urandom(4); n=len(data)
+        head=bytes([0x81,(0x80|n) if n<126 else (0x80|126)])
+        if n>=126: head+=struct.pack(">H",n)
+        self.sock.sendall(head+mask+bytes(b^mask[i%4] for i,b in enumerate(data)))
+    def recv_text(self,timeout=6):
+        self.sock.settimeout(timeout); frag=b""
+        while True:
+            h=self._read(2); fin=h[0]&0x80; op=h[0]&0x0f; n=h[1]&0x7f
+            if n==126: n=struct.unpack(">H",self._read(2))[0]
+            elif n==127: n=struct.unpack(">Q",self._read(8))[0]
+            if h[1]&0x80: self._read(4)
+            payload=self._read(n) if n else b""
+            if op==9: continue
+            if op==8: raise OSError("websocket closed by TV")
+            frag+=payload
+            if fin: return frag.decode("utf-8","replace")
+    def close(self):
+        try: self.sock.close()
+        except Exception: pass
+
+SSAP_PERMS=["LAUNCH","LAUNCH_WEBAPP","APP_TO_APP","CLOSE","TEST_OPEN","TEST_PROTECTED",
+ "CONTROL_AUDIO","CONTROL_DISPLAY","CONTROL_INPUT_JOYSTICK","CONTROL_INPUT_MEDIA_RECORDING",
+ "CONTROL_INPUT_MEDIA_PLAYBACK","CONTROL_INPUT_TV","CONTROL_POWER","READ_APP_STATUS",
+ "READ_CURRENT_CHANNEL","READ_INPUT_DEVICE_LIST","READ_NETWORK_STATE","READ_RUNNING_APPS",
+ "READ_TV_CHANNEL_LIST","WRITE_NOTIFICATION_TOAST","READ_POWER_STATE","READ_COUNTRY_INFO",
+ "CONTROL_INPUT_TEXT","CONTROL_MOUSE_AND_KEYBOARD","READ_INSTALLED_APPS","CONTROL_SETTINGS"]
+def _ssap_connect():
+    if _ssap["ws"]: return _ssap["ws"]
+    key=""
+    try: key=open(SSAP_KEY_FILE).read().strip()
+    except OSError: pass
+    errs=[]
+    for url in ("ws://127.0.0.1:3000","wss://127.0.0.1:3001"):
+        try:
+            ws=_WS(url,timeout=5)
+            payload={"forcePairing":False,"pairingType":"PROMPT",
+                     "manifest":{"manifestVersion":1,"appVersion":"1.0",
+                       "signed":{"created":"20261219","appId":"io.github.sarahahzub.webosatl",
+                                 "vendorId":"sidebot","localizedAppNames":{"":"ATL WebOS"},
+                                 "localizedVendorNames":{"":"Sideb0t"},"permissions":SSAP_PERMS,
+                                 "serial":"atl-webos-remote"},
+                       "permissions":SSAP_PERMS}}
+            if key: payload["client-key"]=key
+            ws.send_text(json.dumps({"type":"register","id":"register_0","payload":payload}))
+            deadline=time.time()+25
+            while time.time()<deadline:
+                msg=json.loads(ws.recv_text(timeout=max(1,deadline-time.time())))
+                pl=msg.get("payload") or {}
+                if msg.get("type")=="registered" or pl.get("client-key"):
+                    if pl.get("client-key"):
+                        try:
+                            os.makedirs(RUN,exist_ok=True); _publish(SSAP_KEY_FILE,pl["client-key"],0o600)
+                        except OSError: pass
+                    _ssap["ws"]=ws; log("ssap paired",url); return ws
+                if msg.get("type")=="error": raise OSError("SSAP pairing refused: "+str(pl)[:160])
+                # type=response pairingType PROMPT: waiting for OK on the TV screen
+            ws.close(); errs.append(url+": pairing timeout")
+        except Exception as e:
+            errs.append(url+": "+repr(e))
+    raise OSError("SSAP недоступний ("+"; ".join(errs)[:300]+"). На екрані телевізора має з'явитися запит парування ATL WebOS — натисни OK/Дозволити пультом і спробуй ще раз.")
+def ssap_request(uri,payload=None,timeout=8):
+    with _ssap["lock"]:
+        for attempt in (1,2):
+            try:
+                ws=_ssap_connect(); _ssap["seq"]+=1; rid="req_%d"%_ssap["seq"]
+                ws.send_text(json.dumps({"type":"request","id":rid,"uri":uri,"payload":payload or {}}))
+                deadline=time.time()+timeout
+                while time.time()<deadline:
+                    msg=json.loads(ws.recv_text(timeout=max(1,deadline-time.time())))
+                    if msg.get("id")!=rid: continue
+                    if msg.get("type")=="error": raise OSError(str(msg.get("payload"))[:200])
+                    return msg.get("payload") or {}
+                raise OSError("SSAP timeout "+uri)
+            except Exception:
+                if _ssap["ws"]:
+                    _ssap["ws"].close(); _ssap["ws"]=None; _ssap["ptr"]=None
+                if attempt==2: raise
+def _ssap_pointer():
+    if _ssap["ptr"]: return _ssap["ptr"]
+    pl=ssap_request("ssap://com.webos.service.networkinput/getPointerInputSocket")
+    path=pl.get("socketPath") or ""
+    if not path: raise OSError("SSAP pointer socketPath empty: "+str(pl)[:160])
+    if path.startswith("/"):
+        raise PermissionError("pointer socket is a unix path webOS denies: "+path)
+    _ssap["ptr"]=_WS(path,timeout=5); log("ssap pointer ok"); return _ssap["ptr"]
+def _ssap_button(name):
+    ptr=_ssap_pointer(); ptr.send_text("type:button\nname:%s\n\n"%name); return True
+def _atl_fifo_key(code):
+    """Manager-internal fallback: nav key straight into running ATL apps' ti.in FIFO
+    (xdgshim 'k <evdev> <state>'). Works inside ATL apps even when webOS refuses
+    every remote route; it cannot drive webOS itself. Returns apps reached."""
+    sent=0
+    try: names=sorted(os.listdir(APPS))
+    except OSError: return 0
+    for name in names:
+        if not name.startswith(PREFIX): continue
+        fifo=os.path.join(APPS,name,"run","ti.in")
+        try:
+            if not stat.S_ISFIFO(os.stat(fifo).st_mode): continue
+            fd=os.open(fifo,os.O_WRONLY|os.O_NONBLOCK)
+            try:
+                os.write(fd,("k %d 1\nk %d 0\n"%(code,code)).encode()); sent+=1
+            finally: os.close(fd)
+        except OSError: continue
+    if sent: log("atl fifo key",code,"apps",sent)
+    return sent
+
 _TV_KEYS={"up":("UP",103),"down":("DOWN",108),"left":("LEFT",105),"right":("RIGHT",106),"ok":("ENTER",28),"back":("BACK",412),"home":("HOME",102),"menu":("MENU",139),"exit":("EXIT",174),"info":("INFO",358),"power":("POWER",116),"volup":("VOLUMEUP",115),"voldown":("VOLUMEDOWN",114),"mute":("MUTE",113)}
 def tv_remote(action,body=None):
     body=body or {}; net=tv_network()
     if action=="wol": return wol_send(net.get("mac",""),net.get("ip",""))
     if action in ("wake_panel","sleep_panel"):
         meth="turnOnScreen" if action=="wake_panel" else "turnOffScreen"
+        try:
+            ssap_request("ssap://com.webos.service.tvpower/power/"+meth)
+            return True,("екран телевізора увімкнено (SSAP)" if meth=="turnOnScreen" else "екран телевізора вимкнено, менеджер лишається живим (SSAP)")
+        except Exception as e: log("ssap panel failed",repr(e))
         ok,out=_luna_try("luna://com.webos.service.tvpower/power/"+meth,{})
         if ok: return True,("екран телевізора увімкнено" if meth=="turnOnScreen" else "екран телевізора вимкнено, менеджер лишається живим")
         return False,"webOS не дозволив керувати екраном з менеджера: "+out[:240]
     if action=="launch_atl":
+        try:
+            ssap_request("ssap://system.launcher/launch",{"id":MANAGER_ID}); return True,"ATL WebOS відкрито на телевізорі (SSAP)"
+        except Exception as e: log("ssap launch failed",repr(e))
         ok,out=_luna_try("luna://com.webos.applicationManager/launch",{"id":MANAGER_ID})
         return ok,("ATL WebOS відкрито на телевізорі" if ok else "не вдалося відкрити ATL: "+out[:200])
     if action=="home":
+        try:
+            _ssap_button("HOME"); return True,"домашній екран телевізора (SSAP)"
+        except Exception as e: log("ssap home failed",repr(e))
         ok,out=_luna_try("luna://com.webos.applicationManager/launch",{"id":"com.webos.app.home"})
         if ok: return True,"домашній екран телевізора"
     if action in ("volup","voldown","mute"):
         meth={"volup":"volumeUp","voldown":"volumeDown","mute":"setMute"}[action]
         payload={"mute":True} if action=="mute" else {}
+        try:
+            ssap_request("ssap://audio/"+meth,payload); return True,"гучність: "+action+" (SSAP)"
+        except Exception as e: log("ssap audio failed",repr(e))
         ok,out=_luna_try("luna://com.webos.audio/"+meth,payload)
         if ok: return True,"гучність: "+action
     if action in _TV_KEYS:
         name,code=_TV_KEYS[action]
+        try:
+            _ssap_button(name); return True,"клавіша "+name+" надіслана (SSAP)"
+        except Exception as e:
+            log("ssap button failed",name,repr(e)); ssap_err=str(e)
         ok,out=_luna_try("luna://com.webos.service.networkinput/sendSpecialKey",{"key":name})
         if not ok: ok,out=_luna_try("luna://com.webos.service.networkinput/test/sendKeyCode",{"keyCode":code})
-        return ok,(("клавіша "+name+" надіслана") if ok else "webOS не прийняв клавішу "+name+": "+out[:240])
+        if ok: return True,"клавіша "+name+" надіслана"
+        n=_atl_fifo_key(code)
+        if n: return True,"клавіша "+name+" пішла всередину ATL-застосунку (webOS пульт не дав; поза ATL ця клавіша не працює)"
+        return False,"клавіша "+name+" не пішла. "+ssap_err[:300]+" Відкрий ATL-застосунок — тоді стрілки/OK/Назад працюють напряму всередині нього."
     if action in ("tap","swipe"):
         try:
             x=max(0,min(1919,int(float(body.get("x",0))*1920))); y=max(0,min(1079,int(float(body.get("y",0))*1080)))
             x2=max(0,min(1919,int(float(body.get("x2",body.get("x",0)))*1920))); y2=max(0,min(1079,int(float(body.get("y2",body.get("y",0)))*1080)))
         except Exception: return False,"погані координати дотику"
-        # Pointer socket is the documented webOS path; some firmwares deny it to dev apps.
+        try:
+            ptr=_ssap_pointer()
+            ptr.send_text("type:move\nx:%d\ny:%d\ndown:0\n\n"%(x,y))
+            if action=="swipe":
+                for i in range(1,9):
+                    ptr.send_text("type:move\nx:%d\ny:%d\ndown:1\n\n"%(int(x+(x2-x)*i/8),int(y+(y2-y)*i/8))); time.sleep(0.03)
+            ptr.send_text("type:click\nx:%d\ny:%d\ndown:0\n\n"%(x2 if action=="swipe" else x,y2 if action=="swipe" else y))
+            log("ssap touch ok",action,x,y,x2,y2)
+            return True,("тап %d,%d на телевізорі (SSAP)"%(x,y) if action=="tap" else "свайп на телевізорі (SSAP)")
+        except Exception as e:
+            log("ssap touch failed",repr(e)); ssap_err=str(e)
+        # Luna pointer socket: denied (PermissionError) on this firmware, kept as last try.
         ok,out=_luna_try("luna://com.webos.service.networkinput/getPointerInputSocket",{})
         sock=""
         m=re.search(r'"socketPath"\s*:\s*"([^"]+)"',out or "")
@@ -349,12 +527,21 @@ def tv_remote(action,body=None):
                 return True,("тап %d,%d на телевізорі"%(x,y) if action=="tap" else "свайп на телевізорі")
             except Exception as e:
                 log("tv touch socket failed",repr(e)); out=repr(e)
-        return False,"webOS не дав сенсорний ввід менеджеру (pointer socket): "+str(out)[:240]
+        return False,"сенсорний ввід не пішов. "+ssap_err[:300]+" Межа чесно: тап/свайп поза ATL працює тільки через SSAP після парування на екрані ТВ."
     return False,"невідома команда пульта"
 
 def tv_screen():
     """(jpeg_bytes,error) low-res capture; panel off / denied service = honest error."""
     path=os.path.join(RUN,"tv-screen.jpg")
+    for uri in ("ssap://com.webos.service.capture/executeOneShot","ssap://com.webos.service.tv.capture/executeOneShot"):
+        try: os.unlink(path)
+        except OSError: pass
+        try:
+            ssap_request(uri,{"path":path,"method":"DISPLAY","format":"JPG","width":960,"height":540},timeout=10)
+            data=open(path,"rb").read()
+            if data[:2]==b"\xff\xd8" and len(data)>1000:
+                log("tv screen ssap ok",uri,len(data)); return data,""
+        except Exception as e: log("tv screen ssap failed",uri,repr(e))
     for svc in ("com.webos.service.tv.capture","com.webos.service.capture"):
         for method in ("DISPLAY","SCREEN"):
             try: os.unlink(path)
@@ -366,7 +553,7 @@ def tv_screen():
             if data[:2]==b"\xff\xd8" and len(data)>1000:
                 log("tv screen ok",svc,method,len(data)); return data,""
             log("tv screen no image",svc,method,ok,out[:200],len(data))
-    return b"","екран недоступний: панель вимкнена або webOS забороняє capture менеджеру. Спочатку Wake / увімкни екран."
+    return b"","екран на телефоні недоступний: webOS забороняє capture менеджеру і через SSAP. Натисни будь-яку клавішу пульта тут — якщо на ТВ з'явиться запит парування ATL WebOS, дозволь пультом і спробуй ще раз. Якщо запиту нема, ця прошивка картинку екрана не віддає взагалі; пульт і тап після парування можуть працювати без картинки."
 
 def diagnostics_state():
     try:
@@ -1043,7 +1230,10 @@ def prep_stamp():
         name = open(os.path.join(D, "rt", "IMAGE")).read().strip()
     except OSError:
         name = ""
-    return "%s %s %s" % (name, sz("boot.art"), sz("boot.oat"))
+    # boot image sizes only: IMAGE name changes on every manager build and made every
+    # app recompile after every update even when the runtime itself was unchanged.
+    sizes="%s %s" % (sz("boot.art"), sz("boot.oat"))
+    return sizes if sizes.strip() else name  # no boot image readable: fall back to IMAGE
 
 
 def _stamp_key(stamp):
@@ -1418,7 +1608,8 @@ def _cache_stale(appid, stamp):
     if os.path.islink(cache):
         return False  # on USB: moved as it is
     try:
-        return open(os.path.join(cache, ".atl-prep")).read() != stamp
+        old=open(os.path.join(cache, ".atl-prep")).read().strip()
+        return old != stamp and not old.endswith(" "+stamp)  # old "<IMAGE> sizes" stamp
     except OSError:
         return True
 
@@ -1445,15 +1636,21 @@ def refresh_stale_caches():
         log("refresh: /tmp/atlnr/atl is another runtime; compiled code left to the apps' starts")
         return
     stamp = prep_stamp()
-    for a in installed():
+    attempts_path=os.path.join(RUN,"prep-attempts.json")
+    try: attempts=json.load(open(attempts_path))
+    except Exception: attempts={}
+    if attempts.get("stamp")!=stamp: attempts={"stamp":stamp,"done":{}}
+    todo=[a for a in installed() if _cache_stale(a["id"],stamp) and not _app_running(a["id"])
+          and a["id"] not in attempts["done"]]
+    if todo:
+        status("оновлення застосунків після оновлення менеджера: %d, кожен один раз"%len(todo))
+    for idx,a in enumerate(todo,1):
         appid = a["id"]
-        if not _cache_stale(appid, stamp) or _app_running(appid):
-            continue
         if not lock.acquire(timeout=600):
             return
         try:
-            busy["what"] = "preparing %s after the update" % a.get("title", appid)
-            status("preparing %s after the update (compiling its code)" % a.get("title", appid))
+            busy["what"] = "оновлюю %s (%d/%d)" % (a.get("title", appid),idx,len(todo))
+            status("оновлюю застосунок %d/%d: %s — компілюю код один раз, далі повтору не буде"%(idx,len(todo),a.get("title",appid)))
             cache = os.path.join(APPS, appid, ART_CACHE)
             if os.path.isdir(cache) and not os.path.islink(cache):
                 for n in os.listdir(cache):
@@ -1469,14 +1666,19 @@ def refresh_stale_caches():
                     pass
             if os.path.lexists(cache):
                 log("refresh", appid, "old ART cache could not be removed; left to the app's start")
+                attempts["done"][appid]="cache-remove-failed"
                 continue
             msg = prepare_app(appid)
-            status("prepared %s: %s" % (a.get("title", appid), msg))
+            attempts["done"][appid]=msg[:120]
+            status("оновлено %d/%d: %s"%(idx,len(todo),a.get("title",appid)))
         except Exception as e:
             log("refresh", appid, repr(e))
         finally:
             busy["what"] = ""
+            try: _publish(attempts_path,json.dumps(attempts),0o600)
+            except OSError: pass
             lock.release()
+    if todo: status("оновлення застосунків завершено: %d, повтору до наступної зміни runtime не буде"%len(todo))
     status("ready: %d apps installed" % len(installed()))
 
 
@@ -2941,8 +3143,10 @@ C=$R/home/.cache/art/arm
 if [ -f "$C/.atl-prep" ]; then
 	B=$M/rt/atl/lib/java/dex/art/oat/arm
 	# stat, not wc -c: busybox wc reads the whole file (boot.oat is 19 MB), 0.39 s of every start on a 1.2 GB TV
-	NOW="$(cat "$M/rt/IMAGE" 2>/dev/null) $(stat -c %s "$B/boot.art" 2>/dev/null) $(stat -c %s "$B/boot.oat" 2>/dev/null)"
-	if [ "$(cat "$C/.atl-prep" 2>/dev/null)" != "$NOW" ]; then
+	NOW="$(stat -c %s "$B/boot.art" 2>/dev/null) $(stat -c %s "$B/boot.oat" 2>/dev/null)"
+	OLD="$(cat "$C/.atl-prep" 2>/dev/null)"
+	case "$OLD" in "$NOW"|*" $NOW") OLD="$NOW";; esac
+	if [ "$OLD" != "$NOW" ]; then
 		o "prepared ART cache is for another runtime: removed, ART compiles again"
 		rm -f "$C"/* "$C/.atl-prep" 2>/dev/null
 	fi
@@ -4935,6 +5139,22 @@ def send_log(appid):
         "відкрий GitHub issue і натисни Submit; заголовок тільки «%d», код і посилання на частини в тілі."
         %(number,len(urls),len(chunks),"; ".join(errors),code,number)),ensure_ascii=False)
 
+def tv_sendlog_loop():
+    """«Надіслати лог» button on the TV screen: nrui writes run/sendlog.req.
+    TV shows the log number only; code/links stay on the phone page/activity."""
+    req=os.path.join(RUN,"sendlog.req")
+    while True:
+        time.sleep(1)
+        if not os.path.exists(req): continue
+        try: os.remove(req)
+        except OSError: continue
+        status("надсилаю лог з телевізора…")
+        ok,msg=work(send_log,"all")
+        number=""
+        try: number=str(json.loads(msg).get("number") or "")
+        except Exception: pass
+        status(("лог №%s надіслано"%number) if ok and number else "лог не надіслано, спробуй кнопкою на сторінці менеджера")
+
 def auto_logsend_once(sender=send_log):
     """Only when the owner turned the toggle ON (default off): send a crash log once per new
     crashed run. Returns how many were sent."""
@@ -5169,7 +5389,7 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
 <div class=card><h2>Пульт і екран телевізора</h2>
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
-<div class=hint>Панель темна, але менеджер живий: «Увімкнути екран» будить тільки панель. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; тап/свайп по картинці йде в координати ТВ, якщо webOS дозволить pointer socket.</div>
+<div class=hint>Панель темна, але менеджер живий: «Увімкнути екран» будить тільки панель. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
 <div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
 <div style="text-align:center;margin:10px 0"><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none">
 <div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
@@ -5812,6 +6032,7 @@ def main():
     threading.Thread(target=_logsend_loop, daemon=True).start()
     threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
+    threading.Thread(target=tv_sendlog_loop, daemon=True).start()  # «Надіслати лог» on the TV screen
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     threading.Thread(target=pending_installs_watch, daemon=True).start()  # YouTube/web update visible: toast+status

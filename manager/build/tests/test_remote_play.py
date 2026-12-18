@@ -28,6 +28,8 @@ finally: nrmgr.socket.socket=real
 check("wol magic packet",ok and sent and len(sent[0][0])==102 and sent[0][0][6:12]==bytes.fromhex("aabbccddeeff"))
 # remote key mapping via fake luna
 calls=[]; nrmgr._luna_try=lambda uri,payload,timeout=8:(calls.append((uri,payload)),(True,'{"returnValue":true}'))[1]
+def _no_ssap(*a,**k): raise OSError("SSAP парування: no ssap in test")
+nrmgr.ssap_request=_no_ssap; nrmgr._ssap_button=_no_ssap; nrmgr._ssap_pointer=_no_ssap; nrmgr._atl_fifo_key=lambda code:0
 nrmgr.tv_network=lambda:{"mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.68.54"}
 check("wake panel",nrmgr.tv_remote("wake_panel")[0] and "turnOnScreen" in calls[-1][0])
 check("ok key",nrmgr.tv_remote("ok")[0] and calls[-1][1].get("key")=="ENTER")
@@ -39,4 +41,35 @@ tmp=tempfile.mkdtemp(); nrmgr.INSTALL_REQ_DIR=tmp
 open(os.path.join(tmp,"install-test.req"),"w").write("kind=web\ndata=https://example.com/update.html\npackage=com.example\n")
 pend=nrmgr.pending_installs()
 check("pending web hint",pend and "підтвердження" in pend[0]["hint"])
-print("FAILURES",len(fails)); sys.exit(1 if fails else 0)
+print("FAILURES",len(fails))
+
+# SSAP websocket frame encode/decode (masked client frame, unmasked server frame)
+import socket as _sock
+a,b=_sock.socketpair(); ws=object.__new__(nrmgr._WS); ws.sock=a; ws.buf=b""
+ws.send_text("type:button\nname:ENTER\n\n"); raw=b.recv(4096)
+check("ws masked frame",raw[0]==0x81 and raw[1]&0x80 and len(raw)>6)
+b.sendall(bytes([0x81,5])+b"hello"); check("ws recv text",ws.recv_text(timeout=2)=="hello"); a.close(); b.close()
+# SSAP button route first, FIFO fallback inside ATL
+nrmgr._ssap_button=lambda name: True
+check("ssap ok key",nrmgr.tv_remote("ok")[0] and "SSAP" in nrmgr.tv_remote("ok")[1])
+nrmgr._ssap_button=_no_ssap; nrmgr._luna_try=lambda uri,payload,timeout=8:(False,"denied")
+nrmgr._atl_fifo_key=lambda code:1
+ok,msg=nrmgr.tv_remote("down"); check("fifo fallback nav",ok and "всередину ATL" in msg)
+nrmgr._atl_fifo_key=lambda code:0
+ok,msg=nrmgr.tv_remote("down"); check("nav honest limit UA",not ok and "парування" in msg)
+# tap honest limit mentions pairing
+ok,msg=nrmgr.tv_remote("tap",{"x":0.5,"y":0.5}); check("tap honest limit",not ok and "SSAP" in msg)
+# once-only cache: stamp is boot sizes only, old IMAGE stamp accepted
+check("prep stamp sizes only",len(nrmgr.prep_stamp().split())<=2)
+tmp2=tempfile.mkdtemp(); cache=os.path.join(tmp2,nrmgr.PREFIX+"x",nrmgr.ART_CACHE); os.makedirs(cache)
+open(os.path.join(cache,".atl-prep"),"w").write("oldimage.img 111 222")
+real_apps=nrmgr.APPS; nrmgr.APPS=tmp2
+check("old stamp accepted",not nrmgr._cache_stale(nrmgr.PREFIX+"x","111 222"))
+check("new runtime stale",nrmgr._cache_stale(nrmgr.PREFIX+"x","999 222"))
+nrmgr.APPS=real_apps
+for token in ("prep-attempts.json","кожен один раз","оновлюю застосунок","tv_sendlog_loop","лог №%s надіслано","ssap-client-key","getPointerInputSocket"):
+ check("once/log/ssap "+token,token in src)
+nrui=open(os.path.join(ROOT,"manager","build","manager","nrui.c"),encoding="utf-8").read()
+for token in ("Надіслати лог","sendlog.req","button.sendlog","on_sendlog"):
+ check("nrui "+token,token in nrui)
+print("FAILURES2",len(fails)); sys.exit(1 if fails else 0)

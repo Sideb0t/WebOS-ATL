@@ -17,7 +17,7 @@ static gboolean opening; /* an app is being opened: its line stays until the win
 static gint64 note_until; /* a refusal to open an app stays on the status line until then (monotonic us) */
 #define NLIGHTS 6
 static GtkWidget *pill[NLIGHTS], *pill_l[NLIGHTS], *pill_i[NLIGHTS], *sum_l, *again_b, *again_l;
-static GtkWidget *upd_b, *upd_l; /* update banner: remote OK starts the manager self-update */
+static GtkWidget *upd_b, *upd_l, *log_b, *log_l; /* send-log button, always visible */ /* update banner: remote OK starts the manager self-update */
 static char *upd_seen; /* version the banner was shown/focused for */
 static gboolean upd_busy;
 static int pill_state[NLIGHTS]; /* 0 none, 1 ok, 2 warn, 3 bad */
@@ -277,6 +277,17 @@ static void on_update(GtkButton *b, gpointer data)
 	g_free(p);
 }
 
+static void on_sendlog(GtkButton *b, gpointer data)
+{
+	char *p = g_build_filename(dir, "run", "sendlog.req", NULL);
+	if (g_file_set_contents(p, "tv\n", -1, NULL)) {
+		gtk_widget_set_sensitive(log_b, FALSE);
+		gtk_label_set_text(GTK_LABEL(log_l), "Надсилаю лог… номер з'явиться у рядку нижче");
+		gtk_label_set_text(GTK_LABEL(status_l), "Надсилаю лог з телевізора…");
+	}
+	g_free(p);
+}
+
 static void on_again(GtkButton *b, gpointer data)
 {
 	char *p = g_build_filename(dir, "run", "recheck", NULL);
@@ -427,6 +438,10 @@ static gboolean refresh(gpointer data)
 	rebuild_grid();
 	refresh_lights();
 	refresh_update();
+	if (log_b && !gtk_widget_get_sensitive(log_b) && st && (strstr(st, "надіслано") || strstr(st, "не надіслано"))) {
+		gtk_widget_set_sensitive(log_b, TRUE);
+		gtk_label_set_text(GTK_LABEL(log_l), "Надіслати лог");
+	}
 	g_free(u);
 	g_free(p);
 	g_free(st);
@@ -561,7 +576,11 @@ static void activate(GtkApplication *app, gpointer data)
 	    "button.update{font-size:30px;font-weight:700;padding:18px 34px;border-radius:24px;border:2px solid #3ddc84;"
 	    "background:rgba(61,220,132,0.16);color:#eafff2;box-shadow:none;outline:none;}"
 	    "button.update:focus-visible,button.update:focus{box-shadow:0 0 0 5px #ffffff;background:rgba(61,220,132,0.30);}"
-	    "button.update:hover{background:rgba(61,220,132,0.26);}");
+	    "button.update:hover{background:rgba(61,220,132,0.26);}"
+    "button.sendlog{font-size:30px;font-weight:700;padding:16px 34px;border-radius:24px;border:2px solid #4da3ff;"
+    "background:rgba(77,163,255,0.18);color:#ffffff;}"
+    "button.sendlog:focus-visible,button.sendlog:focus{box-shadow:0 0 0 5px #ffffff;background:rgba(77,163,255,0.34);}"
+    "button.sendlog:hover{background:rgba(77,163,255,0.28);}");
 	gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
 	                                           GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	GtkWidget *w = gtk_application_window_new(app);
@@ -639,6 +658,13 @@ static void activate(GtkApplication *app, gpointer data)
 	g_signal_connect(upd_b, "clicked", G_CALLBACK(on_update), NULL);
 	gtk_widget_set_visible(upd_b, FALSE);
 	gtk_box_append(GTK_BOX(root), upd_b);
+
+	log_b = gtk_button_new();
+	gtk_widget_add_css_class(log_b, "sendlog");
+	log_l = gtk_label_new("Надіслати лог");
+	gtk_button_set_child(GTK_BUTTON(log_b), log_l);
+	g_signal_connect(log_b, "clicked", G_CALLBACK(on_sendlog), NULL);
+	gtk_box_append(GTK_BOX(root), log_b);
 
 	status_l = label("", "status");
 	gtk_label_set_ellipsize(GTK_LABEL(status_l), PANGO_ELLIPSIZE_END);
