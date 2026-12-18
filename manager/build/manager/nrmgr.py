@@ -5033,7 +5033,7 @@ def _next_log_number():
     return n
 
 def log_issue_url(code, title, text, url=None, number=None, urls=None):
-    """Prefilled GitHub issue: title is only the simple log number; ATL code and all
+    """Prefilled GitHub issue: title carries log number + ATL code so either finds it; all
     full-log part links are in the body. No truncated log excerpt is put in the body."""
     links=list(urls or ([url] if url else []))
     part_lines=["Частина %d/%d: %s"%(i+1,len(links),u) for i,u in enumerate(links)] or ["(автозавантаження не вдалося)"]
@@ -5042,7 +5042,7 @@ def log_issue_url(code, title, text, url=None, number=None, urls=None):
           "Повний лог без обрізання, частин: %d, байтів: %d\n%s"
           %(number if number is not None else "?",code,title,manager_version(),len(links),
             len(text.encode("utf-8","replace")),"\n".join(part_lines)))
-    issue_title=str(number if number is not None else code)
+    issue_title=("Лог №%s %s"%(number,code)) if number is not None else code
     return ("https://github.com/%s/issues/new?title=%s&body=%s"
             %(SELF_REPO,urllib.parse.quote(issue_title),urllib.parse.quote(body)))
 
@@ -5107,6 +5107,49 @@ def _split_log_parts(text,limit=240000):
     if cur: parts.append("".join(cur))
     return parts or [""]
 
+def _log_index_topic(number,code):
+    return "atl-webos-log-%s-%s"%(number,code.replace("ATL-","").lower())
+
+def _publish_log_index(rec):
+    """Find-by-number rendezvous: parts live on anonymous litterbox (random URLs, only on
+    the TV + in the prefilled issue, so an unsubmitted issue leaves GitHub empty and the
+    number finds nothing - log No3 ATL-584E62). Publish code+part links to a deterministic
+    ntfy topic derived from number+code; Muse reads ntfy.sh/<topic>/json?poll=1.
+    Best-effort, links only (log itself already redacted + public by the tap)."""
+    topic=_log_index_topic(rec["number"],rec["code"])
+    rec["index_topic"]=topic
+    rec["index_url"]="https://ntfy.sh/%s/json?poll=1"%topic
+    try:
+        body=json.dumps({"number":rec["number"],"code":rec["code"],"app":rec["app"],
+                         "parts":rec["parts"],"urls":rec["urls"],"issue_url":rec["issue_url"]},
+                        ensure_ascii=False).encode()
+        req=urllib.request.Request("https://ntfy.sh/"+topic,data=body,
+            headers={"User-Agent":"webosatl-nr/1","Title":"ATL log %s %s"%(rec["number"],rec["code"])})
+        with urllib.request.urlopen(req,timeout=15) as r: r.read(256)
+        rec["indexed"]=True
+    except Exception as e:
+        rec["indexed"]=False; rec["index_error"]=str(e)[:80]
+    return rec
+
+def _save_log_history(rec):
+    path=os.path.join(RUN,"logsend-history.json")
+    try: hist=json.load(open(path))
+    except Exception: hist=[]
+    if not isinstance(hist,list): hist=[]
+    hist=[h for h in hist if h.get("code")!=rec["code"]]+[rec]
+    try:
+        os.makedirs(RUN,exist_ok=True)
+        _publish(path,json.dumps(hist[-20:]),0o600)
+        _publish(os.path.join(RUN,"logsend-last.json"),json.dumps(rec),0o600)
+    except OSError:
+        pass
+
+def log_history():
+    try: hist=json.load(open(os.path.join(RUN,"logsend-history.json")))
+    except Exception: return []
+    return hist if isinstance(hist,list) else []
+
+
 def send_log(appid):
     """One tap «Надіслати лог»: complete log in litter/dpaste parts + numbered issue."""
     title,text=build_send_log(appid)
@@ -5124,20 +5167,17 @@ def send_log(appid):
     rec={"number":number,"code":code,"url":urls[0] if urls else None,"urls":urls,
          "parts":len(chunks),"uploaded_parts":len(urls),"issue_url":issue,"app":title,
          "bytes":len(text.encode("utf-8","replace")),"ts":int(time.time())}
-    try:
-        os.makedirs(RUN,exist_ok=True)
-        _publish(os.path.join(RUN,"logsend-last.json"),json.dumps(rec),0o600)
-    except OSError:
-        pass
+    _publish_log_index(rec)
+    _save_log_history(rec)
     if len(urls)==len(chunks):
         status("лог №%d надіслано: код %s, частин %d"%(number,code,len(chunks)))
         return True,json.dumps(dict(rec,msg="Лог №%d готовий повністю, частин: %d. Код: %s. "
-            "Натисни «Створити GitHub issue» і Submit — заголовок буде тільки «%d», код і всі частини в тілі."
-            %(number,len(chunks),code,number)),ensure_ascii=False)
+            "Натисни «Створити GitHub issue» і Submit — заголовок «Лог №%d %s», всі частини в тілі. Номер+код знаходять лог і без issue."
+            %(number,len(chunks),code,number,code)),ensure_ascii=False)
     status("лог №%d: завантажено %d/%d частин, код %s"%(number,len(urls),len(chunks),code))
     return True,json.dumps(dict(rec,msg="Лог №%d: завантажено %d/%d частин (%s). Код: %s — "
-        "відкрий GitHub issue і натисни Submit; заголовок тільки «%d», код і посилання на частини в тілі."
-        %(number,len(urls),len(chunks),"; ".join(errors),code,number)),ensure_ascii=False)
+        "відкрий GitHub issue і натисни Submit; заголовок «Лог №%d %s», посилання на частини в тілі."
+        %(number,len(urls),len(chunks),"; ".join(errors),code,number,code)),ensure_ascii=False)
 
 def tv_sendlog_loop():
     """«Надіслати лог» button on the TV screen: nrui writes run/sendlog.req.
@@ -5572,7 +5612,7 @@ function selfUpdInstall(){const warn=LANG=='uk'?'Оновити ATL WebOS зар
  if(confirm(warn))run('/api/self-update-install',JSON.stringify({confirm:true}),null,t('working'))}
 async function sendLog(id){const m=$(id=='all'?'rmsg':'logmsg_'+id.replace(/\./g,'_'));if(m){m.textContent='Надсилаю лог...';m.className='msg'}
  try{const j=await api('/api/send-log',JSON.stringify({id:id}));let r={};try{r=JSON.parse(j.msg)}catch(e){}
-  if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':'')+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">Створити GitHub issue (публічно, Submit)</a>':'')}}
+  if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+((r.urls&&r.urls.length)?r.urls.map((u,i)=>' <a href="'+esc(u)+'" target=_blank style="color:var(--acc)">частина '+(i+1)+'</a>').join(''):(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':''))+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">Створити GitHub issue (публічно, Submit)</a>':'')}}
  catch(e){if(m){m.textContent=t('lost');m.className='msg err'}}refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
@@ -5774,7 +5814,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
-                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):

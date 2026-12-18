@@ -108,5 +108,24 @@ for needle in ("selfupd", "Оновити одним тапом", "Надісл�
                "/api/self-update-install", "/api/send-log"):
     check("page has " + needle, needle in page)
 
+
+# log index: number+code finds parts without submitted issue (log No3 ATL-584E62)
+check("index topic", nrmgr._log_index_topic(3,"ATL-584E62")=="atl-webos-log-3-584e62")
+iu=nrmgr.log_issue_url("ATL-584E62","all","x",number=3,urls=["https://litter.catbox.moe/a.txt"]*6)
+check("issue title number+code", "title=" in iu and "584E62" in urllib.parse.unquote(iu))
+rec={"number":3,"code":"ATL-584E62","app":"all","parts":6,"urls":["u%d"%i for i in range(6)],"issue_url":iu}
+orig=nrmgr.urllib.request.urlopen
+class _R:
+ def read(self,n=-1): return b"{}"
+ def __enter__(self): return self
+ def __exit__(self,*a): pass
+nrmgr.urllib.request.urlopen=lambda req,timeout=0:_R()
+try: nrmgr._publish_log_index(rec)
+finally: nrmgr.urllib.request.urlopen=orig
+check("indexed", rec.get("indexed") is True and rec["index_url"].endswith("atl-webos-log-3-584e62/json?poll=1"))
+nrmgr._save_log_history(rec)
+check("history by number", any(h["number"]==3 and len(h["urls"])==6 for h in nrmgr.log_history()))
+check("page all part links", "частина '+(i+1)" in page)
+
 print("FAILURES", fails) if fails else print("ALL OK")
 sys.exit(1 if fails else 0)
