@@ -183,7 +183,7 @@ class Arsc:
 
 
 def info(apk):
-    r = {"package": None, "label": None, "activity": None, "leanback": False, "icon_png": None, "icon_source": None}
+    r = {"package": None, "label": None, "activity": None, "leanback": False, "icon_png": None, "icon_source": None, "version_name": None, "version_code": None}
     with zipfile.ZipFile(apk) as z:
         names = set(z.namelist())
         ev, _ = axml(z.read("AndroidManifest.xml"))
@@ -197,6 +197,10 @@ def info(apk):
                 if tag == "manifest":
                     v = at.get("package")
                     r["package"] = v[2] if v else None
+                    vn = at.get("versionName") or at.get(0x0101021C)
+                    r["version_name"] = vn[2] if vn and vn[2] else None
+                    vc = at.get("versionCode") or at.get(0x0101021B)
+                    r["version_code"] = vc[1] if vc else None
                 elif tag == "application":
                     app_label, app_icon = at.get(A_LABEL) or at.get("label"), at.get(A_ICON) or at.get("icon")
                 elif tag in ("activity", "activity-alias"):
