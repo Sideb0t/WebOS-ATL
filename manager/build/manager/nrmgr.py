@@ -21,6 +21,7 @@ import secrets
 import shutil
 import socket
 import socketserver
+import ssl
 import stat
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import zlib
 import threading
 import tempfile
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -4093,26 +4095,94 @@ def ipk_from_upload(path, name):
         except OSError:
             pass
 
+
+# Shared big-file download (IPK by link + self-update use the SAME path, bug 2026-12-18 23:09:
+# a GitHub release IPK link pasted into the manager "does not download" - the link itself is live,
+# 302 -> release-assets -> 200, 114062868 B). The old code sent a bare UA, showed no progress for
+# minutes and returned a generic error, so a slow TV download looked dead. This helper: browser UA,
+# explicit redirect following incl. 308 (signed release-assets URL, query never logged), TLS with
+# SNI via a default context, progress status in MB/%, stall + total timeouts, size verification,
+# one Range resume retry if the connection drops mid-file, Ukrainian errors with the real reason.
+class _Redirect308(urllib.request.HTTPRedirectHandler):
+    max_redirections = 10
+    def http_error_308(self, req, fp, code, msg, headers):
+        return self.http_error_302(req, fp, code, msg, headers)
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        log("download redirect", code, "->", urllib.parse.urlparse(newurl).netloc)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def _download_file(url, tmp, max_bytes, label, expect_size=0):
+    """Download url to tmp. Returns (bytes, sha256hex). Raises ValueError (Ukrainian) on failure."""
+    opener = urllib.request.build_opener(_Redirect308(),
+                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    n, total, started, last_status = 0, expect_size or 0, time.time(), 0.0
+    for attempt in range(3):
+        headers = {"User-Agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36",
+                   "Accept": "application/octet-stream,*/*", "Accept-Encoding": "identity"}
+        if n:
+            headers["Range"] = "bytes=%d-" % n
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with opener.open(req, timeout=30) as r:
+                if n and getattr(r, "status", 200) != 206:
+                    n = 0  # server ignored Range: start over, do not append a second copy
+                clen = int(r.headers.get("Content-Length") or 0)
+                if clen:
+                    total = n + clen
+                if total and total > max_bytes:
+                    raise ValueError("%s завеликий: %.0f MB (ліміт %d MB)" % (label, total / 1048576.0, max_bytes >> 20))
+                log("download", label, "host", urllib.parse.urlparse(r.geturl()).netloc,
+                    "total", total or "?", "resume-at", n)
+                with open(tmp, "ab" if n else "wb") as f:
+                    while True:
+                        if time.time() - started > 1800:
+                            raise ValueError("%s: завантаження триває понад 30 хв, зупинено на %.1f MB" % (label, n / 1048576.0))
+                        b = r.read(1 << 16)
+                        if not b:
+                            break
+                        n += len(b)
+                        if n > max_bytes:
+                            raise ValueError("%s завеликий (ліміт %d MB)" % (label, max_bytes >> 20))
+                        f.write(b)
+                        if time.time() - last_status >= 3:
+                            last_status = time.time()
+                            status("качаю %s: %.1f%s MB%s" % (label, n / 1048576.0,
+                                   (" з %.1f" % (total / 1048576.0)) if total else "",
+                                   (" (%d%%)" % (n * 100 // total)) if total else ""))
+            break
+        except urllib.error.HTTPError as e:
+            raise ValueError("сервер відмовив (HTTP %d) для %s — посилання застаріло або сервер блокує телевізор" % (e.code, label))
+        except ValueError:
+            raise
+        except Exception as e:
+            log("download attempt failed", label, attempt, n, repr(e))
+            if attempt == 2 or (not n and attempt == 1):
+                raise ValueError("не скачався %s: %s (мережа/DNS/TLS телевізора або сервер недоступний; скачано %.1f MB)"
+                                 % (label, str(e)[:120], n / 1048576.0))
+            status("зв'язок обірвався на %.1f MB, продовжую %s…" % (n / 1048576.0, label))
+            time.sleep(2)
+    if n < 1024:
+        raise ValueError("сервер віддав порожній файл (%d байт) замість %s" % (n, label))
+    if total and n != total:
+        raise ValueError("%s скачався неповністю: %d з %d байт, спробуй ще раз" % (label, n, total))
+    h = hashlib.sha256()
+    with open(tmp, "rb") as f:
+        for b in iter(lambda: f.read(1 << 20), b""):
+            h.update(b)
+    log("downloaded", label, n, "bytes in", round(time.time() - started, 1), "s")
+    status("скачано %s: %.1f MB" % (label, n / 1048576.0))
+    return n, h.hexdigest()
+
 def ipk_from_url(url):
     if not re.match(r"^https?://", url or ""):
         return False, "потрібне посилання http(s):// на .ipk"
     os.makedirs(WORK, exist_ok=True)
     tmp = os.path.join(WORK, "dl.ipk")
-    status("качаю IPK %s" % url[:80])
-    req = urllib.request.Request(url, headers={"User-Agent": "webosatl-nr/1"})
-    n = 0
+    status("качаю IPK з %s…" % urllib.parse.urlparse(url).netloc)
     try:
-        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-            while True:
-                b = r.read(1 << 16)
-                if not b:
-                    break
-                n += len(b)
-                if n > MAX_IPK:
-                    return False, "IPK завеликий (ліміт %d MB)" % (MAX_IPK >> 20)
-                f.write(b)
-    except Exception as e:
-        return False, "не скачався IPK: %s" % e
+        _download_file(url, tmp, MAX_IPK, "IPK")
+    except ValueError as e:
+        return False, str(e)
     try:
         return _stage_ipk(tmp, url)
     finally:
@@ -4460,23 +4530,14 @@ def self_update_install(confirm):
     os.makedirs(WORK, exist_ok=True)
     tmp = os.path.join(WORK, "self-update.ipk")
     status("качаю оновлення ATL WebOS %s (%.0f MB)" % (st["latest"], (st.get("size") or 0) / 1048576.0))
-    req = urllib.request.Request(st["url"], headers={"User-Agent": "webosatl-nr/1"})
-    h, n = hashlib.sha256(), 0
     try:
-        with urllib.request.urlopen(req, timeout=120) as r, open(tmp, "wb") as f:
-            while True:
-                b = r.read(1 << 16)
-                if not b:
-                    break
-                n += len(b)
-                if n > MAX_IPK:
-                    return False, "IPK оновлення завеликий (ліміт %d MB)" % (MAX_IPK >> 20)
-                h.update(b); f.write(b)
-    except Exception as e:
-        return False, "оновлення не скачалося: %s" % str(e)[:140]
+        n, digest = _download_file(st["url"], tmp, MAX_IPK, "оновлення ATL WebOS " + st["latest"],
+                                   expect_size=st.get("size") or 0)
+    except ValueError as e:
+        return False, str(e)
     if st.get("size") and n != st["size"]:
         return False, "розмір не збігається (%d != %d), встановлення скасовано" % (n, st["size"])
-    if st.get("sha256") and h.hexdigest() != st["sha256"]:
+    if st.get("sha256") and digest != st["sha256"]:
         return False, "sha256 не збігається з релізом GitHub, встановлення скасовано"
     try:
         info = ipk_info(tmp)
