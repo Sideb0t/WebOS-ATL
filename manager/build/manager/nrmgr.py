@@ -2806,11 +2806,15 @@ LB=$P/data/app.apk_
 if [ -f "$LB/.atl-libs" ] && [ ! -L "$D/app.apk" ]; then
 	read -r LS LT LN < "$LB/.atl-libs"
 	HAVE=$(ls "$LB/lib" 2>/dev/null | grep -v '\.atl-tmp$' | wc -l)
-	if [ "$LS $LT" = "$(stat -c '%s %Y' "$D/app.apk" 2>/dev/null)" ] && [ "${LN:-x}" -le "$HAVE" ] 2>/dev/null; then
+	AS=$(stat -c %s "$D/app.apk" 2>/dev/null); AM=$(stat -c %Y "$D/app.apk" 2>/dev/null)
+	# size + the install's libraries present is the match: mtime changes on every reinstall/copy, and a
+	# packer app extracts its own random-named .so files into lib/ at run time (HD AlfaBox), which only
+	# raises HAVE. Requiring the exact mtime made every such start re-walk the APK for nothing.
+	if [ "$LS" = "$AS" ] && [ "${LN:-x}" -le "$HAVE" ] 2>/dev/null; then
 		SKIPLIB=1
-		o "native libraries: unpacked at install ($LN), ATL does not look through the APK"
+		o "native libraries: unpacked at install ($LN, $HAVE in lib/ incl. any the app extracted), ATL does not look through the APK"
 	else
-		o "native libraries: the install's list does not match (app.apk or lib/ changed); ATL looks through the APK"
+		o "native libraries: the install's list does not match (marker size=$LS mtime=$LT libs=$LN; app.apk size=$AS mtime=$AM; lib/ has $HAVE); ATL looks through the APK"
 	fi
 fi
 # room to start: ATL writes caches, logs and app data from its first second; a full flash fails the start half way
@@ -2889,6 +2893,15 @@ i=0; while [ ! -S "$S" ] && [ $i -lt 1000 ] && kill -0 $SHIM 2>/dev/null; do sle
 o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
 # the manager's General settings (run/general.conf) first: the app's own ENV_ lines, later, win
 EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
+# the chosen app locale (uk_UA.UTF-8) is usually not in the TV's C library: GTK then warns "Locale not
+# supported by C library. Using the fallback 'C' locale" on every start (HD AlfaBox log). Keep ATL_LOCALE
+# for the app, but give the C library a locale it has. Later env assignments win, so LOCENV goes after $EXTRA.
+LOCENV=
+WANTLOC=$(sed -n 's/^ENV_LANG=//p' "$M/run/general.conf" 2>/dev/null | head -1)
+if [ -n "$WANTLOC" ] && [ ! -d "/usr/lib/locale/$WANTLOC" ] && [ ! -d "/usr/lib/locale/${WANTLOC%%.*}" ]; then
+	LOCENV="LANG=C.UTF-8 LC_ALL=C.UTF-8"
+	o "locale $WANTLOC is not in the TV C library: C.UTF-8 for GTK, ATL_LOCALE stays for the app"
+fi
 # atlfix32.so is optional. If the TV's loader can't load a preload (e.g. a symbol version is missing),
 # the process dies at exec, so test it with /bin/true first and leave it out if it fails.
 PRELOAD=
@@ -2925,7 +2938,8 @@ fi
 rm -f "$R/launch.req" "$R/install.req"
 # stable machine-id for apps/portals that refuse to start without one (HD AlfaBox log:
 # xdp_portal "Cannot spawn a message bus without a machine-id"); per-app, generated once
-if [ ! -s "$R/machine-id" ]; then head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' > "$R/machine-id" 2>/dev/null; echo >> "$R/machine-id"; fi
+if ! grep -qE '^[0-9a-f]{32}$' "$R/machine-id" 2>/dev/null; then head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' > "$R/machine-id" 2>/dev/null; echo >> "$R/machine-id"; fi
+o "machine-id: per-app id ready (atlfix redirects /etc/machine-id and /var/lib/dbus/machine-id to it)"
 STARTENV=
 if [ -f "/tmp/atlnr/launch-$ID.intent" ]; then
 	mv -f "/tmp/atlnr/launch-$ID.intent" "$R/start-intent" 2>/dev/null && STARTENV="ATL_START_INTENT=$R/start-intent"
@@ -2936,8 +2950,8 @@ env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_A
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
-	DBUS_MACHINE_ID_FILE="$R/machine-id" ATL_LAUNCH_REQ="$R/launch.req" ATL_INSTALLED_REGISTRY="$M/run/installed-apps.json" ATL_PEER_APPS="$M/run/peer-apps.txt" $STARTENV \
-	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
+	DBUS_MACHINE_ID_FILE="$R/machine-id" ATL_MACHINE_ID_FILE="$R/machine-id" ATL_LAUNCH_REQ="$R/launch.req" ATL_INSTALLED_REGISTRY="$M/run/installed-apps.json" ATL_PEER_APPS="$M/run/peer-apps.txt" $STARTENV \
+	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA $LOCENV \
 	sh "$M/rt/AppRun" "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL (kernel $(uname -r))"
@@ -3005,6 +3019,13 @@ else
 	[ $RC -ne 0 ] && BADEND=1
 	o "ATL exited rc=$RC"
 	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"rc\": $RC}"
+fi
+# exit diagnostics (HD AlfaBox: rc=255 after 2 s with no Java exception and no crash line): what the app
+# last said, and which native libraries its packer had extracted by then, straight into nr.log
+if [ -n "${BADEND:-}" ]; then
+	o "exit diagnostics: last lines of app.log:"
+	tail -n 30 "$R/app.log" 2>/dev/null | sed 's/^/  app| /' >> "$L"
+	o "exit diagnostics: native libraries in lib/ now: $(ls "$P/data/app.apk_/lib" 2>/dev/null | tr '\n' ' ')"
 fi
 kill $TRIM 2>/dev/null; kill $WATCH 2>/dev/null
 vstop
@@ -3545,6 +3566,9 @@ def install_apk(apk_path, src, resources=None):
         prepare_app(appid)
         cleanup_helper_sync()
         status("installed %s: open it from the home screen" % title)
+        # external-player discovery must see a just-installed player without waiting for the
+        # next manager-page state poll (HD VideoBox saw no new players, 2026-12-18)
+        write_installed_registry()
         if gl:
             bad = gpu_problem()
             if bad:
@@ -3877,21 +3901,40 @@ def _apk_abis(path):
 
 def from_url(url):
     if not re.match(r"^https?://", url or ""):
-        return False, "need an http(s) URL"
+        return False, "треба http(s) посилання"
     os.makedirs(WORK, exist_ok=True)
     tmp = os.path.join(WORK, "dl.apk")
-    status("downloading %s" % url[:80])
-    req = urllib.request.Request(url, headers={"User-Agent": "webosatl-nr/1"})
+    status("завантажую %s" % url[:80])
+    log("download", url)
+    # a browser UA: some CDNs refuse unknown agents (VLC link "не працює", 2026-12-18, while the
+    # official artifacts.videolan.org URL itself is live: 200, 47 823 205 B, armeabi-v7a)
+    req = urllib.request.Request(url, headers={
+        "User-Agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36",
+        "Accept": "application/vnd.android.package-archive,application/octet-stream,*/*"})
     n = 0
-    with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-        while True:
-            b = r.read(1 << 16)
-            if not b:
-                break
-            n += len(b)
-            if n > MAX_APK:
-                raise RuntimeError("file too big")
-            f.write(b)
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
+            total = int(r.headers.get("Content-Length") or 0)
+            while True:
+                b = r.read(1 << 16)
+                if not b:
+                    break
+                n += len(b)
+                if n > MAX_APK:
+                    return False, "файл завеликий (понад %d MB): %s" % (MAX_APK >> 20, url[:80])
+                f.write(b)
+                if n % (8 << 20) < (1 << 16):
+                    status("завантажено %.1f%s MB" % (n / 1048576.0,
+                           (" з %.1f" % (total / 1048576.0)) if total else ""))
+    except urllib.error.HTTPError as e:
+        log("download failed HTTP", e.code, url)
+        return False, "сервер відмовив (HTTP %d) для %s — посилання застаріло або сервер блокує телевізор" % (e.code, url[:80])
+    except Exception as e:
+        log("download failed", repr(e), url)
+        return False, "не вдалося завантажити %s: %s (мережа/DNS/TLS телевізора або сервер недоступний)" % (url[:80], e)
+    log("downloaded", n, "bytes from", url)
+    if n < 1024:
+        return False, "сервер віддав порожній файл (%d байт) замість APK: %s" % (n, url[:80])
     try:
         return _install_file(tmp, url.rsplit("/", 1)[-1][:60])
     finally:
@@ -4119,7 +4162,7 @@ def ipk_install(sha256):
 CATALOG = [
     {"id": "vlc", "title": "VLC", "pkg": "org.videolan.vlc", "kind": "player",
      "url": "https://artifacts.videolan.org/vlc-android/release/VLC-Android-3.7.2-armeabi-v7a.apk",
-     "note": "офіційний плеєр VideoLAN, 32-bit"},
+     "note": "офіційний плеєр VideoLAN, armeabi-v7a, 45,6 MB (перевірено 2026-12-18)"},
     {"id": "justplayer", "title": "Just Player", "pkg": "com.brouken.player", "kind": "player",
      "url": "https://github.com/moneytoo/Player/releases/download/v0.220/Just.Player.v0.220-legacy.apk",
      "note": "легкий плеєр, GitHub автора"},
@@ -4362,9 +4405,56 @@ def pending_installs():
         except OSError:
             continue
         out.append({"file": n, "from": n[len("install-"):-len(".req")],
-                    "action": req.get("action", ""), "data": req.get("data", ""),
+                    "kind": req.get("kind", ""), "action": req.get("action", ""), "data": req.get("data", ""),
                     "package": req.get("package", "")})
     return out
+
+def _web_update_install(url, package):
+    """Owner-confirmed web update page (YouTube Pro -> https://9mod.com/youtube-revanced.html):
+    fetch the page, find .apk links, install the best match preserving data; no .apk link ->
+    open the page in the TV browser instead. Every decision is logged."""
+    log("web update: fetching", url, "for", package or "?")
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36"})
+        with urllib.request.urlopen(req, timeout=60) as r:
+            final = r.geturl()
+            ctype = r.headers.get_content_type()
+            body = r.read(4 << 20)
+    except Exception as e:
+        log("web update: fetch failed", repr(e))
+        return False, "сторінку оновлення не вдалося завантажити: %s" % e
+    if final.lower().split("?")[0].endswith((".apk", ".apks", ".xapk", ".apkm")) or ctype == "application/vnd.android.package-archive":
+        log("web update: page redirected straight to an APK:", final)
+        return from_url(final)
+    html = body.decode("utf-8", "replace")
+    links = []
+    for m in re.finditer(r'href\s*=\s*["\']([^"\']+)["\']', html, re.I):
+        u = urllib.parse.urljoin(final, m.group(1).replace("&amp;", "&"))
+        if re.search(r"\.(apk|apks|xapk|apkm)(\?|$)", u, re.I) and u not in links:
+            links.append(u)
+    log("web update: %d apk link(s) on %s: %s" % (len(links), final, links[:5]))
+    if links:
+        def score(u):
+            low = u.lower()
+            sc = 0
+            for part in (package or "").split("."):
+                if len(part) > 2 and part in low:
+                    sc += 2
+            if "armeabi" in low or "arm-v7" in low or "universal" in low:
+                sc += 3
+            if "arm64" in low or "aarch64" in low:
+                sc -= 3
+            return sc
+        best = max(links, key=score)
+        log("web update: installing", best)
+        return from_url(best)
+    # no APK on the page: TV browser fallback
+    out = lunapub("luna://com.webos.applicationManager/launch",
+                  {"id": "com.webos.app.browser", "params": {"target": url}}, timeout=15)
+    log("web update: no apk link, TV browser launch reply:", out[:200])
+    if '"returnValue":true' in out.replace(" ", ""):
+        return True, "на сторінці нема прямого .apk — відкрив її в браузері телевізора"
+    return False, "на сторінці оновлення нема прямого посилання .apk, і браузер телевізора не відкрився"
 
 def confirm_install(fname):
     """Owner-confirmed in-app install request: install the APK file/URL it names, preserving data."""
@@ -4384,6 +4474,8 @@ def confirm_install(fname):
         os.remove(path)
     except OSError:
         pass
+    if req.get("kind") == "web" and re.match(r"^https?://", data):
+        return _web_update_install(data, req.get("package", ""))
     if re.match(r"^https?://", data):
         return from_url(data)
     if data.startswith("file://"):
@@ -4648,7 +4740,7 @@ function catalogCard(items,updates){if(!items)return '<div class=empty>Loading..
  (up[c.id]?'<button onclick="updInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+t('update')+' '+esc(up[c.id].latest_ver)+'</button> ':'')+
  '<button class="'+(c.installed?'ghost':'')+'" onclick="catInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+(c.installed?t('reinstall'):t('install'))+'</button></span></div><div class=hint>'+esc(c.note)+'</div>').join('')}
 function pendingCard(items){const card=$('pendcard');if(!items||!items.length){card.hidden=true;return}
- card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+esc(p.data)+'</span></div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
+ card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+(p.kind=='web'?'Сторінка оновлення: ':'')+esc(p.data)+'</span></div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>'+t('cantreach')+'</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}

@@ -1,0 +1,117 @@
+From 570a5974794010f93e1f97c14fbca8d18808ea0a Mon Sep 17 00:00:00 2001
+From: Vitalii <vitalii@localhost>
+Date: Fri, 18 Dec 2026 21:31:41 +0000
+Subject: [PATCH] tv32: pthread_once/key wrappers and a complete native
+ property identity
+
+HD AlfaBox (2026-12-18) exited rc=255 ~2 s after start. Its packer libs made the linker log 'symbol may need to be wrapped: pthread_once/pthread_getspecific/pthread_key_delete/pthread_key_create' and resolve them to glibc, whose pthread_once_t is not bionic's single int. Wrap all of them (bionic once state machine on a futex; keys forwarded so one libc owns them). Native property reads also saw only six identity values; give the table the same complete Build identity the Java side reports.
+---
+ libc/libc-misc.c             | 30 ++++++++++++++++++++--
+ pthread_wrapper/libpthread.c | 48 ++++++++++++++++++++++++++++++++++++
+ 2 files changed, 76 insertions(+), 2 deletions(-)
+
+diff --git a/libc/libc-misc.c b/libc/libc-misc.c
+index 171d064..0f28053 100644
+--- a/libc/libc-misc.c
++++ b/libc/libc-misc.c
+@@ -14,13 +14,39 @@ struct prop_info {
+ 
+ #define PROP_VALUE_MAX 92
+ 
++/* The same identity the Java side reports (android.os.SystemProperties / Build): a native
++ * packer/fingerprint check must not see "unknown" for the fields Android always fills
++ * (HD AlfaBox log 2026-12-18 read the whole Build identity and exited rc=255). */
+ static const struct prop_info properties[] = {
+ 	{ "ro.build.version.sdk", "21" },
+-	{ "ro.build.display.id", "5.0" },
++	{ "ro.build.id", "LRX21M" },
++	{ "ro.build.display.id", "LRX21M" },
+ 	{ "ro.build.version.release", "5.0" },
++	{ "ro.build.version.incremental", "20261218" },
++	{ "ro.build.version.codename", "REL" },
++	{ "ro.build.version.security_patch", "2015-01-01" },
++	{ "ro.build.version.base_os", "" },
++	{ "ro.build.date.utc", "1420070400" },
++	{ "ro.build.type", "user" },
++	{ "ro.build.tags", "release-keys" },
++	{ "ro.build.user", "atl" },
++	{ "ro.build.host", "webos" },
++	{ "ro.build.fingerprint", "lge/webos_tv/webos_tv:5.0/LRX21M/20261218:user/release-keys" },
++	{ "ro.build.characteristics", "tv" },
+ 	{ "ro.product.model", "LG webOS TV" },
+ 	{ "ro.product.manufacturer", "LGE" },
+-	{ "ro.product.brand", "LGE" },
++	{ "ro.product.brand", "lge" },
++	{ "ro.product.name", "webos_tv" },
++	{ "ro.product.device", "webos_tv" },
++	{ "ro.product.board", "webos" },
++	{ "ro.hardware", "webos" },
++	{ "ro.bootloader", "unknown" },
++	{ "ro.serialno", "unknown" },
++	{ "ro.product.cpu.abi", "armeabi-v7a" },
++	{ "ro.product.cpu.abi2", "armeabi" },
++	{ "ro.product.cpu.abilist", "armeabi-v7a,armeabi" },
++	{ "ro.product.cpu.abilist32", "armeabi-v7a,armeabi" },
++	{ "ro.product.cpu.abilist64", "" },
+ };
+ #define PROPERTY_COUNT (sizeof(properties) / sizeof(properties[0]))
+ 
+diff --git a/pthread_wrapper/libpthread.c b/pthread_wrapper/libpthread.c
+index 4790475..412634f 100644
+--- a/pthread_wrapper/libpthread.c
++++ b/pthread_wrapper/libpthread.c
+@@ -812,3 +812,51 @@ pid_t bionic_pthread_gettid_np(bionic_pthread_t thread)
+ 		return syscall(SYS_gettid);
+ 	return -1;
+ }
++
++/* pthread_once / pthread_key_* wrappers (HD AlfaBox packer libs, 2026-12-18: the linker logged
++ * "symbol may need to be wrapped: pthread_once/pthread_getspecific/pthread_key_delete/pthread_key_create"
++ * and resolved them to glibc). glibc's pthread_once_t is not bionic's single int (PTHREAD_ONCE_INIT=0),
++ * so glibc read/wrote past the app's 4-byte control word. Implement bionic's state machine here:
++ * 0 = not run, 1 = running, 2 = done; waiters sleep on a futex. Key types are the same size in both
++ * libcs, but wrap them too so a key is always created/read/deleted by the same libc. */
++#include <linux/futex.h>
++#include <sys/syscall.h>
++int bionic_pthread_once(bionic_once_t *once_control, void (*init_routine)(void))
++{
++	if (!once_control || !init_routine)
++		return EINVAL;
++	for (;;) {
++		int expected = 0;
++		if (__atomic_compare_exchange_n(once_control, &expected, 1, false,
++						__ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) {
++			init_routine();
++			__atomic_store_n(once_control, 2, __ATOMIC_RELEASE);
++			syscall(SYS_futex, once_control, FUTEX_WAKE, INT_MAX, NULL, NULL, 0);
++			return 0;
++		}
++		if (expected == 2)
++			return 0;
++		/* another thread is running it: sleep until it flips to 2 (or spurious wakeup) */
++		syscall(SYS_futex, once_control, FUTEX_WAIT, 1, NULL, NULL, 0);
++	}
++}
++
++int bionic_pthread_key_create(bionic_key_t *key, void (*destructor)(void *))
++{
++	return pthread_key_create((pthread_key_t *)key, destructor);
++}
++
++int bionic_pthread_key_delete(bionic_key_t key)
++{
++	return pthread_key_delete((pthread_key_t)key);
++}
++
++void *bionic_pthread_getspecific(bionic_key_t key)
++{
++	return pthread_getspecific((pthread_key_t)key);
++}
++
++int bionic_pthread_setspecific(bionic_key_t key, const void *value)
++{
++	return pthread_setspecific((pthread_key_t)key, value);
++}
+-- 
+2.43.0
+
