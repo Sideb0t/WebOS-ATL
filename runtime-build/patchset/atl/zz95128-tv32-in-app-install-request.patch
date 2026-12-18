@@ -8,13 +8,13 @@ lists it on the page and installs only after the owner confirms (data preserved
 by the normal manager install path).
 
 ---
- src/api-impl/android/atl/ATLExternalLaunch.java | 34 +++++++++++++++++
- 1 file changed, 34 insertions(+)
+ src/api-impl/android/atl/ATLExternalLaunch.java | 28 ++++++++++++++
+ 1 file changed, 28 insertions(+)
 
 diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
 --- a/src/api-impl/android/atl/ATLExternalLaunch.java
 +++ b/src/api-impl/android/atl/ATLExternalLaunch.java
-@@ -38,6 +38,40 @@ public final class ATLExternalLaunch {
+@@ -38,6 +38,34 @@ public final class ATLExternalLaunch {
  		String req = System.getenv("ATL_LAUNCH_REQ");
  		if (req == null || req.isEmpty() || intent == null)
  			return false;
