@@ -11,11 +11,13 @@ def check(n,c):
 # strict redaction
 out,_=report.redact("ghp_12345678901234567890 github_pat_12345678901234567890 Cookie: sid=abc123 Authorization: Bearer abcdefghij")
 check("github tokens redacted", "ghp_" not in out and "github_pat_" not in out and "abc123" not in out)
-# issue title exactly code, public warning, litter link
-url=nrmgr.log_issue_url("ATL-FC78F3","HD VideoBox","token=supersecretvalue123","https://litter.catbox.moe/x.txt")
+# issue title only simple number; ATL code + all full-log parts in body, no excerpt
+url=nrmgr.log_issue_url("ATL-FC78F3","HD VideoBox","SECRET-EXCERPT-MUST-NOT-APPEAR",number=7,
+                        urls=["https://litter.catbox.moe/p1.txt","https://litter.catbox.moe/p2.txt"])
 q=urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
-check("issue title code", q["title"][0]=="ATL-FC78F3")
-check("issue public+litter", "публічний" in q["body"][0] and "litter.catbox" in q["body"][0])
+check("issue title number only", q["title"][0]=="7")
+check("issue body code+parts", "ATL-FC78F3" in q["body"][0] and "p1.txt" in q["body"][0] and "p2.txt" in q["body"][0])
+check("issue body no truncated excerpt", "SECRET-EXCERPT" not in q["body"][0])
 # watcher/bridge/cbe included
 tmp=tempfile.mkdtemp(); nrmgr.APPS=os.path.join(tmp,"apps"); nrmgr.RUN=os.path.join(tmp,"run")
 appid=nrmgr.PREFIX+"demo"; run=os.path.join(nrmgr.APPS,appid,"run")
@@ -29,6 +31,16 @@ _,text=nrmgr.build_send_log(appid)
 check("watcher included", "request seen package=is.xyz.mpv" in text)
 check("bridge log included", "launch peer FAILED" in text)
 check("cbe log included", "atlcbe CRASH" in text)
+# complete, no tails/truncation: first and last lines of a long log both present
+open(os.path.join(run,"app.log"),"w").write("FIRST-LINE\n"+"x\n"*5000+"LAST-LINE\n")
+open(os.path.join(nrmgr.RUN,"nrmgr.log"),"w").write("MANAGER-FIRST\nMANAGER-LAST\n")
+nrmgr.LOG=os.path.join(nrmgr.RUN,"nrmgr.log")
+_,full=nrmgr.build_send_log("all")
+check("full all apps no truncation", all(x in full for x in ("FIRST-LINE","LAST-LINE","MANAGER-FIRST","MANAGER-LAST")))
+parts=nrmgr._split_log_parts(full,1000)
+check("parts join complete", "".join(parts)==full and len(parts)>1)
+# persistent simple numbering 1,2,3
+check("log numbers sequence", [nrmgr._next_log_number() for _ in range(3)]==[1,2,3])
 atlfix=(ROOT/"native/atlfix/atlfix.c").read_text()
 check("machine-id stat64/faccessat", all(x in atlfix for x in ('__asm__("stat64")','__asm__("lstat64")','__asm__("faccessat")')))
 patch=(ROOT/"runtime-build/patchset/atl/zz95134-tv32-toast-luna-send-pub-first.patch").read_text()
