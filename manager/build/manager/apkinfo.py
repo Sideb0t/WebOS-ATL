@@ -255,7 +255,7 @@ def intent_info(apk):
     "filters": [{"actions", "categories", "mime", "schemes"}]}], "queries": [package, ...]}.
     An activity with an intent filter and no android:exported counts as exported (pre-API-31 rule;
     the registry only feeds discovery/launch of peer ATL apps)."""
-    out = {"package": None, "activities": [], "queries": []}
+    out = {"package": None, "activities": [], "queries": [], "allow_backup": True}
     with zipfile.ZipFile(apk) as z:
         ev, _ = axml(z.read("AndroidManifest.xml"))
     stack, cur, filt = [], None, None
@@ -264,6 +264,10 @@ def intent_info(apk):
             stack.append(tag)
             if tag == "manifest":
                 out["package"] = _attr_str(at, "package")
+            elif tag == "application":
+                v = at.get(0x01010280) or at.get("allowBackup")  # android:allowBackup
+                if v is not None:
+                    out["allow_backup"] = v[1] != 0
             elif tag in ("activity", "activity-alias"):
                 name = _attr_str(at, A_NAME, "name")
                 exp = at.get(0x01010010) or at.get("exported")  # android:exported

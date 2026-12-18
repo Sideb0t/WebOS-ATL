@@ -409,9 +409,24 @@ def dev_backup(appid, include_cache=True):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return None, "unknown app"
     base = os.path.join(APPS, appid)
+    # Helium pattern: respect android:allowBackup. If the app forbids backup, private data
+    # (run/home, run/data) is not captured and is marked app-forbidden in the manifest; the APK
+    # and manager config, which the manager legitimately owns, are still archived.
+    allow_backup = True
+    try:
+        allow_backup = apkinfo.intent_info(os.path.join(base, "app.apk")).get("allow_backup", True)
+    except Exception:
+        pass
     entries, excluded = [], []
+    if not allow_backup:
+        excluded.append({"path": "run/home", "reason": "app-forbidden: android:allowBackup=false"})
+        excluded.append({"path": "run/data", "reason": "app-forbidden: android:allowBackup=false"})
     for root, dirs, files in os.walk(base):
         rel_root = os.path.relpath(root, base)
+        if not allow_backup and (rel_root.startswith(os.path.join("run", "home"))
+                                 or rel_root.startswith(os.path.join("run", "data"))):
+            dirs[:] = []
+            continue
         if not include_cache and any(rel_root == c or rel_root.startswith(c + os.sep) for c in CACHE_DIRS):
             excluded.append({"path": rel_root, "reason": "cache excluded by flag"})
             dirs[:] = []
@@ -430,7 +445,7 @@ def dev_backup(appid, include_cache=True):
                 continue
             entries.append(rel)
     manifest = {"package": appid[len(PREFIX):], "appid": appid, "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "full": True, "include_cache": bool(include_cache), "files": {}, "excluded": excluded}
+                "full": True, "allow_backup": allow_backup, "include_cache": bool(include_cache), "files": {}, "excluded": excluded}
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for rel in sorted(entries):
