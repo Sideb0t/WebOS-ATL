@@ -2971,12 +2971,33 @@ o "ATL pid $ATL (kernel $(uname -r))"
 	if [ -f "$R/launch.req" ]; then
 		mv -f "$R/launch.req" "$R/launch.done" 2>/dev/null
 		PKG=$(sed -n 's/^package=//p' "$R/launch.done" | head -1)
-		case "$PKG" in *[!A-Za-z0-9_.]*|"") o "launch request refused (bad package: $PKG)" ;;
+		case "$PKG" in *[!A-Za-z0-9_.]*|"") o "launch request refused (bad package: $PKG)"; toast "ATL WebOS: не вдалося відкрити зовнішній плеєр (поганий пакет $PKG)" ;;
 		*)
 			mkdir -p /tmp/atlnr 2>/dev/null
-			cp -f "$R/launch.done" "/tmp/atlnr/launch-$PRE$PKG.intent" 2>/dev/null
-			o "launching peer app $PRE$PKG (external player bridge)"
-			for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$PRE$PKG\"}" >/dev/null 2>&1 && break; done
+			# package -> webOS app id from the manager registry (authoritative). The old code
+			# built $PRE$PKG where PRE=${ID%$SELF}: app ids carry the package WITHOUT dots
+			# (...app.dkcvideo...), so PRE stayed the whole own id and Luna was asked to launch
+			# a nonexistent id - selecting MPV in HD VideoBox silently did nothing (2026-12-18).
+			TARGET=$(sed -n "s/.*\"package\": \"$PKG\", \"appid\": \"\([A-Za-z0-9._-]*\)\".*/\1/p" "$M/run/installed-apps.json" 2>/dev/null | head -1)
+			if [ -z "$TARGET" ]; then
+				BASE=${ID%%.app.*}.app.
+				TARGET=$BASE$(printf '%s' "$PKG" | tr -d '.')
+			fi
+			cp -f "$R/launch.done" "/tmp/atlnr/launch-$TARGET.intent" 2>/dev/null
+			o "launching peer app $TARGET (package $PKG, external player bridge)"
+			OUT=""; RC=1
+			for b in luna-send-pub luna-send; do
+				command -v $b >/dev/null 2>&1 || continue
+				OUT=$($b -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$TARGET\"}" 2>&1); RC=$?
+				case "$OUT" in *'"returnValue":true'*|*'"returnValue": true'*) RC=0; break;; esac
+				[ $RC -eq 0 ] && break
+			done
+			if [ $RC -ne 0 ]; then
+				o "launch peer FAILED rc=$RC target=$TARGET package=$PKG luna: $(printf '%s' "$OUT" | head -c 300 | tr '\n' ' ')"
+				toast "ATL WebOS: плеєр $PKG не відкрився (ціль $TARGET). Деталі у логі застосунку"
+			else
+				o "launch peer ok target=$TARGET package=$PKG luna: $(printf '%s' "$OUT" | head -c 200 | tr '\n' ' ')"
+			fi
 			;;
 		esac
 	fi
@@ -3905,50 +3926,42 @@ def _apk_abis(path):
         return set()
 
 
-def from_url(url):
-    if not re.match(r"^https?://", url or ""):
+def _url_label(url):
+    """host + full file name for status/errors; never url[:80] (that cut the .apk off the
+    VLC catalog URL on the TV, 2026-12-18 23:22, and looked like a broken link)."""
+    u = urllib.parse.urlparse(url or "")
+    name = urllib.parse.unquote(u.path.rsplit("/", 1)[-1]) or u.netloc
+    return "%s (%s)" % (name, u.netloc) if u.netloc else name
+
+def from_url(url, mirrors=(), label=""):
+    urls = [url] + [m for m in mirrors if m and m != url]
+    if not urls or not all(re.match(r"^https?://", u or "") for u in urls):
         return False, "треба http(s) посилання"
     os.makedirs(WORK, exist_ok=True)
     tmp = os.path.join(WORK, "dl.apk")
-    status("завантажую %s" % url[:80])
-    log("download", url)
-    # a browser UA: some CDNs refuse unknown agents (VLC link "не працює", 2026-12-18, while the
-    # official artifacts.videolan.org URL itself is live: 200, 47 823 205 B, armeabi-v7a)
-    req = urllib.request.Request(url, headers={
-        "User-Agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36",
-        "Accept": "application/vnd.android.package-archive,application/octet-stream,*/*"})
-    n = 0
-    try:
-        with urllib.request.urlopen(req, timeout=60) as r, open(tmp, "wb") as f:
-            total = int(r.headers.get("Content-Length") or 0)
-            while True:
-                b = r.read(1 << 16)
-                if not b:
-                    break
-                n += len(b)
-                if n > MAX_APK:
-                    return False, "файл завеликий (понад %d MB): %s" % (MAX_APK >> 20, url[:80])
-                f.write(b)
-                if n % (8 << 20) < (1 << 16):
-                    status("завантажено %.1f%s MB" % (n / 1048576.0,
-                           (" з %.1f" % (total / 1048576.0)) if total else ""))
-    except urllib.error.HTTPError as e:
-        log("download failed HTTP", e.code, url)
-        return False, "сервер відмовив (HTTP %d) для %s — посилання застаріло або сервер блокує телевізор" % (e.code, url[:80])
-    except Exception as e:
-        log("download failed", repr(e), url)
-        return False, "не вдалося завантажити %s: %s (мережа/DNS/TLS телевізора або сервер недоступний)" % (url[:80], e)
-    log("downloaded", n, "bytes from", url)
-    if n < 1024:
-        return False, "сервер віддав порожній файл (%d байт) замість APK: %s" % (n, url[:80])
-    try:
-        return _install_file(tmp, url.rsplit("/", 1)[-1][:60])
-    finally:
+    errors = []
+    for i, u in enumerate(urls):
+        name = label or _url_label(u)
+        status("завантажую %s%s" % (name, " (резервне дзеркало)" if i else ""))
+        log("download", u)
         try:
-            os.remove(tmp)
-        except OSError:
-            pass
-
+            # shared downloader: browser UA, redirects, progress, DNS/network retries with
+            # backoff, resume; catalog entries may name an official fallback mirror
+            _download_file(u, tmp, MAX_APK, name)
+        except ValueError as e:
+            errors.append(str(e))
+            log("download failed", u, str(e))
+            if i + 1 < len(urls):
+                status("не вийшло з %s, пробую резервне дзеркало…" % urllib.parse.urlparse(u).netloc)
+            continue
+        try:
+            return _install_file(tmp, urllib.parse.unquote(u.rsplit("/", 1)[-1].split("?")[0])[:80])
+        finally:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    return False, "не вдалося завантажити APK: " + " | ".join(errors)
 
 def from_upload(path, name):
     try:
@@ -4116,7 +4129,7 @@ def _download_file(url, tmp, max_bytes, label, expect_size=0):
     opener = urllib.request.build_opener(_Redirect308(),
                                          urllib.request.HTTPSHandler(context=ssl.create_default_context()))
     n, total, started, last_status = 0, expect_size or 0, time.time(), 0.0
-    for attempt in range(3):
+    for attempt in range(4):
         headers = {"User-Agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36",
                    "Accept": "application/octet-stream,*/*", "Accept-Encoding": "identity"}
         if n:
@@ -4156,11 +4169,23 @@ def _download_file(url, tmp, max_bytes, label, expect_size=0):
             raise
         except Exception as e:
             log("download attempt failed", label, attempt, n, repr(e))
-            if attempt == 2 or (not n and attempt == 1):
+            reason = getattr(e, "reason", e)
+            dns = isinstance(reason, socket.gaierror) or "Name or service not known" in str(e) \
+                or "Temporary failure in name resolution" in str(e)
+            if attempt == 3:
+                host = urllib.parse.urlparse(url).netloc
+                if dns:
+                    raise ValueError("телевізор не зміг знайти сервер %s (DNS: тимчасова помилка "
+                                     "розпізнавання імені) для %s після 4 спроб; перевір інтернет/DNS "
+                                     "телевізора або спробуй ще раз" % (host, label))
                 raise ValueError("не скачався %s: %s (мережа/DNS/TLS телевізора або сервер недоступний; скачано %.1f MB)"
-                                 % (label, str(e)[:120], n / 1048576.0))
-            status("зв'язок обірвався на %.1f MB, продовжую %s…" % (n / 1048576.0, label))
-            time.sleep(2)
+                                 % (label, str(e)[:160], n / 1048576.0))
+            if dns:
+                status("DNS телевізора не відповів для %s, повторюю (%d/4)…" %
+                       (urllib.parse.urlparse(url).netloc, attempt + 2))
+            else:
+                status("зв'язок обірвався на %.1f MB, продовжую %s…" % (n / 1048576.0, label))
+            time.sleep(2 + attempt * 3)
     if n < 1024:
         raise ValueError("сервер віддав порожній файл (%d байт) замість %s" % (n, label))
     if total and n != total:
@@ -4232,10 +4257,13 @@ def ipk_install(sha256):
 
 
 # ---------------------------------------------------------------- catalog, sizes, cache, backup-all, updates, install bridge
-# One-tap catalog: official direct APK links only (no mirrors). Installed state comes from installed().
+# One-tap catalog: official direct APK links only; an entry may name an official fallback
+# mirror of the same release (VLC: artifacts DNS failed on the TV, download.videolan.org is
+# VideoLAN's own mirror tree). Every URL path must end .apk (test_players_web audits this).
 CATALOG = [
     {"id": "vlc", "title": "VLC", "pkg": "org.videolan.vlc", "kind": "player",
      "url": "https://artifacts.videolan.org/vlc-android/release/VLC-Android-3.7.2-armeabi-v7a.apk",
+     "mirrors": ["https://download.videolan.org/pub/videolan/vlc-android/3.7.2/VLC-Android-3.7.2-armeabi-v7a.apk"],
      "note": "офіційний плеєр VideoLAN, armeabi-v7a, 45,6 MB (перевірено 2026-12-18)"},
     {"id": "justplayer", "title": "Just Player", "pkg": "com.brouken.player", "kind": "player",
      "url": "https://github.com/moneytoo/Player/releases/download/v0.220/Just.Player.v0.220-legacy.apk",
@@ -4265,7 +4293,7 @@ def catalog_state():
 def catalog_install(cid):
     for c in CATALOG:
         if c["id"] == cid:
-            return from_url(c["url"])
+            return from_url(c["url"], c.get("mirrors", ()), c["title"] + " APK")
     return False, "невідомий пункт каталогу"
 
 def _tree_size(path):
