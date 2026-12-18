@@ -13,7 +13,7 @@ the manager user in an app's folder (an app jail cannot be entered from the mana
   atldev.py --host 192.168.1.20 --pin 1234 shell [<appid>] <command...>
   atldev.py --host 192.168.1.20 --pin 1234 install <file.apk>
   atldev.py --host 192.168.1.20 --pin 1234 crashlog <appid>
-  atldev.py --host 192.168.1.20 --pin 1234 backup <appid> <file.tar.gz> [--no-cache]
+  atldev.py --host 192.168.1.20 --pin 1234 backup <appid> <file.tar.gz> [--cache] [--apk] [--ab]
   atldev.py --host 192.168.1.20 --pin 1234 restore <appid> <file.tar.gz>   (overwrites app data!)
 Host/PIN also from ATLDEV_HOST / ATLDEV_PIN. Stdlib only.
 """
@@ -96,7 +96,7 @@ def main(argv):
         return 0
     elif cmd == "backup" and len(rest) >= 2:
         q = urllib.parse.urlencode({"id": rest[0], "cache": "0" if "--no-cache" in rest else "1"})
-        req = urllib.request.Request(c.base + "/api/dev/backup?" + q, headers={"Cookie": c.cookie})
+        req = urllib.request.Request(c.base + ("/api/dev/backup-ab?id=" + urllib.parse.quote(rest[0]) if "--ab" in rest else "/api/dev/backup?" + q), headers={"Cookie": c.cookie})
         with urllib.request.urlopen(req, timeout=600) as r:
             data = r.read()
         if data[:1] == b"{":
@@ -104,6 +104,16 @@ def main(argv):
         open(rest[1], "wb").write(data)
         print("backup written: %s (%d bytes). It may contain tokens/accounts -- keep it local, never upload." % (rest[1], len(data)))
         return 0
+    elif cmd == "restore" and len(rest) == 1 and rest[0].endswith(".ab"):
+        print("Restore .ab into the matching installed app (overwrites its data). Type yes:")
+        if input().strip() != "yes":
+            print("cancelled"); return 1
+        data = open(rest[0], "rb").read()
+        req = urllib.request.Request(c.base + "/api/dev/restore-ab", data=data,
+                                     headers={"Cookie": c.cookie}, method="POST")
+        with urllib.request.urlopen(req, timeout=600) as r:
+            r = json.loads(r.read().decode())
+        print(r.get("msg", "")); return 0 if r.get("ok") else 1
     elif cmd == "restore" and len(rest) >= 2:
         print("Restore overwrites the app data of %s. Type yes to continue:" % rest[0])
         if input().strip() != "yes":

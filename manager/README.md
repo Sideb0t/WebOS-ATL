@@ -128,13 +128,16 @@ closed after 3 s (`XDGSHIM_HOME_CLOSE`), because nothing tells it to pause.
 - **Crash log:** each app card has a "Crash log" button (`/api/crashlog`): how the last runs ended,
   likely causes, crash lines and log tails in one redacted text file. "Get report" remains the full zip.
 - **Full backup/restore (Helium pattern, not ADB):** Developer mode + PIN only. `atldev.py backup
-  <appid> <file> [--no-cache]` / `restore <appid> <file>`, Backup button on the app card. Full by
-  default: app.apk, launcher, run/home private data, run/data, settings; cache excluded only by
-  flag. Like Helium, `android:allowBackup=false` is respected: private data is then marked
-  app-forbidden in the manifest and not captured, while APK + manager config still are. Paths the
+  <appid> <file> [--no-cache]` / `restore <appid> <file>`, Backup button on the app card. Data only by
+  default (run/home private data, run/data, settings); APK and cache only by flag. Owner-directed:
+  `android:allowBackup` is recorded in the manifest for information only and does not block capture
+  (unlike Helium, which greys those apps out). Paths the
   manager user cannot read (0700 app data) are listed in the manifest as excluded with the reason.
   Restore verifies manifest package + hashes, stops the app, and clean-installs the APK from the
   archive when the app is missing. The archive is NOT redacted (user's own data, may contain
   tokens) -- keep it local. Difference from Helium: no shell-proxy/BackupManager exists in ATL;
   the manager reads the app folder directly, so 0700 data may need a future launcher-side helper
   running as the app user (the shellproxy analogue), not yet built.
+- **Android Backup (.ab):** `atldev.py restore <file.ab>` auto-matches the package inside to the
+  installed app; `atldev.py backup <appid> <file.ab> --ab` exports unencrypted .ab. Encrypted .ab
+  is refused clearly (password decryption not built). Keystore-bound secrets may not restore usable.
