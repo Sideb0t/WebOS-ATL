@@ -26,6 +26,7 @@ import subprocess
 import sys
 import tarfile
 import threading
+import tempfile
 import time
 import urllib.parse
 import urllib.request
@@ -49,9 +50,11 @@ STATUS = os.path.join(RUN, "status.txt")
 LOG = os.path.join(RUN, "nrmgr.log")
 PORT = int(os.environ.get("NRMGR_PORT", "8792"))
 MAX_APK = 400 << 20
-# PIN lockout: the PIN is 4 digits over plain HTTP, so 5 wrong PINs in a row lock PIN entry for
-# 10 minutes. The counter is kept in run/pin-fails (count and time of the last failure) so a restart
-# doesn't reset it; a correct PIN does. Devices that already logged in keep their cookie.
+# The page is plain HTTP on the home network, so what a listener there could pick up is kept short-lived: the PIN
+# is new at every start of the manager (shown on the TV), and the login cookie is valid only until the manager
+# closes. PIN lockout: the PIN is 4 digits, so 5 wrong PINs in a row lock PIN entry for 10 minutes. The counter is
+# kept in run/pin-fails (count and time of the last failure) so a restart doesn't reset it; a correct PIN does.
+# The check, the comparison and the count are one step under _pin_lock (pin_attempt): the server is threaded.
 PIN_MAX_FAILS = 5
 PIN_LOCK_SECONDS = 600
 PIN_FAILS_FILE = os.path.join(RUN, "pin-fails")
@@ -79,11 +82,8 @@ def status(msg):
     except OSError:
         lines = []
     lines.append(time.strftime("%H:%M ") + msg)
-    tmp = STATUS + ".tmp"
     try:
-        with open(tmp, "w") as f:
-            f.write("\n".join(lines[-6:]) + "\n")
-        os.replace(tmp, STATUS)
+        _publish(STATUS, "\n".join(lines[-6:]) + "\n")
     except OSError as e:  # flash full: the page must still work
         log("status not written:", e)
 
@@ -99,52 +99,90 @@ def tv_ip():
         return "?"
 
 
+_pin = {"v": None}
+
+
+def _publish(path, data, mode=0o600):
+    """Create a fresh, exclusive inode before publishing in a shared directory."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".atl-")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            if hasattr(data, "read"):
+                shutil.copyfileobj(data, f, 1 << 20)
+            else:
+                f.write(data.encode() if isinstance(data, str) else data)
+            f.flush()
+            os.fchmod(f.fileno(), mode)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.unlink(tmp)
+        except FileNotFoundError:
+            pass
+
+
 def pin():
-    p = os.path.join(RUN, "pin")
+    """this run's PIN: a new one at the first call of each manager start, written to run/pin for the TV screen"""
+    if _pin["v"] is None:
+        v = "%04d" % random.SystemRandom().randrange(10000)
+        p = os.path.join(RUN, "pin")
+        _publish(p, v)
+        _pin["v"] = v
+    return _pin["v"]
+
+
+_pin_state = {"n": None, "last": 0.0}
+
+
+def _pin_state_load():
+    """the saved count, read once per manager run (the counter in memory decides after that). No file: no failures.
+    A file that cannot be read or parsed counts as a full lock from now, so a storage error never lifts the limit."""
     try:
-        v = open(p).read().strip()
-        if re.fullmatch(r"\d{4}", v):
-            return v
-    except OSError:
-        pass
-    v = "%04d" % random.SystemRandom().randrange(10000)
-    with open(p, "w") as f:
-        f.write(v)
-    return v
+        with open(PIN_FAILS_FILE) as f:
+            n, last = f.read().strip().split()
+        return max(0, int(n)), float(last)
+    except FileNotFoundError:
+        return 0, 0.0
+    except (OSError, ValueError) as e:
+        log("pin-fails unreadable, PIN entry locked", repr(e))
+        return PIN_MAX_FAILS, time.time()
 
 
-def pin_fail_state():
-    """(fails, locked_until_epoch): consecutive wrong PINs and when the lock ends (0 when not locked)"""
+def _pin_state_save(n, last):
+    """keep the count across manager restarts; on a write error the counter in memory still enforces the limit"""
     try:
-        n, last = open(PIN_FAILS_FILE).read().strip().split()
-        n = int(n)
-        last = float(last)
-    except (OSError, ValueError):
-        return 0, 0
-    if n >= PIN_MAX_FAILS and time.time() - last < PIN_LOCK_SECONDS:
-        return n, last + PIN_LOCK_SECONDS
-    if n >= PIN_MAX_FAILS:  # lock expired: the next wrong PIN starts a fresh count
-        return 0, 0
-    return n, 0
-
-
-def pin_fail_record(ok):
-    """record a PIN attempt: a correct PIN clears the counter, a wrong one counts up"""
-    with _pin_lock:
-        n, _ = pin_fail_state()
-        if ok:
+        if n == 0:
             try:
                 os.remove(PIN_FAILS_FILE)
-            except OSError:
+            except FileNotFoundError:
                 pass
-            return 0
+            return
+        _publish(PIN_FAILS_FILE, "%d %d" % (n, int(last)))
+    except OSError as e:
+        log("pin-fails not saved (the limit still holds until the manager closes)", repr(e))
+
+
+def pin_attempt(given):
+    """one PIN attempt: the lock check, the comparison and the count update happen under one lock, so parallel
+    requests cannot try more PINs than the limit. Returns ("ok" | "wrong" | "locked", seconds the lock has left)."""
+    with _pin_lock:
+        if _pin_state["n"] is None:
+            _pin_state["n"], _pin_state["last"] = _pin_state_load()
+        now = time.time()
+        n, last = _pin_state["n"], _pin_state["last"]
+        if n >= PIN_MAX_FAILS:
+            left = last + PIN_LOCK_SECONDS - now
+            if left > 0:
+                return "locked", left
+            n = 0  # lock expired: the next wrong PIN starts a fresh count
+        if secrets.compare_digest(str(given).encode(), pin().encode()):
+            _pin_state["n"], _pin_state["last"] = 0, 0.0
+            _pin_state_save(0, 0)
+            return "ok", 0
         n += 1
-        try:
-            with open(PIN_FAILS_FILE, "w") as f:
-                f.write("%d %d" % (n, int(time.time())))
-        except OSError:
-            pass
-        return n
+        _pin_state["n"], _pin_state["last"] = n, now
+        _pin_state_save(n, now)
+        return ("locked", PIN_LOCK_SECONDS) if n >= PIN_MAX_FAILS else ("wrong", 0)
 
 
 def lunapub_until(uri, payload, done, timeout=300, poll=None):
@@ -225,9 +263,11 @@ def installed():
         except OSError:
             size = 0
         out.append({"id": d, "title": title, "pkg": conf.get("PKG", ""), "leanback": conf.get("LEANBACK") == "1",
-                    "dpad": st.get("DPAD") or ("keys" if conf.get("DPAD") == "keys" else "mouse"),
-                    "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": {"0": "off", "1": "on"}.get(st.get("SKIA"), "gpu"),
-                    "av": "new" if st.get("ENV_ATL_AV_MODE") == "B" else "old",
+                    "dpad": st.get("DPAD") or conf.get("DPAD") or "keys",
+                    "startup": st.get("STARTUP", "normal"),
+                    "buffers": "small" if st.get("ENV_ATL_SKIA_MALLOC") == "0" else "auto",
+                    "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": "off" if st.get("SKIA") == "0" else "gpu",
+                    "av": "old" if st.get("ENV_ATL_AV_MODE", "B").upper() != "B" else "new",
                     "mb": round(size / 1048576.0, 1),
                     "ver": app_version(d) or "",
                     "xl": report.extra_requested(os.path.join(APPS, d, "run")),
@@ -235,6 +275,124 @@ def installed():
                     "usb": app_usb_state(d),
                     "usb_cache_bad": _usb_cache_has_zero_bytes(os.path.join(APPS, d))})
     return out
+
+
+# ---------------------------------------------------------------- installed-apps registry (external players)
+# run/installed-apps.json: every installed ATL app's package, webOS id, exported activities and intent
+# filters, parsed from its APK by apkinfo.intent_info. Each app's launcher exports its path as
+# ATL_INSTALLED_REGISTRY; the runtime answers queryIntentActivities/getPackageInfo for peer apps from it
+# (an app jail cannot read another app's app.apk), and the launch bridge resolves package -> webOS id
+# through it. Rebuilt when the app set or an APK's size/mtime changes (cache in run/registry-cache.json).
+REGISTRY = os.path.join(RUN, "installed-apps.json")
+_registry_lock = threading.Lock()
+
+
+def write_installed_registry():
+    with _registry_lock:
+        try:
+            cache = json.load(open(os.path.join(RUN, "registry-cache.json")))
+        except (OSError, ValueError):
+            cache = {}
+        apps, new_cache = [], {}
+        for a in installed():
+            apk = os.path.join(APPS, a["id"], "app.apk")
+            try:
+                st = os.stat(apk)
+                key = "%d:%d" % (st.st_size, int(st.st_mtime))
+            except OSError:
+                continue
+            ent = cache.get(a["id"])
+            if not ent or ent.get("key") != key:
+                try:
+                    ent = {"key": key, "info": apkinfo.intent_info(apk)}
+                except Exception as e:
+                    log("registry: cannot parse", a["id"], repr(e))
+                    continue
+            new_cache[a["id"]] = ent
+            info = ent["info"]
+            apps.append({"package": info.get("package") or a["pkg"], "appid": a["id"], "label": a["title"],
+                         "activities": info.get("activities", []), "queries": info.get("queries", [])})
+        data = json.dumps({"version": 1, "apps": apps}, ensure_ascii=False)
+        # ATL_PEER_APPS: the runtime's peer list ("<package>\t<apk path>" per line, patch zz95123).
+        # Without it queryIntentActivities/getPackageInfo see only the app itself on webOS, so an
+        # external-player list stays empty. App folders are 0777 and app.apk 0644, so a peer app
+        # can parse the manifest; its private data stays 0700.
+        peers = "".join("%s\t%s\n" % (a["package"], os.path.join(APPS, a["appid"], "app.apk"))
+                        for a in apps if a["package"])
+        try:
+            if open(REGISTRY).read() != data:
+                _publish(REGISTRY, data, 0o644)
+            _publish(os.path.join(RUN, "registry-cache.json"), json.dumps(new_cache), 0o600)
+            peer_path = os.path.join(RUN, "peer-apps.txt")
+            if not os.path.exists(peer_path) or open(peer_path).read() != peers:
+                _publish(peer_path, peers, 0o644)
+        except OSError as e:
+            log("registry not written:", repr(e))
+        return apps
+
+
+def registry_app(package):
+    """the registry entry for an Android package, or None"""
+    for a in write_installed_registry():
+        if a["package"] == package:
+            return a
+    return None
+
+
+# ---------------------------------------------------------------- developer mode (not ADB)
+# Off by default. When the General-settings switch is on, the PIN-authenticated page API gains /api/dev/*:
+# log tail, launch/stop of an installed app, and a shell as the manager user in the app's folder. This is
+# NOT the ADB protocol: ATL has no adbd and no Android system to attach one to, and an app jail cannot be
+# entered from the manager. The CLI client is atldev.py next to this file. Nothing here listens anywhere
+# new: same port 8792, same PIN session, and every endpoint refuses while the switch is off.
+DEV_LOG_FILES = ("app.log", "nr.log", "shim.log", "vdec.log", "runs.log")
+
+
+def dev_enabled():
+    return read_general().get("devmode") == "on"
+
+
+def dev_log(appid, name, tail=200):
+    if not appid.startswith(PREFIX) or "/" in appid or name not in DEV_LOG_FILES:
+        return False, "unknown app or log"
+    p = os.path.join(APPS, appid, "run", name)
+    try:
+        lines = open(p, errors="replace").read().splitlines()
+    except OSError as e:
+        return False, "cannot read %s: %s" % (name, e)
+    return True, "\n".join(lines[-max(1, min(int(tail or 200), 2000)):]) + "\n"
+
+
+def dev_launch(appid, params=None):
+    if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
+        return False, "unknown app"
+    r = lunapub("luna://com.webos.applicationManager/launch", {"id": appid, "params": params or {}}, wait_ms=5000)
+    return bool(r and r.get("returnValue")), json.dumps(r)[:500]
+
+
+def dev_stop(appid):
+    if not appid.startswith(PREFIX) or "/" in appid:
+        return False, "unknown app"
+    r = lunapub("luna://com.webos.applicationManager/closeByAppId", {"id": appid}, wait_ms=5000)
+    return bool(r and r.get("returnValue")), json.dumps(r)[:500]
+
+
+def dev_shell(appid, cmd):
+    """one shell command as the manager user, cwd = the app folder (or the manager folder for id="").
+    Developer mode + PIN session only; output capped, 20 s timeout."""
+    if appid and (not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid))):
+        return False, "unknown app"
+    if not cmd or len(cmd) > 2000:
+        return False, "empty or too long command"
+    cwd = os.path.join(APPS, appid) if appid else D
+    try:
+        p = subprocess.run(["/bin/sh", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=20, universal_newlines=True, errors="replace")
+        return p.returncode == 0, (p.stdout or "")[-65536:] + "\n[exit %d]" % p.returncode
+    except subprocess.TimeoutExpired as e:
+        return False, ((e.stdout or "")[-65536:] if isinstance(e.stdout, str) else "") + "\n[timeout 20s]"
+    except OSError as e:
+        return False, "cannot run: %s" % e
 
 
 def app_version(appid):
@@ -256,10 +414,16 @@ def read_settings(appid):
     return st
 
 
-def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None):
+def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, startup=None, buffers=None):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     st = read_settings(appid)
+    if startup in ("normal", "speed"):
+        st["STARTUP"] = startup
+    if buffers == "small":
+        st["ENV_ATL_SKIA_MALLOC"] = "0"
+    elif buffers == "auto":
+        st.pop("ENV_ATL_SKIA_MALLOC", None)
     if dpad in ("keys", "mouse"):
         st["DPAD"] = dpad
     if cursor is not None:
@@ -267,24 +431,110 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None):
     if hw is not None:
         st["HWDEC"] = "1" if hw else "0"
     if skia is not None:  # "off", "on" (Skia on the CPU), "gpu" (Skia on the GPU when GTK renders with GL); a bool from older pages
-        st["SKIA"] = "gpu" if skia == "gpu" else ("1" if skia in (True, "on") else "0")
+        st["SKIA"] = "gpu" if skia in (True, "on", "gpu") else "0"  # one Skia choice: GPU when possible, else CPU
     # the A/V pipeline: "new" sends the app's sound into the hardware video's pipeline, one clock for both
-    # (ATL_AV_MODE=B, atlvdec's Mode B); "old" plays it through PulseAudio beside the video (Mode A)
+    # (ATL_AV_MODE=B, atlvdec's Mode B); "old" plays it through PulseAudio beside the video (Mode A). New is the
+    # default (general.conf); both are written out, so an app whose launcher predates general.conf gets its choice
     if av == "new":
         st["ENV_ATL_AV_MODE"] = "B"
     elif av == "old":
-        st.pop("ENV_ATL_AV_MODE", None)
+        st["ENV_ATL_AV_MODE"] = "A"
     st.pop("WEBVIEW", None)  # the old per-app WebView setting: WebViews always run on the TV's engine now
     p = os.path.join(APPS, appid, "run", "settings.conf")
     try:
-        tmp = p + ".tmp"
-        with open(tmp, "w") as f:
-            f.write("".join("%s=%s\n" % kv for kv in sorted(st.items())))
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, p)
+        _publish(p, "".join("%s=%s\n" % kv for kv in sorted(st.items())), 0o644)
     except OSError as e:
         return False, "cannot save (%s)" % e
+    if skia == "gpu":
+        # An explicit GPU selection retries a previous per-app crash fallback once.
+        off = os.path.join(APPS, appid, "run", "gpu-off")
+        try:
+            if os.path.isfile(off):
+                os.remove(off)
+                return True, "GPU drawing will retry on the next launch"
+        except OSError:
+            return False, "Cannot clear the previous GPU failure"
     return True, "saved: applies the next time the app starts"
+
+
+# ---------------------------------------------------------------- general settings (all apps)
+# run/general.conf: the page's General settings. Every app's launcher reads its ENV_ lines before those of the app's
+# apk.conf and settings.conf, so an app's own setting wins. Written at the manager's start (defaults) and by the page.
+GENERAL = os.path.join(RUN, "general.conf")
+# memguard: ATLMemoryGuard closes an app when the TV is about to run out of memory (below 10 MB free, or falling fast
+# towards it), before webOS restarts the TV. On by default, at 10 MB (the runtime's own level is 20 MB): low enough
+# that an app with a burst of memory (4K video) keeps running, still a margin before the TV restarts.
+MEMGUARD_MB = 10
+GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off"}
+
+
+def read_general():
+    g = dict(GENERAL_DEFAULTS)
+    try:
+        for line in open(GENERAL):
+            if line.startswith("MEMGUARD="):
+                g["memguard"] = "on" if line.strip().endswith("=1") else "off"
+            if line.startswith("DEVMODE="):
+                g["devmode"] = "on" if line.strip().endswith("=1") else "off"
+    except OSError:
+        pass
+    return g
+
+
+def _general_text(g):
+    on = g.get("memguard") == "on"
+    return ("# written by the ATL WebOS manager (General settings); every app's launcher reads the ENV_ lines\n"
+            "# before the app's own settings, so a setting made on an app wins\n"
+            "MEMGUARD=%d\n"
+            "# the new A/V pipeline (Mode B) for every app; an app set to Old has ENV_ATL_AV_MODE=A of its own\n"
+            "ENV_ATL_AV_MODE=B\n"
+            "# memory guard: close an app below this many MB free on the TV (0 = never)\n"
+            "ENV_ATL_LOWMEM_EXIT_MB=%d\n"
+            "# developer mode (page /api/dev/*, atldev.py; not ADB): off unless the General switch is on\n"
+            "DEVMODE=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0))
+
+
+def write_general(g):
+    text = _general_text(g)
+    try:
+        if open(GENERAL).read() == text:
+            return True
+    except OSError:
+        pass
+    try:
+        _publish(GENERAL, text, 0o644)
+        return True
+    except OSError as e:
+        log("general settings not saved:", repr(e))
+        return False
+
+
+def set_general(memguard=None, devmode=None):
+    g = read_general()
+    if memguard in ("on", "off"):
+        g["memguard"] = memguard
+    if devmode in ("on", "off"):
+        g["devmode"] = devmode
+    if not write_general(g):
+        return False, "cannot save the general settings"
+    return True, "saved: applies the next time each app starts"
+
+
+def installed_density_split(appid):
+    """the density split installed with the app (density.apk, apk.conf DENSITY_SPLIT=1) as bytes, or None, so a
+    reinstall builds it into the new IPK again: without it the app loses the drawables only that split has"""
+    d = os.path.join(APPS, appid)
+    try:
+        with open(os.path.join(d, "apk.conf")) as f:
+            if "DENSITY_SPLIT=1" not in f.read().splitlines():
+                return None
+        p = os.path.join(d, "density.apk")
+        if os.path.islink(p) or not os.path.isfile(p) or os.path.getsize(p) > (64 << 20):
+            return None
+        with open(p, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
 
 
 def rebuild_app(appid):
@@ -298,7 +548,7 @@ def rebuild_app(appid):
     on_usb, ok, drive = app_usb_state(appid)
     if on_usb and not ok:
         return False, "this app's data is on the USB drive %s, which is not connected — reconnect it to reinstall" % (drive or "?")
-    if on_usb:
+    if on_usb and not helper_moved(appid):
         good, msg = move_app_to_internal(appid)
         if not good:
             return False, "cannot rebuild: the app's data could not be moved back from USB (%s)" % msg
@@ -312,7 +562,7 @@ def rebuild_app(appid):
             log("rebuild %s: GPU on again (run/gpu-off removed)" % appid)
         except OSError:
             pass
-    return install_apk(apk, appid)
+    return install_apk(apk, appid, installed_density_split(appid))
 
 
 def free_mb():
@@ -323,7 +573,7 @@ def free_mb():
         return None
 
 
-def room_for(apk_path):
+def room_for(apk_path, resource_size=0):
     """None if the TV has room to build, install and prepare this APK, else the message for the page. Counted: the
     IPK in run/work and the app folder (twice the APK), the native libraries and the verified dex the preparation
     writes (prepare_app: what the first start used to add), the shared runtime cache once, and a margin."""
@@ -333,7 +583,7 @@ def room_for(apk_path):
     except Exception:
         nlib, ndex = 0, apk
     shared = 0 if _shared_dir_ok(os.path.join(SHARED, _stamp_key(prep_stamp()))) else 10 << 20
-    need = ((2 * apk + nlib + ndex + shared) >> 20) + 20
+    need = ((2 * (apk + resource_size) + nlib + ndex + shared) >> 20) + 20
     free = free_mb()
     if free is not None and free < need:
         return ("not enough free space on the TV: this app needs about %d MB once installed and prepared, %d MB free. "
@@ -397,6 +647,8 @@ def _apk_parts(apk_path):
         for pre in ("lib/armeabi-v7a/", "lib/armeabi/"):
             for i in infos:
                 if i.filename.startswith(pre) and not i.filename.endswith("/"):
+                    if "/" in i.filename[len(pre):] or i.filename[len(pre):] in (".", ".."):
+                        continue
                     t = "lib/" + i.filename[len(pre):]
                     if t not in seen:
                         seen.add(t)
@@ -430,13 +682,61 @@ def _atlnr_ours():
     return os.path.realpath(ATLNR) == rt
 
 
-def _baseline_profile(apk_path):
+def _profile_for_app(data, apk):
+    """Translate bare DEX names in an Android P (010) profile for ATL's app.apk.
+    Leave other formats and already qualified names unchanged. Reject partial rewrites."""
+    import re
+    import struct
+    import zlib
+    if not data.startswith(b"pro\x00010\x00") or len(data) < 17:
+        return data
+    count, size, compressed = struct.unpack_from("<BII", data, 8)
+    if not count or not 0 < size <= 16 << 20 or compressed != len(data) - 17:
+        return data
+    try:
+        stream = zlib.decompressobj()
+        body = stream.decompress(data[17:], size + 1)
+        if len(body) != size or not stream.eof or stream.unused_data:
+            return data
+        out = bytearray()
+        pos = 0
+        seen = set()
+        for _ in range(count):
+            length, _, _, crc, _ = struct.unpack_from("<HHIII", body, pos)
+            end = pos + 16 + length
+            key = body[pos + 16:end]
+            if end > size or not re.fullmatch(rb"classes(?:[2-9]|[1-9][0-9]+)?\.dex", key):
+                return data
+            if key in seen or apk.getinfo(key.decode("ascii")).CRC != crc:
+                return data
+            seen.add(key)
+            qualified = b"app.apk" if key == b"classes.dex" else b"app.apk!" + key
+            out.extend(struct.pack("<H", len(qualified)))
+            out.extend(body[pos + 2:pos + 16])
+            out.extend(qualified)
+            pos = end
+        out.extend(body[pos:])
+        packed = zlib.compress(out)
+        return data[:9] + struct.pack("<II", len(out), len(packed)) + packed
+    except (KeyError, struct.error, zlib.error):
+        return data
+
+
+def _baseline_profile(apk_path, speed=False):
     """the APK's baseline profile (assets/dexopt/baseline.prof, AGP 7+: the classes and methods its start runs)
     unpacked into WORK, or None"""
     import zipfile
     try:
         with zipfile.ZipFile(apk_path) as z:
-            data = z.read("assets/dexopt/baseline.prof")
+            info = z.getinfo("assets/dexopt/baseline.prof")
+            if info.file_size > (16 << 20):
+                return None
+            data = z.read(info)
+            if speed:
+                renamed = _profile_for_app(data, z)
+                if renamed == data:
+                    return None
+                data = renamed
     except (KeyError, OSError, zipfile.BadZipFile):
         return None
     if not data.startswith(b"pro\0") or len(data) > (16 << 20):
@@ -446,6 +746,64 @@ def _baseline_profile(apk_path):
     with open(p, "wb") as f:
         f.write(data)
     return p
+
+
+def set_startup(appid, mode):
+    """Prepare an alternate cache before replacing anything. Keep the old one on failure."""
+    import tempfile
+    if not re.fullmatch(re.escape(PREFIX) + r"[A-Za-z0-9._-]+", appid) or mode not in ("normal", "speed"):
+        return False, "Invalid app or mode"
+    d = os.path.join(APPS, appid)
+    apk = os.path.join(d, "app.apk")
+    cache = os.path.join(d, ART_CACHE)
+    if not os.path.isfile(apk) or os.path.islink(apk) or os.path.islink(cache):
+        return False, "Move this app to internal storage first"
+    if _app_running(appid) or not _atlnr_ours():
+        return False, "Close the app before changing startup"
+    if _cache_stale(appid, prep_stamp()):
+        return False, "Leave the manager open to finish preparing this app, then retry"
+    _, _, dex = _apk_parts(apk)
+    need = (dex >> 20) + 64
+    if (free_mb() or 0) < need:
+        return False, "Need %d MB free to prepare the new cache" % need
+    prof = _baseline_profile(apk, mode == "speed")
+    if not prof and mode == "speed":
+        return False, "No compatible baseline profile in this APK"
+    try:
+        status("Preparing startup code for " + appid)
+        with tempfile.TemporaryDirectory(dir=WORK) as temp:
+            if not _dex2oat(apk, temp, prof) or (free_mb() or 0) < 20:
+                return False, "Compilation failed or space is low. Previous cache kept"
+            if _app_running(appid) or not _atlnr_ours():
+                return False, "App started during preparation. Previous cache kept"
+            names = [_art_name(apk, ext) for ext in ("vdex", "dex")]
+            # Existing cache files may be mapped by an app. Replace inodes, never truncate.
+            for name in names:
+                dst = os.path.join(cache, name)
+                if os.path.isfile(dst):
+                    os.link(dst, os.path.join(temp, name + ".old"), follow_symlinks=False)
+            installed = []
+            try:
+                for name in names:
+                    os.replace(os.path.join(temp, name), os.path.join(cache, name))
+                    installed.append(name)
+                ok, msg = set_settings(appid, startup=mode)
+                if not ok:
+                    raise OSError(msg)
+            except OSError:
+                for name in installed:
+                    old = os.path.join(temp, name + ".old")
+                    dst = os.path.join(cache, name)
+                    if os.path.lexists(old):
+                        os.replace(old, dst)
+                    else:
+                        os.remove(dst)
+                raise
+        return True, "Startup code ready for the next launch"
+    finally:
+        if prof:
+            os.remove(prof)
+        status("Startup preparation finished")
 
 
 def _dex2oat(dex_path, out_dir, profile=None):
@@ -538,38 +896,38 @@ def prepare_app(appid):
         return "skipped (app.apk is not in the app folder)"
     t0 = time.time()
     done = []
+    _ndex = 0
     try:
         libs, nlib, _ndex = _apk_parts(apk)
-        data = os.path.join(d, "run", "data", "app.apk_")
-        marker = os.path.join(data, LIBS_MARKER)
-        try:
-            os.remove(marker)
-        except OSError:
-            pass
-        n = 0
-        if libs:
-            import zipfile
-            with zipfile.ZipFile(apk) as z:
-                for name, target in libs:
-                    dst = os.path.join(data, target)
-                    # a library of an earlier version of the app (same folder, new app.apk) is written again
-                    if os.path.isfile(dst) and not os.path.islink(dst) and os.path.getsize(dst) == z.getinfo(name).file_size:
-                        continue
-                    _mkdirs_world(os.path.dirname(dst))
-                    tmp = dst + ".atl-tmp"
-                    with z.open(name) as src, open(tmp, "wb") as out:
-                        shutil.copyfileobj(src, out, 1 << 20)
-                    os.chmod(tmp, 0o755)
-                    os.replace(tmp, dst)
-                    n += 1
-        # every library is there: run.sh then starts ATL with ATL_SKIP_NATIVES_EXTRACTION=1 while app.apk is this one
-        _mkdirs_world(data)
-        st = os.stat(apk)
-        with open(marker + ".atl-tmp", "w") as f:
-            f.write("%d %d %d\n" % (st.st_size, int(st.st_mtime), len(libs)))
-        os.chmod(marker + ".atl-tmp", 0o644)
-        os.replace(marker + ".atl-tmp", marker)
-        done.append("%d libraries (%d MB)" % (n, nlib >> 20))
+        # After migration the manager must not recreate public staging
+        # directories. ATL extracts changed libraries under the app UID.
+        if os.path.lexists(os.path.join(d, "run", "private")):
+            done.append("native libraries managed by the app")
+        else:
+            data = os.path.join(d, "run", "data", "app.apk_")
+            marker = os.path.join(data, LIBS_MARKER)
+            try:
+                os.remove(marker)
+            except OSError:
+                pass
+            n = 0
+            if libs:
+                import zipfile
+                with zipfile.ZipFile(apk) as z:
+                    for name, target in libs:
+                        dst = os.path.join(data, target)
+                        # a library of an earlier version of the app (same folder, new app.apk) is written again
+                        if os.path.isfile(dst) and not os.path.islink(dst) and os.path.getsize(dst) == z.getinfo(name).file_size:
+                            continue
+                        _mkdirs_world(os.path.dirname(dst))
+                        with z.open(name) as src:
+                            _publish(dst, src, 0o755)
+                        n += 1
+            # every library is there: run.sh then starts ATL with ATL_SKIP_NATIVES_EXTRACTION=1 while app.apk is this one
+            _mkdirs_world(data)
+            st = os.stat(apk)
+            _publish(marker, "%d %d %d\n" % (st.st_size, int(st.st_mtime), len(libs)), 0o644)
+            done.append("%d libraries (%d MB)" % (n, nlib >> 20))
     except Exception as e:
         log("prepare", appid, "libraries:", repr(e))
         done.append("libraries failed (%s)" % e)
@@ -586,12 +944,20 @@ def prepare_app(appid):
             _mkdirs_world(cache)
             # the start's code compiled ahead (baseline profile): Flow's main thread ran its start 12 s in the
             # interpreter on a 1.2 GB TV. Without a profile, or if dex2oat rejects it, verify-only as before.
-            prof = _baseline_profile(apk)
+            speed = read_settings(appid).get("STARTUP") == "speed"
+            prof = _baseline_profile(apk, True) if speed and (free_mb() or 0) >= (_ndex >> 20) + 64 else None
+            if not prof:
+                if speed:
+                    set_settings(appid, startup="normal")
+                prof = _baseline_profile(apk)
             try:
                 if prof and _dex2oat(apk, cache, prof):
                     done.append("app dex compiled (start code from its baseline profile)")
-                elif _dex2oat(apk, cache):
-                    done.append("app dex compiled")
+                else:
+                    if speed:
+                        set_settings(appid, startup="normal")
+                    if _dex2oat(apk, cache):
+                        done.append("app dex compiled")
             finally:
                 if prof:
                     try:
@@ -643,13 +1009,13 @@ def refresh_stale_caches():
     next start, verify-only, 10-15 s more on that start (SmartTube 20.5 s instead of 7.4 s on a 1.2 GB TV). The
     manager does that work instead, one app at a time while it is open and idle, the way an install does (start
     code from the baseline profile, the runtime's jars shared). Apps that are running are left for later."""
-    time.sleep(20)
     try:
-        up = [a["id"] for a in installed() if upgrade_launcher_stamp(a["id"])]
+        up = [a["id"] for a in installed() if not helper_moved(a["id"]) and upgrade_launcher_stamp(a["id"])]
         if up:
-            log("launchers updated (boot image size check, decoder capabilities):", " ".join(up))
+            log("launchers updated (boot image size check, decoder capabilities, general settings):", " ".join(up))
     except Exception as e:  # noqa: BLE001 - never stops the cache refresh
         log("launchers:", repr(e))
+    time.sleep(20)  # delay heavy work, never the launcher privacy update
     try:
         up = ["%s (%s)" % (a["id"], ", ".join(h)) for a in installed() for h in [upgrade_app_helpers(a["id"])] if h]
         if up:
@@ -700,7 +1066,7 @@ def refresh_stale_caches():
 # /tmp/usb) is visible inside a dev-app jail only when the app ships LG's signed jail config
 # (jail_app.conf + jail_app.conf.sig, with mountusbdir on) in its own folder — see jail_files()
 # below. Only app.apk and the built ART cache (run/home/.cache/art/arm) move: plain files, read
-# only once built. run/home, run/data and the runtime rt/ stay internal — they need symlinks,
+# only once built. run/private (the app's data and home) and the runtime rt/ stay internal — they need symlinks,
 # FIFOs and permissions these filesystems cannot hold, and ART writing straight onto USB makes
 # 0-byte cache files. Data lives in <drive>/webosatl/<appid>/, identified by
 # webosatl/.webosatl-id. The manager can't mount anything itself (no CAP_SYS_ADMIN in the jail).
@@ -816,11 +1182,7 @@ def _usb_conf_id():
 
 
 def _usb_write_conf(drive_id):
-    tmp = USB_CONF + ".tmp"
-    with open(tmp, "w") as f:
-        f.write("ID=%s\n" % drive_id)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, USB_CONF)
+    _publish(USB_CONF, "ID=%s\n" % drive_id, 0o644)
 
 
 def atl_usb_drive(fresh=False):
@@ -885,6 +1247,7 @@ def claim_usb_drive(mount):
     except OSError as e:
         return False, "cannot save (%s)" % e
     status("USB drive %s is now the app-data drive" % mount)
+    cleanup_helper_sync()  # the uninstall helper now expects USB data
     return True, "USB drive %s is now used for app data" % mount
 
 # LG's signed jail configs (developer.lge.com, the files Developer Mode apps use), per webOS major.minor release:
@@ -1512,7 +1875,9 @@ def move_app_to_usb(appid):
     """move a wrapper app's APK and its built ART cache (run/home/.cache/art/arm) to the USB drive,
     leaving symlinks. Only a complete cache moves (rule 1): the app must have launched at least once
     since its last install or rebuild, and classes.vdex must exist and not be empty. The APK is the
-    big one; the cache is read-only once built. run/home, run/data and the runtime stay internal."""
+    big one; the cache is read-only once built. run/private and the runtime stay internal."""
+    if helper_moved(appid):
+        return False, "Use ATL USB Storage to restore this app"
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     drive = atl_usb_drive(fresh=True)
@@ -1566,6 +1931,7 @@ def move_app_to_usb(appid):
         except OSError:
             pass
         status("moved %s to the USB drive" % appid)
+        cleanup_helper_sync()
         return True, "moved to the USB drive (%s)" % "; ".join(msgs)
     return False, "; ".join(msgs)
 
@@ -1661,6 +2027,8 @@ def move_app_to_internal(appid):
     rebuilds them as the app on next launch. When the chown succeeds the .dex files are
     kept — no deletion, no forced recompile. app.apk is never touched by the repair
     (world-readable; ART maps it read-only)."""
+    if helper_moved(appid):
+        return False, "Use ATL USB Storage to restore this app"
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     d = os.path.join(APPS, appid)
@@ -1885,18 +2253,10 @@ def upgrade_launcher_extra(appid):
     p, data = _launcher(appid)
     if not p or XL_RUN_NEW in data or XL_RUN_OLD not in data or XL_RUN_NEW.decode() not in RUN_SH:
         return False
-    tmp = p + ".atl-tmp"
     try:
-        with open(tmp, "wb") as f:
-            f.write(data.replace(XL_RUN_OLD, XL_RUN_NEW, 1))
-        os.chmod(tmp, os.stat(p).st_mode & 0o7777)
-        os.replace(tmp, p)
+        _publish(p, data.replace(XL_RUN_OLD, XL_RUN_NEW, 1), 0o755)
         return True
     except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
         return False
 
 
@@ -1915,6 +2275,19 @@ CAPS_RUN = [
 ]
 
 
+# launchers made before 0.2.222 do not read the manager's General settings (run/general.conf): the line that collects
+# the app's ENV_ settings reads that file first. Rewritten like the stamp.
+GENERAL_RUN = (b"""EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; """,
+               b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
+
+
+INPUT_RUN = (
+    (b'ATL_KEY_TRACE=4000 ', b'ATL_KEY_TRACE=4000 ATL_DPAD_DEBUG=1 ATL_SKIA_ROOT_STATS=1 '),
+    (b'ATL_IS_TELEVISION=1 ATL_DENSITY=320 ', b'ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 '),
+    (b'DP=$(cv DPAD); [ "$DP" = mouse ]', b'DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ]'),
+)
+
+
 def upgrade_launcher_stamp(appid):
     """replace the old size check (STAMP_RUN_OLD) and add the decoder capability file (CAPS_RUN) in the app's
     launcher; True if it was rewritten"""
@@ -1927,20 +2300,25 @@ def upgrade_launcher_stamp(appid):
     if all(o in new for o, _n in CAPS_RUN) and all(n.decode() in RUN_SH for _o, n in CAPS_RUN):
         for o, n in CAPS_RUN:
             new = new.replace(o, n, 1)
+    if GENERAL_RUN[0] in new and GENERAL_RUN[1].decode() in RUN_SH:
+        new = new.replace(GENERAL_RUN[0], GENERAL_RUN[1], 1)
+    for old, changed in INPUT_RUN:
+        if old in new and changed not in new and changed.decode() in RUN_SH:
+            new = new.replace(old, changed, 1)
+    # Upgrade both the legacy launcher and the first private launcher,
+    # which refused to start after the developer-mode boot permission reset.
+    legacy = (b'fixperm() { for t in home data;' in new and
+              b'HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data"' in new)
+    first_private = b'private_state() (' in new and b' = "$(id -u):700" ] || exit 1' in new
+    if ((legacy or first_private) and b'@MANAGER@' not in new and
+            b'M=$(dirname "$D")/' + MANAGER_ID.encode() + b'\n' in new):
+        new = RUN_SH.replace("@MANAGER@", MANAGER_ID).encode()
     if new == data:
         return False
-    tmp = p + ".atl-tmp"
     try:
-        with open(tmp, "wb") as f:
-            f.write(new)
-        os.chmod(tmp, os.stat(p).st_mode & 0o7777)
-        os.replace(tmp, p)
+        _publish(p, new, 0o755)
         return True
     except OSError:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
         return False
 
 
@@ -1965,18 +2343,10 @@ def upgrade_app_helpers(appid):
             continue  # the manager or the app has no such file
         if old == new or (name == "run" and not old.startswith(b"\x7fELF")):
             continue
-        tmp = dst + ".atl-tmp"
         try:
-            with open(tmp, "wb") as f:
-                f.write(new)
-            os.chmod(tmp, mode)
-            os.replace(tmp, dst)
+            _publish(dst, new, mode)
             done.append(name)
         except OSError as e:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
             # an app made by 0.2.203's manager or older: its bin/ is root's 0755. Said, not skipped in silence
             log("helper of %s not updated (%s): Rebuild the app on the manager page" % (appid, e.strerror or e))
             try:
@@ -1996,7 +2366,7 @@ def extra_logging(appid, on=True):
         return False, "cannot save (%s)" % e
     if not on:
         return True, "extra logging is off from the next start of the app"
-    if not launcher_keeps_extra(appid):
+    if not helper_moved(appid) and not launcher_keeps_extra(appid):
         upgrade_launcher_extra(appid)
     if not launcher_keeps_extra(appid):
         return True, ("extra logging is on for the next start only: this app was installed by an older ATL WebOS, "
@@ -2019,20 +2389,61 @@ D=$(cd "$(dirname "$0")/.." && pwd)
 ID=$(basename "$D")
 M=$(dirname "$D")/@MANAGER@
 R=$D/run
-mkdir -p "$R/home" "$R/data" 2>/dev/null
-# shellcheck disable=SC3045  # BusyBox ash and dash have ulimit -c
-ulimit -c 0  # no core files: the TV writes them into the app folder (core_pattern "core"), 100-400 MB each
-umask 022  # logs readable by the manager (another user): its phone page makes the problem reports
-# The manager (another user) moves app data to USB, so it must be able to read and delete what the app
-# creates under run/home and run/data. Open dirs to a+rwx and files to a+r at the start and end of each
-# run. find without -L doesn't follow symlinks, so data already on USB is left alone. Permissions are
-# only ever added.
-fixperm() { for t in home data; do
-	[ -d "$R/$t" ] || continue
-	find "$R/$t" -type d -exec chmod a+rwx {} \; 2>/dev/null
-	find "$R/$t" -type f -exec chmod a+r {} \; 2>/dev/null
-done; }
-fixperm
+ulimit -c 0
+umask 022  # manager reads the launcher logs
+# Application state belongs to the app UID. Only the ART cache stays at the
+# manager-visible path for startup optimization, runtime updates and USB moves.
+P=$R/private
+private_state() (
+	set -e
+	umask 077
+	[ ! -L "$R" ] && [ ! -L "$P" ] || exit 1
+	if [ ! -d "$P" ]; then mkdir "$P"; fi
+	cd -P "$P"
+	# Some firmware resets all of /media/developer to 0777 at boot.
+	# Work on the directory we entered. Never chmod a foreign directory.
+	owner=$(id -u)
+	[ "$(stat -c %u .)" = "$owner" ] || exit 1
+	[ ! -L .ready ] || exit 1
+	if [ "$(stat -c %a .)" != 700 ]; then
+		chmod 700 . || exit 1
+		[ "$(stat -c %a .)" = 700 ] || exit 1
+	fi
+	if [ ! -f .ready ]; then
+		# Rename on the same filesystem. Never copy databases or replace
+		# existing state. An interrupted migration resumes on the next start.
+		for path in "$R/data" "$R/home" "$R/home/.cache" "$R/home/.cache/art" data home home/.cache; do
+			[ ! -L "$path" ] || exit 1
+		done
+		if [ -d "$R/data" ]; then
+			[ ! -e data ] || exit 1
+			mv "$R/data" data
+		fi
+		mkdir -p data home/.cache
+		# Move hidden preferences too. Leave the compiled code in place.
+		for from in "$R/home" "$R/home/.cache"; do
+			for src in "$from"/* "$from"/.[!.]* "$from"/..?*; do
+				[ -e "$src" ] || [ -L "$src" ] || continue
+				case "$src" in "$R/home/.cache"|"$R/home/.cache/art") continue;; esac
+				dst=${src#"$R/"}
+				[ ! -e "$dst" ] && [ ! -L "$dst" ] || exit 1
+				mv "$src" "$dst"
+			done
+		done
+		(umask 022; mkdir -p "$R/home/.cache/art")
+		if [ ! -L home/.cache/art ]; then ln -s "$R/home/.cache/art" home/.cache/art; fi
+		(set -C; : > .ready)
+	fi
+	# WebView stores cookies here. Keep its log files outside the profile
+	# so the manager can still produce reports.
+	[ ! -L "$R/cbe" ] && [ ! -L "$R/cbe/user-data" ] || exit 1
+	if [ -d "$R/cbe/user-data" ]; then
+		(cd -P "$R/cbe/user-data"; [ "$(stat -c %u .)" = "$owner" ] || exit 1; chmod 700 .)
+	fi
+	[ -d data ] && [ ! -L data ] && [ -d home ] && [ ! -L home ]
+)
+private_state
+if [ "$?" -ne 0 ]; then echo "ATL: cannot open private app storage" >&2; exit 1; fi
 # problem reports (manager page "Get report", report.py): the last 3 runs' logs are kept (<log>, .run1, .run2) and
 # run/runs.log records each start and how it ended
 rot() {
@@ -2060,7 +2471,7 @@ rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && 
 LIM=524288; XENV=; XL=false
 if [ -f "$R/extra-logging-on" ] || [ -f "$R/extra-logging-next" ]; then
 	rm -f "$R/extra-logging-next"; : > "$R/extra-logging"; LIM=2097152; XL=true
-	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_DEBUG=1"
+	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_DPAD_DEBUG=1 ATL_SKIA_ROOT_STATS=1 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_DEBUG=1"
 else
 	rm -f "$R/extra-logging"
 fi
@@ -2117,10 +2528,10 @@ if [ -f "$C/.atl-prep" ]; then
 		rm -f "$C"/* "$C/.atl-prep" 2>/dev/null
 	fi
 fi
-# the install also unpacked the native libraries (run/data/app.apk_/.atl-libs: app.apk's size and mtime, the number
-# of libraries). While app.apk is that file and the libraries are there, ATL skips its walk through the APK.
+# the install also unpacked the native libraries (run/private/data/app.apk_/.atl-libs, before the move into
+# run/private: run/data/app.apk_/.atl-libs; app.apk's size and mtime, the number of libraries). While app.apk is that file and the libraries are there, ATL skips its walk through the APK.
 SKIPLIB=
-LB=$R/data/app.apk_
+LB=$P/data/app.apk_
 if [ -f "$LB/.atl-libs" ] && [ ! -L "$D/app.apk" ]; then
 	read -r LS LT LN < "$LB/.atl-libs"
 	HAVE=$(ls "$LB/lib" 2>/dev/null | grep -v '\.atl-tmp$' | wc -l)
@@ -2140,19 +2551,17 @@ if [ -n "$FREE" ] && [ "$FREE" -lt 8 ]; then
 fi
 # settings: run/settings.conf (written by the manager's page) over the defaults in apk.conf
 cv() { v=$(sed -n "s/^$1=//p" "$R/settings.conf" 2>/dev/null | head -1); [ -n "$v" ] || v=$(sed -n "s/^$1=//p" "$D/apk.conf" 2>/dev/null | head -1); echo "$v"; }
-DP=$(cv DPAD); [ "$DP" = mouse ] && DP=
+DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ] && DP=
 SC=$(cv SOFTCURSOR)
 HW=$(cv HWDEC)
 # An app's views draw through Skia (libatlskia.so) on the GPU unless its settings say otherwise: SKIA=0 for GTK's own
-# drawing, SKIA=1 for Skia on the CPU. GTK's renderer asks the driver for a fresh full-screen texture about every
-# frame while an app redraws (a 1.2 GB TV, scrolling a React Native app: 88.4 MB/s of GPU memory, and the app closed for low
-# memory within 16-25 s); Skia draws a window whole into one surface it reuses (5.4 MB/s on the same path, and it ran
-# for over six minutes). On a TV whose GTK does not render with GL, ATL_SKIA_GPU falls back to Skia on the CPU.
+# drawing. SKIA=1 (Skia on the CPU, from before the two Skia choices were merged) draws as the default now. GTK's
+# renderer asks the driver for a fresh full-screen texture about every frame while an app redraws (a 1.2 GB TV,
+# scrolling a React Native app: 88.4 MB/s of GPU memory, and the app closed for low memory within 16-25 s); Skia
+# draws a window whole into one surface it reuses (5.4 MB/s on the same path, and it ran for over six minutes).
+# On a TV whose GTK does not render with GL, ATL_SKIA_GPU falls back to Skia on the CPU.
 SKIAENV="ATL_SKIA=1 ATL_SKIA_GPU=1"
-case "$(cv SKIA)" in
-	0) SKIAENV= ;;
-	1) SKIAENV=ATL_SKIA=1 ;;
-esac
+if [ "$(cv SKIA)" = 0 ]; then SKIAENV=; fi
 mkdir -p /tmp/xdg 2>/dev/null
 S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
 # hardware video (HWDEC=0 in the app's settings: software decoding): atlvdec = this app's bin/run, socket V; the
@@ -2181,7 +2590,10 @@ CBEENV=
 cbetrim
 if [ -f /usr/lib/libcbe.so ] && [ -f "$D/bin/libatlcbe.so" ] && \
    [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
-	mkdir -p "$R/cbe" 2>/dev/null
+	mkdir -p "$R/cbe" || exit 1
+	if [ ! -d "$R/cbe/user-data" ]; then
+		(umask 077; mkdir "$R/cbe/user-data") || exit 1
+	fi
 	CBEENV="ATL_WEBVIEW_ENGINE=lg ATL_CBE_EXE=$D/bin/run ATL_CBE_DATA=$R/cbe ATL_CBE_GROUP=$ID ATL_CBE_LDPATH=/mnt/bsppart/bsp/lib:/mnt/bsppart/bsp/usr/lib:/mnt/license/usr/lib"
 	# the engine shows its window only once this ATL window is on screen (xdgshim writes the file then)
 	CBEENV="$CBEENV ATLCBE_SHOWN=$R/cbe/owner.shown"
@@ -2192,7 +2604,7 @@ fi
 # names them "<apk>!/lib/<abi>/<name>"; bionic's dladdr does the same for the unpacked ones (runtime 0.2.141+)
 LIBENV=
 LA=$(sed -n 's/^LIBS_IN_APK=//p' "$D/apk.conf" 2>/dev/null | head -1)
-[ -n "$LA" ] && LIBENV="ATL_NATIVE_LIB_DIR=$R/data/app.apk_/lib ATL_NATIVE_LIB_APK=$D/app.apk!/$LA"
+[ -n "$LA" ] && LIBENV="ATL_NATIVE_LIB_DIR=$P/data/app.apk_/lib ATL_NATIVE_LIB_APK=$D/app.apk!/$LA"
 # the start splash (runtime compat17+, ATL zzz93533): LG's launch picture stays in the window until the app has
 # drawn its content (LG removes its own at the window's first frame, often seconds before the app draws)
 SPENV=
@@ -2204,7 +2616,8 @@ SHIM=$!
 # 4 s this waited (the manager failed that way), and the app then started without a display: up to 20 s while it runs
 i=0; while [ ! -S "$S" ] && [ $i -lt 1000 ] && kill -0 $SHIM 2>/dev/null; do sleep 0.02; i=$((i+1)); done
 o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
-EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
+# the manager's General settings (run/general.conf) first: the app's own ENV_ lines, later, win
+EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
 # atlfix32.so is optional. If the TV's loader can't load a preload (e.g. a symbol version is missing),
 # the process dies at exec, so test it with /bin/true first and leave it out if it fails.
 PRELOAD=
@@ -2229,15 +2642,48 @@ fi
 # the GPU through the Wayland window (Mali TVs, see AppRun): off for this app after it ended within a minute on it
 GPUENV=ATL_GPU_WL=1
 [ -f "$R/gpu-off" ] && GPUENV=ATL_GPU_WL=0
+# ATL accepts multiple APKs. Keep app.apk first for data and native libraries.
+RESAPK=
+if grep -qx 'DENSITY_SPLIT=1' "$D/apk.conf"; then
+    RESAPK="$D/density.apk"
+fi
+# external-player bridge: the runtime writes a peer launch request (key=value lines: package, class,
+# action, data, type, extras) to $R/launch.req (ATL_LAUNCH_REQ); the watcher below hands the intent to
+# the peer app through /tmp/atlnr (shared, sticky) and starts it with Luna. A request left for this app
+# by a peer becomes ATL_START_INTENT for this start. Discovery data: $M/run/installed-apps.json.
+rm -f "$R/launch.req"
+STARTENV=
+if [ -f "/tmp/atlnr/launch-$ID.intent" ]; then
+	mv -f "/tmp/atlnr/launch-$ID.intent" "$R/start-intent" 2>/dev/null && STARTENV="ATL_START_INTENT=$R/start-intent"
+	o "start intent from a peer app: $(head -c 200 "$R/start-intent" 2>/dev/null | tr '\n' ' ')"
+fi
 GT0=$(up)
-env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data" $GPUENV \
+env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
-	ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
+	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
+	ATL_LAUNCH_REQ="$R/launch.req" ATL_INSTALLED_REGISTRY="$M/run/installed-apps.json" ATL_PEER_APPS="$M/run/peer-apps.txt" $STARTENV \
 	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
-	sh "$M/rt/AppRun" "$D/app.apk" >> "$R/app.log" 2>&1 &
+	sh "$M/rt/AppRun" "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL (kernel $(uname -r))"
+( SELF=$(sed -n 's/^PKG=//p' "$D/apk.conf" | head -1); PRE=${ID%"$SELF"}
+  while kill -0 $ATL 2>/dev/null; do
+	if [ -f "$R/launch.req" ]; then
+		mv -f "$R/launch.req" "$R/launch.done" 2>/dev/null
+		PKG=$(sed -n 's/^package=//p' "$R/launch.done" | head -1)
+		case "$PKG" in *[!A-Za-z0-9_.]*|"") o "launch request refused (bad package: $PKG)" ;;
+		*)
+			mkdir -p /tmp/atlnr 2>/dev/null
+			cp -f "$R/launch.done" "/tmp/atlnr/launch-$PRE$PKG.intent" 2>/dev/null
+			o "launching peer app $PRE$PKG (external player bridge)"
+			for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$PRE$PKG\"}" >/dev/null 2>&1 && break; done
+			;;
+		esac
+	fi
+	sleep 1
+  done ) < /dev/null > /dev/null 2>&1 &
+WATCH=$!
 # extra logging: where the app stands 20 s after its start (AppRun execs the loader, so $ATL is the app). An app that
 # never writes to app.log and never shows a window (webOS 3.9, issue 19) is then caught in the act: its state, the
 # kernel call each thread waits in (first number of syscall), sandbox flags, and what app.log holds by then.
@@ -2262,7 +2708,7 @@ done; }
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
 vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
-stop() { o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; fixperm; exit 0; }
+stop() { kill $WATCH 2>/dev/null; o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; exit 0; }
 trap 'stop TERM' TERM
 trap 'stop INT' INT
 trap 'stop HUP' HUP
@@ -2281,7 +2727,7 @@ else
 	o "ATL exited rc=$RC"
 	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"rc\": $RC}"
 fi
-kill $TRIM 2>/dev/null
+kill $TRIM 2>/dev/null; kill $WATCH 2>/dev/null
 vstop
 # ATL closed the app itself because the TV was about to run out of memory (ATLMemoryGuard): webOS would have restarted
 # the whole TV. Say so, the app just disappeared otherwise
@@ -2305,7 +2751,6 @@ if [ -f "$AT" ]; then
 			if [ "${ATL_AUTOTRY_N:-0}" -lt 8 ]; then
 				ATL_AUTOTRY_N=$((${ATL_AUTOTRY_N:-0} + 1)); export ATL_AUTOTRY_N
 				o "web engine window test: starting again with the next setting"
-				fixperm
 				exec sh "$0" "$@"
 			fi
 		elif awk -v a="$TT" -v b="$(up)" 'BEGIN { exit !(b - a >= 15) }'; then
@@ -2324,10 +2769,8 @@ if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q -E "GPU through t
 	: > "$R/gpu-off"
 	o "ended within a minute on the GPU: GPU off for this app, starting it again on the CPU"
 	toast "ATL WebOS: $(title) could not draw with the TV's GPU. Starting it again without the GPU."
-	fixperm
 	exec sh "$0" "$@"
 fi
-fixperm
 """
 
 
@@ -2342,15 +2785,17 @@ def _ti(name, mode, size=0, kind=tarfile.REGTYPE, uid=0, gid=0):
     return ti
 
 
-def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png=None, gl=None):
+def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png=None, gl=None, resources=None):
     base = "./usr/palm/applications/" + appid
     appinfo = {"id": appid, "version": "1.0.%d" % (int(time.time()) % 60000), "vendor": "ATL WebOS (no root)",
                "type": "native", "main": "bin/run", "title": title, "icon": "icon.png", "largeIcon": "icon.png",
-               "iconColor": "#1b1d22", "noSplashOnLaunch": True, "disableBackHistoryAPI": True}
+               "iconColor": "#1b1d22", "noSplashOnLaunch": True, "disableBackHistoryAPI": True, "useAllMouseButtons": True}
     if splash_png:
         appinfo["noSplashOnLaunch"] = False
         appinfo["splashBackground"] = "splash.png"
-    conf = "PKG=%s\nAPK=app.apk\n%s" % (pkg, "LEANBACK=1\nDPAD=keys\n" if leanback else "")
+    conf = "PKG=%s\nAPK=app.apk\n%s" % (pkg, "LEANBACK=1\nDPAD=keys\n" if leanback else "DPAD=keys\n")
+    if resources:
+        conf += "DENSITY_SPLIT=1\n"
     if gl:  # draws only with OpenGL (Flutter, Unity ...): LG's GPU driver (the runtime has no software GL)
         conf += "ENV_ATL_GL=lg\n"
     # extractNativeLibs="false": Android names the libraries "<apk>!/lib/<abi>/<name>" (run.sh, bionic's dladdr)
@@ -2361,6 +2806,8 @@ def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_
              ("apk.conf", conf.encode(), 0o644),
              ("icon.png", icon_png, 0o644),
              ("bin/run.sh", RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(), 0o755)]
+    if resources:
+        files.append(("density.apk", resources, 0o644))
     # rule 5: every app gets LG's signed jail files (next to appinfo.json, mode 0644), whether or not
     # it is on USB now, so a later move needs no reinstall. Without a verified pair the app is still
     # built — it just cannot use USB storage until the files are available.
@@ -2447,6 +2894,11 @@ def gpu_check(fresh=False):
                 # compositor at $XDG_RUNTIME_DIR/wayland-0; without the variable it found none ("no-display")
                 env["XDG_RUNTIME_DIR"] = "/tmp/xdg"
                 env["ATL_GPU_WL"] = "1"  # the decision an app (a current launcher) gets
+                # No window check here: on Mali TVs (no display without a window) the check opens a test window,
+                # and when it closed while the manager's own window was up, webOS closed the manager at once (issue
+                # report 15 Dec 2026, webOS 10.3.2, Mali-G57). Apps run that check at their own start, before their
+                # window; the status light takes its result from their logs (tv_status).
+                env["ATL_GL_PROBE_WINDOW"] = "0"
                 out = subprocess.run(["sh", os.path.join(D, "rt", "AppRun")], env=env, stdout=subprocess.PIPE,
                                      stderr=subprocess.DEVNULL, timeout=30).stdout.decode("utf-8", "replace")
                 for line in out.splitlines():
@@ -2548,7 +3000,21 @@ def tv_status():
     dec = g.get("decision", "")
     px = g.get("pixel") or (g.get("wl_pixel") if g.get("wl_result") == "ok" else None)
     off = [x[1] for x in {(y[2], y[1]) for y in apps} if os.path.exists(os.path.join(APPS, x[0], "run", "gpu-off"))]
-    if "ATL_GL=sw" in dec or g.get("result") not in ("ok", "skipped", None) and g.get("wl_result") != "ok":
+    # a driver with no display without a window (Mali): the newest app start's own window check decides
+    app_gl = next(((t, title, m.group(0)) for t, title, appid, a, v in apps
+                   for m in [re.search(r"AppRun: TV GL driver [^\n]*", a)] if m), None)
+    needs_window = g.get("egl_load") == "ok" and not g.get("pixel") and "wl_result" not in g
+    if needs_window:
+        if not app_gl:
+            gpu = ("none", "Screen on GPU", "not tested yet: open an app")
+        elif "GPU through the Wayland window (" in app_gl[2]:
+            if off:
+                gpu = ("warn", "Screen on GPU", "works; off for %s (it failed on the GPU)" % ", ".join(off[:2]))
+            else:
+                gpu = ("ok", "Screen on GPU", "%s drew on the GPU through its window (%s)" % (app_gl[1], when(app_gl[0])))
+        else:
+            gpu = ("bad", "Screen on GPU", "%s: the GPU window check failed, apps draw on the CPU (%s)" % (app_gl[1], when(app_gl[0])))
+    elif "ATL_GL=sw" in dec or g.get("result") not in ("ok", "skipped", None) and g.get("wl_result") != "ok":
         gpu = ("bad", "Screen on GPU", "the GPU driver failed its check (%s): apps draw on the CPU" % (g.get("wl_result") or g.get("result")))
     elif not px:
         gpu = ("none", "Screen on GPU", "not tested yet")
@@ -2593,7 +3059,7 @@ def tv_status():
             if (m and int(m.group(1)) > 0) or "Mode B: loaded with the app's audio" in v:
                 sound = ("ok", "App sound", "%s played sound (%s)" % (title, when(t)))
     lights = [gpu,
-              skia or ("none", "Skia on GPU", "not tested yet: open an app with Drawing set to Skia GPU"),
+              skia or ("none", "Skia on GPU", "not tested yet: open an app with Drawing set to Skia"),
               video or ("none", "HW video", "not tested yet: play a video in an app"),
               sound or ("none", "App sound", "not tested yet: play sound in an app"),
               av or ("none", "A/V pipeline", "not tested yet: play a video in an app"),
@@ -2601,6 +3067,9 @@ def tv_status():
     n = sum(1 for x in lights if x[0] == "ok")
     tested = sum(1 for x in lights if x[0] != "none")
     gname = (g.get("wl_gl_renderer") or g.get("gl_renderer") or "").split(",")[0].strip()
+    if not gname and app_gl:
+        m = re.search(r"GPU through the Wayland window \(([^,)]+)", app_gl[2])
+        gname = m.group(1).strip() if m else ""
     try:
         o = json.load(open("/var/run/nyx/os_info.json"))
         wv = "webOS " + o.get("webos_release", "?")
@@ -2704,7 +3173,43 @@ def needs_gl(apk_path):
     return None
 
 
-def install_apk(apk_path, src):
+COMPANION = "/tmp/usb/atl-store"
+
+
+def helper_moved(appid):
+    # Only the optional companion owns these links, even if the drive is absent.
+    apk = os.path.join(APPS, appid, "app.apk")
+    try:
+        return os.readlink(apk) == COMPANION + "/apps/" + appid + "/payload/app.apk"
+    except OSError:
+        return False
+
+
+def queue_usb_apk(appid, apk_path, resources):
+    # Never replace a moved wrapper through webOS. Publish only a complete APK.
+    inbox = COMPANION + "/updates"
+    if resources or os.path.lexists(os.path.join(APPS, appid, "density.apk")):
+        return False, "Restore this split app internally before updating it"
+    try:
+        if not os.path.isfile(os.path.join(APPS, appid, "app.apk")) or not os.path.isdir(inbox):
+            return False, "Connect USB and enable updates in ATL USB Storage first"
+        with tempfile.NamedTemporaryFile(dir=inbox, delete=False) as tmp:
+            try:
+                with open(apk_path, "rb") as source:
+                    shutil.copyfileobj(source, tmp, 256 * 1024)
+                tmp.flush()
+                os.fchmod(tmp.fileno(), 0o644)
+                os.fsync(tmp.fileno())
+                os.replace(tmp.name, os.path.join(inbox, appid))
+            finally:
+                if os.path.exists(tmp.name):
+                    os.unlink(tmp.name)
+    except OSError as e:
+        return False, "USB staging failed: " + str(e)
+    return True, "Queued on USB. Close ATL and open ATL USB Storage to verify and apply."
+
+
+def install_apk(apk_path, src, resources=None):
     """APK file -> webOS app; returns (ok, message)"""
     if not runtime_available():
         _on, target = runtime_on_usb()
@@ -2731,7 +3236,9 @@ def install_apk(apk_path, src):
     except Exception as e:
         log("badge/splash failed", repr(e))
     appid = app_id_for(pkg)
-    full = room_for(apk_path)
+    if helper_moved(appid):
+        return queue_usb_apk(appid, apk_path, resources)
+    full = room_for(apk_path, len(resources) if resources else 0)
     if full:
         status("%s: %s" % (title, full))
         return False, full
@@ -2739,7 +3246,7 @@ def install_apk(apk_path, src):
     try:  # the IPK goes in any case (also a partial one after an error, e.g. the flash got full)
         status("building %s (%s)" % (title, appid))
         gl = needs_gl(apk_path)
-        ver = build_ipk(appid, title, apk_path, icon, pkg, info.get("leanback"), ipk, splash, gl)
+        ver = build_ipk(appid, title, apk_path, icon, pkg, info.get("leanback"), ipk, splash, gl, resources)
         os.chmod(ipk, 0o644)
         os.chmod(WORK, 0o755)
         status("installing %s" % title)
@@ -2787,6 +3294,19 @@ def cleanup_helper_sync():
     threading.Thread(target=_cleanup_helper_sync, daemon=True).start()
 
 
+def _arm_ok(reply):
+    # luna-send-pub can print diagnostics alongside the single JSON reply.
+    # Nested operations (e.g. putKind) can succeed even when the watch fails.
+    for line in reply.splitlines():
+        try:
+            result = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(result, dict) and "returnValue" in result:
+            return result["returnValue"] is True
+    return False
+
+
 def _cleanup_helper_sync():
     with _clean_lock:
         try:
@@ -2797,8 +3317,13 @@ def _cleanup_helper_sync():
                 want = None
             # the marker first: without it the helper must not be armed (it would read a missing marker as an
             # uninstalled manager)
-            r1 = lunapub("luna://%s.service/arm" % MANAGER_ID, {}, wait_ms=30000, timeout=40)
-            if not re.search(r'"returnValue"\s*:\s*true', r1):
+            for delay in (0, 2, 5):
+                if delay:
+                    time.sleep(delay)
+                r1 = lunapub("luna://%s.service/arm" % MANAGER_ID, {}, wait_ms=30000, timeout=40)
+                if _arm_ok(r1):
+                    break
+            else:
                 log("cleanup helper: the manager's marker service did not answer (%s): uninstall cleanup is off" % r1.strip()[-200:])
                 return
             if want and os.path.isfile(ipk) and app_version(CLEAN_ID) != want:
@@ -2811,8 +3336,20 @@ def _cleanup_helper_sync():
                 log("cleanup helper: not installed, uninstall cleanup is off")
                 return
             apps = sorted(a["id"] for a in installed())
-            r2 = lunapub("luna://%s.service/arm" % CLEAN_ID, {"apps": apps}, wait_ms=30000, timeout=40)
-            log("cleanup helper armed, %d apps: marker %s | helper %s" % (len(apps), r1.strip()[-200:], r2.strip()[-300:]))
+            # USB data to clean up too: a drive was set up for ATL (its apps' files are on it, or may be)
+            usb = bool(_usb_conf_id())
+            # the helper keeps the list it last saved: a failed save is tried again (here, then at the next start)
+            for attempt in range(5):
+                r2 = lunapub("luna://%s.service/arm" % CLEAN_ID, {"apps": apps, "usb": usb}, wait_ms=30000, timeout=40)
+                if _arm_ok(r2):
+                    log("cleanup helper armed, %d apps: marker %s | helper %s" % (len(apps), r1.strip()[-200:], r2.strip()[-300:]))
+                    return
+                log("cleanup helper: saving the app list failed (try %d): %s" % (attempt + 1, r2.strip()[-200:]))
+                if attempt < 4:
+                    time.sleep(30)
+                    apps = sorted(a["id"] for a in installed())
+                    usb = bool(_usb_conf_id())
+            log("cleanup helper: unable to confirm the current uninstall watch")
         except Exception as e:
             log("cleanup helper:", repr(e))
 
@@ -2820,6 +3357,8 @@ def _cleanup_helper_sync():
 def remove_app(appid, allow_legacy=False):
     if "/" in appid or not (appid.startswith(PREFIX) or (allow_legacy and (appid in LEGACY_MANAGER_IDS or appid.startswith(LEGACY_PREFIXES)))):
         return False, "not a ATL WebOS app"
+    if helper_moved(appid):
+        return False, "Restore the app in ATL USB Storage before uninstalling"
     _on_usb, _usb_ok, _usb_drive = app_usb_state(appid)
     status("removing %s" % appid)
     lunapub("luna://com.webos.applicationManager/dev/closeByAppId", {"id": appid}, timeout=20)
@@ -3020,11 +3559,14 @@ def _install_file(path, name):
     if kind in ("apks", "apks-bundletool", "xapk"):
         merged = os.path.join(WORK, "merged.apk")
         try:
-            out, rep = bundleapk.merge_to_apk(path, merged)
-        except (bundleapk.BundleError, ValueError) as e:
-            return False, str(e)
-        try:
-            ok, msg = install_apk(out, name)
+            try:
+                out, rep = bundleapk.merge_to_apk(path, merged)
+                entry, resources = bundleapk.density_apk(path, out)
+            except (bundleapk.BundleError, ValueError) as e:
+                return False, str(e)
+            if entry:
+                rep["picked"].append(entry)
+            ok, msg = install_apk(out, name, resources)
             if ok:
                 picked = ", ".join(rep.get("picked") or []) or "armeabi-v7a"
                 msg = "%s (bundle: base + %s)" % (msg, picked)
@@ -3119,7 +3661,7 @@ button:disabled{opacity:.5;cursor:default}
 .card{min-width:0;overflow:hidden}
 .head{display:flex;align-items:center;gap:12px;cursor:pointer;user-select:none}.head .txt{flex:1;min-width:0}
 .chev{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--card2);border:1px solid var(--line);transition:transform .2s}
-.app.open .chev{transform:rotate(180deg)}.more{display:none;margin-top:12px;padding:12px;border-radius:12px;background:var(--card2)}.app.open .more{display:block}
+.app.open .chev,.gen.open .chev{transform:rotate(180deg)}.gen.open .more{display:block}#gmsg:empty{display:none}.more{display:none;margin-top:12px;padding:12px;border-radius:12px;background:var(--card2)}.app.open .more{display:block}
 .row2{display:grid;grid-template-columns:104px 1fr;align-items:center;gap:10px;margin:8px 0}.lbl{font-size:14px;color:var(--fg)}
 .drive{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:var(--card2);min-width:0}
 .drive-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
@@ -3132,7 +3674,7 @@ button:disabled{opacity:.5;cursor:default}
 .sec{font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--mut);margin:18px 0 6px;padding-top:12px;border-top:1px solid var(--line)}
 .more .sec:first-child{margin-top:0;padding-top:0;border-top:0}
 .btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0 2px}.btns button,.btns .btn{width:100%;text-align:center;padding:11px 8px}
-.btns .wide{grid-column:1/-1}.hint{font-size:12px;color:var(--mut);margin:4px 0 0}
+.hint{font-size:12px;color:var(--mut);margin:4px 0 0}
 .note{font-size:12.5px;color:var(--mut);margin:2px 0 8px}
 .tag{font-size:11px;padding:2px 7px;border-radius:6px;background:#203528;color:var(--acc);margin-left:6px;vertical-align:2px;white-space:nowrap}
 
@@ -3157,6 +3699,8 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <div class=urlrow><input type=text id=url placeholder="https://example.com/app.apk"><button id=go>Install</button></div>
 <div class=prog id=prog><span id=pt>Working...</span><div class=bar><i></i></div><small style="color:var(--mut)">Keep ATL WebOS open on the TV.</small></div>
 <div class=msg id=msg></div></div>
+<div class="card gen" id=gen><div class=head onclick="$('gen').classList.toggle('open')"><div class=txt><h2 style="margin:0">General settings</h2></div><div class=chev id=genchev></div></div>
+<div class=more id=genbody></div><div class=msg id=gmsg></div></div>
 <div class=card><h2>Installed apps</h2><div id=apps><div class=empty>Loading...</div></div>
 <div id=legacy></div>
 <div class=foot><span class=hint>Problem with an app? Make it happen, then tap Get report.</span><a class="btn ghost" href="/api/report?id=all">Report for all apps</a> <button class=bad onclick="rmAll()">Remove all apps</button></div>
@@ -3227,6 +3771,15 @@ function storageCard(s){
 const open_={};let last='';
 function tog(id){open_[id]=!open_[id];const e=document.getElementById('a_'+id.replace(/\\./g,'_'));if(e)e.classList.toggle('open',!!open_[id])}
 const CHEV='<svg width=18 height=18 viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill=none stroke="#e8eaf0" stroke-width=2.4 stroke-linecap=round stroke-linejoin=round></path></svg>';
+$('genchev').innerHTML=CHEV;let lastGen='';
+function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'" data-v='+v+' onclick="gset(this)">'+t+'</button>';
+ const d=(v,t)=>'<button class="'+((g.devmode||'off')==v?'sel':'')+'" data-v='+v+' onclick="dset(this)">'+t+'</button>';
+ return '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
+ '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'+
+ '<div class=row2><span class=lbl>Developer mode</span><span class=seg>'+d('off','Off')+d('on','On')+'</span></div>'+
+ '<div class=hint>Off (the default). On: this page\'s PIN session gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'}
+async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+async function dset(e){const j=await api('/api/general',JSON.stringify({devmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
  '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; '+a.mb+' MB</div></div>'+
@@ -3236,19 +3789,22 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  (a.dpad=='mouse'?'<div class=row2><span class=lbl>Cursor arrow</span>'+seg(a.id,'cursor',a.cursor?'on':'off',[['on','Show'],['off','Hide']])+'</div>':'')+
  '<div class=row2><span class=lbl>Video</span>'+seg(a.id,'hw',a.hw?'on':'off',[['on','Hardware'],['off','Software']])+'</div>'+
  (a.hw?'<div class=row2><span class=lbl>A/V pipeline</span>'+seg(a.id,'av',a.av,[['old','Old'],['new','New']])+'</div>':'')+
- '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['on','Skia'],['gpu','Skia GPU']])+'</div>'+
+ '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['gpu','Skia']])+'</div>'+
+ '<div class=row2><span class=lbl>Startup</span>'+seg(a.id,'startup',a.startup,[['normal','Normal'],['speed','Optimize']])+'</div>'+
+ '<div class=row2><span class=lbl>CPU buffers</span>'+seg(a.id,'buffers',a.buffers,[['auto','Auto'],['small','Low RAM']])+'</div>'+
  '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
  '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
  '<div class=sec>Logging</div>'+
  '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
  '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
  (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
- '<div class=btns><a class="btn wide" href="/api/report?id='+a.id+'">Get report</a>'+
+ '<div class=btns><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
  '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
  $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;
+ if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
  $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>No apps yet. Add your first one above.</div>'
  $('legacy').innerHTML=legacyCard(s.legacy);}
@@ -3259,22 +3815,15 @@ LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport co
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%s
 .pin{max-width:380px;margin:12vh auto;text-align:center}.pin img{width:96px;border-radius:22px}
 .pin input{font-size:34px;letter-spacing:12px;text-align:center;width:220px;padding:12px;border-radius:14px;border:1px solid var(--line);background:var(--card2);color:var(--fg);margin:18px 0}
-</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p>
+</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p><p style="color:var(--mut);font-size:14px">The connection is not encrypted. The PIN and the login end when ATL WebOS closes on the TV.</p>
 <form method=post action=/pin><input name=pin inputmode=numeric maxlength=4 autocomplete=off autofocus><br><button>Continue</button></form>%s</div></body></html>"""
 
+_session_secret = secrets.token_hex(24)
+
+
 def session_token():
-    """login cookie value: stays valid across manager restarts (kept in run/secret) until the PIN changes"""
-    p = os.path.join(RUN, "secret")
-    try:
-        sec = open(p).read().strip()
-    except OSError:
-        sec = ""
-    if len(sec) < 32:
-        sec = secrets.token_hex(24)
-        with open(p, "w") as f:
-            f.write(sec)
-        os.chmod(p, 0o600)
-    return hashlib.sha256((sec + ":" + pin()).encode()).hexdigest()[:40]
+    """login cookie value: valid for this run of the manager only (the secret lives in memory, the PIN is new)"""
+    return hashlib.sha256((_session_secret + ":" + pin()).encode()).hexdigest()[:40]
 
 
 
@@ -3311,11 +3860,26 @@ class H(http.server.BaseHTTPRequestHandler):
             if u.path == "/api/state":
                 return self.send(200, json.dumps({"auth": False}), "application/json")
             return self.send(200, LOGIN % (CSS, ""))
+        if u.path == "/api/dev/log":
+            if not dev_enabled():
+                return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+            q = urllib.parse.parse_qs(u.query)
+            ok, msg = dev_log(q.get("id", [""])[0], q.get("file", ["app.log"])[0], q.get("tail", ["200"])[0])
+            return self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
         if u.path == "/icon":
             i = urllib.parse.parse_qs(u.query).get("id", [""])[0]
             if i.startswith(PREFIX) and "/" not in i:
                 return self.file(os.path.join(APPS, i, "icon.png"))
             return self.send(404, "", "text/plain")
+        if u.path == "/api/crashlog":
+            appid = urllib.parse.parse_qs(u.query).get("id", [""])[0]
+            if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
+                return self.send(404, "no such app", "text/plain")
+            title = next((a["title"] for a in installed() if a["id"] == appid), appid)
+            text = report.crash_log(title, appid, os.path.join(APPS, appid, "run"))
+            name = "crashlog-%s.txt" % report.safe_name(title)
+            return self.send(200, text, "text/plain; charset=utf-8",
+                             {"Content-Disposition": 'attachment; filename="%s"' % name})
         if u.path in ("/api/report", "/api/summary"):
             try:
                 z, summary, name = problem_report(urllib.parse.parse_qs(u.query).get("id", [""])[0])
@@ -3329,10 +3893,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 st = open(STATUS).read()
             except OSError:
                 st = ""
+            write_installed_registry()
             lines = st.strip().splitlines()
             return self.send(200, json.dumps({"apps": installed(), "busy": busy["what"],
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
+                                              "general": read_general(),
                                               "legacy": legacy_items()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
@@ -3341,16 +3907,12 @@ class H(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         if path.path == "/pin":
             body = self.rfile.read(min(n, 1000)).decode(errors="replace")
-            _fails, locked_until = pin_fail_state()
-            if locked_until:
-                left = int((locked_until - time.time() + 59) // 60)
-                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minute%s (or reinstall the manager for a fresh PIN)</p>" % (left, "" if left == 1 else "s")))
-            if urllib.parse.parse_qs(body).get("pin", [""])[0] == pin():
-                pin_fail_record(True)
-                return self.send(303, "", extra={"Location": "/", "Set-Cookie": "nrsid=%s; Path=/; Max-Age=31536000; HttpOnly; SameSite=Lax" % session_token()})
-            fails = pin_fail_record(False)
-            if fails >= PIN_MAX_FAILS:
-                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minutes (or reinstall the manager for a fresh PIN)</p>" % (PIN_LOCK_SECONDS // 60)))
+            result, left = pin_attempt(urllib.parse.parse_qs(body).get("pin", [""])[0])
+            if result == "ok":
+                return self.send(303, "", extra={"Location": "/", "Set-Cookie": "nrsid=%s; Path=/; HttpOnly; SameSite=Strict" % session_token()})
+            if result == "locked":
+                m = max(1, int((left + 59) // 60))
+                return self.send(200, LOGIN % (CSS, "<p class='msg err'>Too many wrong PINs — try again in %d minute%s</p>" % (m, "" if m == 1 else "s")))
             return self.send(200, LOGIN % (CSS, "<p class='msg err'>Wrong PIN</p>"))
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
@@ -3394,12 +3956,26 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = work(claim_usb_drive, str(body.get("mount", "")))
             elif path.path == "/api/storage/move":
                 ok, msg = work(storage_move, str(body.get("id", "")), str(body.get("to", "")))
+            elif path.path == "/api/general":
+                ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None,
+                                  body.get("devmode") if body.get("devmode") in ("on", "off") else None)
+            elif path.path == "/api/settings" and "startup" in body:
+                ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
                 ok, msg = set_settings(str(body.get("id", "")), body.get("dpad"),
                                        body.get("cursor") if isinstance(body.get("cursor"), bool) else None,
                                        body.get("hw") if isinstance(body.get("hw"), bool) else None,
                                        body.get("skia") if isinstance(body.get("skia"), bool) or body.get("skia") in ("off", "on", "gpu") else None,
-                                       body.get("av") if body.get("av") in ("old", "new") else None)
+                                       body.get("av") if body.get("av") in ("old", "new") else None, buffers=body.get("buffers"))
+            elif path.path in ("/api/dev/launch", "/api/dev/stop", "/api/dev/shell"):
+                if not dev_enabled():
+                    return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+                if path.path == "/api/dev/launch":
+                    ok, msg = dev_launch(str(body.get("id", "")))
+                elif path.path == "/api/dev/stop":
+                    ok, msg = dev_stop(str(body.get("id", "")))
+                else:
+                    ok, msg = dev_shell(str(body.get("id", "")), str(body.get("cmd", "")))
             else:
                 return self.send(404, json.dumps({"ok": False, "msg": "?"}), "application/json")
         self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
@@ -3417,6 +3993,7 @@ def main():
             os.remove(os.path.join(WORK, f))
         except OSError:
             pass
+    write_general(read_general())  # the General settings' file for the apps' launchers: the defaults, or kept as set
     srv = Server(("0.0.0.0", PORT), H)
     url = "http://%s:%d" % (tv_ip(), PORT)
     # the TV window shows the QR code next to the address (written before run/url: a new address makes the window
@@ -3474,6 +4051,10 @@ def main():
     except Exception as e:
         log("usb startup check:", repr(e))
     pin()
+    try:  # the long-lived cookie secret of earlier versions
+        os.remove(os.path.join(RUN, "secret"))
+    except OSError:
+        pass
     # /tmp/atlnr/atl is shared in sticky /tmp. A removed manager can leave it pointing at a deleted rt, and
     # another uid can't unlink it. Repair it if we can, otherwise say so on the page (a TV restart clears /tmp).
     try:
@@ -3494,6 +4075,7 @@ def main():
                 log("manager folder is gone (uninstalled) — stopping")
                 os._exit(0)
     threading.Thread(target=_watch_self, daemon=True).start()
+    write_installed_registry()  # external-player discovery for the apps
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
     threading.Thread(target=refresh_stale_caches, daemon=True).start()

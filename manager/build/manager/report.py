@@ -517,3 +517,49 @@ def qr_png(text, scale=8, border=4):
         return struct.pack(">I", len(d)) + k + d + struct.pack(">I", zlib.crc32(k + d) & 0xffffffff)
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, w, 8, 0, 0, 0, 0)) +
             chunk(b"IDAT", zlib.compress(b"".join(rows), 9)) + chunk(b"IEND", b""))
+
+
+# ------------------------------------------------------------------------------------------------ crash log
+_CRASH_LINES = re.compile(r"FATAL|SIGSEGV|SIGABRT|SIGBUS|SIGILL|backtrace|tombstone|Abort message|"
+                          r"JNI DETECTED|UnsatisfiedLinkError|ClassNotFoundException|NoClassDefFoundError|"
+                          r"AndroidRuntime|Caused by:|Exception in thread|root cause")
+
+
+def crash_log(title, appid, rundir, tail=200):
+    """one readable crash-log text for an app: how the last runs ended, the likely causes, the crash
+    lines, and the tail of app.log + launcher log. Same redaction as the problem report. This is the
+    one-tap «лог збою» file a user can send as-is; Get report remains the full zip."""
+    out = ["ATL WebOS crash log", "App: %s (%s)" % (title, appid),
+           "Made: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), ""]
+    runs = last_runs(rundir, 3)
+    out.append("== Last runs ==")
+    if not runs:
+        out.append("no runs recorded (the app was never started, or its launcher predates run records)")
+    for start, end in runs:
+        out.append("start %s%s" % (_when(start.get("t")), " (extra logging)" if start.get("extra") else ""))
+        if end is None:
+            out.append("  still running, or no end recorded yet")
+        else:
+            out.append("  ended %s: %s%s" % (_when(end.get("t")), end.get("how", "ended"),
+                                             " after %d s" % end["ran_s"] if end.get("ran_s") is not None else ""))
+    texts = {}
+    for name in ("app.log", "nr.log"):
+        data = _read(os.path.join(rundir, name), 1 << 20)
+        texts[name] = data.decode("utf-8", "replace").replace("\x00", "") if data else ""
+    out += ["", "== Likely causes (app.log) =="]
+    causes = analyze(texts["app.log"]) if texts["app.log"] else []
+    if causes:
+        for cause, count, evidence in causes:
+            out.append("- %s (x%d)" % (cause, count))
+            out.append("  %s" % evidence)
+    else:
+        out.append("none found in app.log (turn on Extra logging, start the app again, then take this log)")
+    out += ["", "== Crash lines (app.log) =="]
+    hits = [l.rstrip() for l in texts["app.log"].splitlines() if _CRASH_LINES.search(l)][-60:]
+    out += hits or ["none"]
+    for name in ("app.log", "nr.log"):
+        out += ["", "== Last %d lines of %s ==" % (tail, name)]
+        lines = texts[name].splitlines()
+        out += lines[-tail:] if lines else ["(empty or missing)"]
+    text, _ = redact("\n".join(out) + "\n")
+    return text
