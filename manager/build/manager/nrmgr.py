@@ -5125,7 +5125,18 @@ def _publish_log_index(rec):
                         ensure_ascii=False).encode()
         req=urllib.request.Request("https://ntfy.sh/"+topic,data=body,
             headers={"User-Agent":"webosatl-nr/1","Title":"ATL log %s %s"%(rec["number"],rec["code"])})
-        with urllib.request.urlopen(req,timeout=15) as r: r.read(256)
+        for attempt in range(3):
+            try:
+                with urllib.request.urlopen(req,timeout=15) as r: r.read(256)
+                break
+            except Exception:
+                if attempt==2: raise
+                time.sleep(2)
+        try:
+            req2=urllib.request.Request("https://ntfy.sh/atl-webos-log-"+rec["code"].replace("ATL-","").lower(),
+                data=body,headers={"User-Agent":"webosatl-nr/1"})
+            with urllib.request.urlopen(req2,timeout=15) as r: r.read(256)
+        except Exception: pass
         rec["indexed"]=True
     except Exception as e:
         rec["indexed"]=False; rec["index_error"]=str(e)[:80]
@@ -5172,12 +5183,12 @@ def send_log(appid):
     if len(urls)==len(chunks):
         status("лог №%d надіслано: код %s, частин %d"%(number,code,len(chunks)))
         return True,json.dumps(dict(rec,msg="Лог №%d готовий повністю, частин: %d. Код: %s. "
-            "Натисни «Створити GitHub issue» і Submit — заголовок «Лог №%d %s», всі частини в тілі. Номер+код знаходять лог і без issue."
-            %(number,len(chunks),code,number,code)),ensure_ascii=False)
+            "Автоматично, без Submit і без входу в GitHub. Номер+код знаходять лог самі."
+            %(number,len(chunks),code)),ensure_ascii=False)
     status("лог №%d: завантажено %d/%d частин, код %s"%(number,len(urls),len(chunks),code))
     return True,json.dumps(dict(rec,msg="Лог №%d: завантажено %d/%d частин (%s). Код: %s — "
-        "відкрий GitHub issue і натисни Submit; заголовок «Лог №%d %s», посилання на частини в тілі."
-        %(number,len(urls),len(chunks),"; ".join(errors),code,number,code)),ensure_ascii=False)
+        "автоматично, без Submit; номер+код знаходять лог самі."
+        %(number,len(urls),len(chunks),"; ".join(errors),code)),ensure_ascii=False)
 
 def tv_sendlog_loop():
     """«Надіслати лог» button on the TV screen: nrui writes run/sendlog.req.

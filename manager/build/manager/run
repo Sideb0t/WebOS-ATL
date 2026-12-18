@@ -114,7 +114,7 @@ WEB=$!
 mkdir -p /tmp/xdg 2>/dev/null
 S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
 mv -f "$R/shim.log" "$R/shim.log.prev" 2>/dev/null
-env XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID XDGSHIM_DPAD=keys "$D/bin/xdgshim" -1 "$S" 2> "$R/shim.log" &
+env XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID XDGSHIM_DPAD=keys XDGSHIM_HOME_CLOSE=0 "$D/bin/xdgshim" -1 "$S" 2> "$R/shim.log" &
 SHIM=$!
 # the bridge makes its socket at once, but on a TV short of memory (apps in swap) its start took more than the 4 s
 # this waited, and the manager failed with "no TV window (display bridge ...)": wait up to 20 s while it runs
@@ -189,17 +189,22 @@ if [ -n "$bad" ]; then
 	fail "${M:-$DEF}"
 fi
 kill $UI $SHIM 2>/dev/null
-# Background page: the window closed normally (Home / another app hid it), but the phone page keeps
-# serving for a while, so installing from the phone works with ATL minimized on the TV. SAM's TERM
-# (app removed, TV shutting down) still stops it at once. After the timeout the app ends fully and
-# the next open is a fresh start with a new PIN (remembered phones stay logged in).
+# Background manager: window closed normally, manager stays alive indefinitely (TV remote/screen,
+# send-log, self-update, phone page) until SAM TERM (app removed / TV shutdown / explicit close).
+# ATL_BG_PAGE_S>0 restores a timeout. Phone page is restarted if it dies.
 if [ -n "${WEB:-}" ] && kill -0 $WEB 2>/dev/null; then
 	U=$(head -n 1 "$R/url" 2>/dev/null)
-	o "window closed; phone page stays up in the background (${ATL_BG_PAGE_S:-1800} s)${U:+ at $U}"
-	trap 'o "background page stopped (TERM)"; kill $WEB 2>/dev/null; exit 0' TERM INT HUP
+	o "window closed; manager stays alive in the background (remote/log/update)${U:+ at $U}"
+	trap 'o "background manager stopped (TERM)"; kill $WEB 2>/dev/null; exit 0' TERM INT HUP
 	i=0
-	while [ $i -lt "${ATL_BG_PAGE_S:-1800}" ] && kill -0 $WEB 2>/dev/null; do sleep 1 & wait $!; i=$((i+1)); done
-	o "background page stopped after $i s"
+	while [ "${ATL_BG_PAGE_S:-0}" = 0 ] || [ $i -lt "${ATL_BG_PAGE_S:-0}" ]; do
+		if ! kill -0 $WEB 2>/dev/null; then
+			o "phone page died in background, restarting"
+			$PY "$D/bin/nrmgr.py" >> "$R/nrmgr.out" 2>&1 & WEB=$!
+		fi
+		sleep 5 & wait $!; i=$((i+5))
+	done
+	o "background manager stopped after $i s"
 fi
 kill $WEB 2>/dev/null
 exit 0
