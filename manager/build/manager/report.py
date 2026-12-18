@@ -247,8 +247,24 @@ _CAUSES = [
      "a native library used pthread_once/key functions ATL did not wrap (fixed in the runtime after "
      "0.2.247: bionic pthread_once/key wrappers)"),
     (r"Cannot spawn a message bus without a machine-id",
-     "no machine-id for the session bus/portal (fixed after 0.2.247: per-app machine-id redirected "
-     "by atlfix)"),
+     "no machine-id for the session bus/portal (per-app id + atlfix redirect since 0.2.248; still "
+     "seen on 0.2.250 log ATL-6AF9C9, stat/access/openat64 redirect + atlfix loaded line added after)"),
+    (r"tcache_thread_shutdown|unaligned tcache chunk",
+     "native heap corruption abort in a worker thread (glibc tcache shutdown; HD VideoBox OkHttp "
+     "Dispatch, log ATL-6AF9C9). Launcher now sets glibc.malloc.tcache_count=0 so thread exit "
+     "cannot abort this way; the corrupting write itself is not identified"),
+    (r"Map value without name attribute: long",
+     "SharedPreferences XML has a <long> without name= and the whole prefs file is unreadable; "
+     "launcher repairs it at start (recovered name, .bak-long backup)"),
+    (r"Certificate pinning failure",
+     "the app pins Google certificates and the TLS chain it got does not match (Aurora Store / "
+     "gplayapi to android.clients.google.com): anonymous Play access will fail; not a login problem"),
+    (r"Device config .* missing required keys",
+     "Aurora/gplayapi device config lacks SharedLibraries/Features (PackageManager reports none): "
+     "anonymous token/device registration fails until ATL reports system libraries/features"),
+    (r"GetFieldID\(.*delegate, Ljava/net/SocketImpl;\) returning NULL",
+     "OkHttp/native socket code looked up SocketImpl.delegate, which this runtime's libcore does "
+     "not have (STRAWTOGRASP): socket options may be silently skipped"),
     (r"ATL exited rc=255|exited by itself \(code 255\)",
      "the app exited by itself with code 255 and no crash line: usually its own native/packer check "
      "refused this environment; the exit diagnostics in nr.log name the last app lines and libraries"),

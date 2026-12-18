@@ -1,0 +1,95 @@
+From: Vitalii fixes <sidebot@local>
+Date: Fri, 18 Dec 2026 23:50:00 +0100
+Subject: [PATCH] tv32: launch bridge logs every decision; PackageManager reports
+ system features/libraries (Aurora device config)
+
+Log ATL-6AF9C9 (Manager 0.2.250): HD VideoBox selected MPV, then crashed;
+no launch-bridge lines at all, so silent failure vs never-asked was
+undiagnosable. tryLaunch now logs each refusal reason. Aurora Store:
+"Device config 'webos_tv' is missing required keys: SharedLibraries,
+Features" - PackageManager reported none; report the TV's real set.
+---
+ src/api-impl/android/atl/ATLExternalLaunch.java        | 12 ++++++++++--
+ src/api-impl/android/content/pm/PackageManager.java    | 24 ++++++++++++++++++++++++
+ 2 files changed, 34 insertions(+), 2 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+--- a/src/api-impl/android/atl/ATLExternalLaunch.java
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -36,8 +36,10 @@ public final class ATLExternalLaunch {
+ 	public static boolean tryLaunch(Intent intent) {
+ 		String req = System.getenv("ATL_LAUNCH_REQ");
+-		if (req == null || req.isEmpty() || intent == null)
++		if (req == null || req.isEmpty() || intent == null) {
++			Slog.i(TAG, "launch bridge: no ATL_LAUNCH_REQ, intent stays in app: " + intent);
+ 			return false;
++		}
+ 		String pkgName = null, className = "";
+ 		ComponentName cn = intent.getComponent();
+ 		if (cn != null) {
+@@ -52,8 +54,10 @@ public final class ATLExternalLaunch {
+ 			    || (intent.getData() == null && intent.getType() == null))
+ 				return false;
+ 			String[] peer = resolvePeer(intent, primary.pkg.packageName);
+-			if (peer == null)
++			if (peer == null) {
++				Slog.i(TAG, "launch bridge: no visible peer matches " + intent);
+ 				return false;
++			}
+ 			pkgName = peer[0];
+ 			className = peer[1];
+ 		}
+@@ -63,8 +67,10 @@ public final class ATLExternalLaunch {
+ 			return false;
+ 		/* null when not installed or not visible to the caller (Android 11 rules) */
+ 		PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(pkgName);
+-		if (pkg == null)
++		if (pkg == null) {
++			Slog.i(TAG, "launch bridge: peer " + pkgName + " not installed/visible for " + intent);
+ 			return false;
++		}
+ 		StringBuilder sb = new StringBuilder();
+ 		sb.append("package=").append(pkgName).append('\n');
+ 		sb.append("class=").append(className == null ? "" : className).append('\n');
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2238,6 +2238,30 @@ public class PackageManager {
+ 	public boolean hasSystemFeature(String name, int version) {
+ 		return hasSystemFeature(name);
+ 	}
++
++	/* Aurora/gplayapi device config (log ATL-6AF9C9): missing SharedLibraries/Features keys
++	 * because these reported nothing. Report the TV's real set. */
++	public FeatureInfo[] getSystemAvailableFeatures() {
++		String[] names = {
++			"android.hardware.type.television", "android.software.leanback",
++			"android.hardware.wifi", "android.hardware.ethernet",
++			"android.hardware.audio.output", "android.hardware.usb.host",
++			"android.software.app_widgets", "android.software.backup",
++			"android.software.home_screen", "android.software.input_methods",
++			"android.software.live_tv", "android.software.midi",
++			"android.hardware.screen.landscape", "android.hardware.screen.portrait",
++		};
++		FeatureInfo[] out = new FeatureInfo[names.length];
++		for (int i = 0; i < names.length; i++) {
++			out[i] = new FeatureInfo();
++			out[i].name = names[i];
++			out[i].reqGlEsVersion = FeatureInfo.GL_ES_VERSION_UNDEFINED;
++		}
++		return out;
++	}
++
++	public String[] getSystemSharedLibraryNames() {
++		return new String[] {
++			"android.test.runner", "com.android.future.usb.accessory",
++			"com.android.location.provider", "com.android.media.remotedisplay",
++			"com.android.mediadrm.signer", "com.android.nfc_extras",
++			"org.apache.http.legacy",
++		};
++	}
+ 
+ 	/**
+ 	 * Determine the best action to perform for a given Intent.  This is how
+-- 
+2.43.0

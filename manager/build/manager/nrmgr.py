@@ -2942,6 +2942,17 @@ fi
 # the peer app through /tmp/atlnr (shared, sticky) and starts it with Luna. A request left for this app
 # by a peer becomes ATL_START_INTENT for this start. Discovery data: $M/run/installed-apps.json.
 rm -f "$R/launch.req" "$R/install.req"
+# SharedPreferences repair (HD VideoBox log ATL-6AF9C9: XmlPullParserException "Map value without
+# name attribute: long"): a <long value=...> element without name= makes the whole prefs file
+# unreadable. Give such elements a recovered name once, keep a .bak, log it.
+for pf in "$P"/data/shared_prefs/*.xml; do
+	[ -f "$pf" ] || continue
+	if grep -q '<long value=' "$pf" 2>/dev/null; then
+		cp -f "$pf" "$pf.bak-long" 2>/dev/null
+		sed -i 's/<long value=/<long name="atl_recovered_long" value=/g' "$pf" 2>/dev/null
+		o "shared_prefs repaired: $pf had <long> without name (backup $pf.bak-long)"
+	fi
+done
 # stable machine-id for apps/portals that refuse to start without one (HD AlfaBox log:
 # xdp_portal "Cannot spawn a message bus without a machine-id"); per-app, generated once
 if ! grep -qE '^[0-9a-f]{32}$' "$R/machine-id" 2>/dev/null; then head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' > "$R/machine-id" 2>/dev/null; echo >> "$R/machine-id"; fi
@@ -2955,12 +2966,19 @@ GT0=$(up)
 env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
+	GLIBC_TUNABLES="glibc.malloc.tcache_count=0${GLIBC_TUNABLES:+:$GLIBC_TUNABLES}" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
 	DBUS_MACHINE_ID_FILE="$R/machine-id" ATL_MACHINE_ID_FILE="$R/machine-id" ATL_LAUNCH_REQ="$R/launch.req" ATL_INSTALLED_REGISTRY="$M/run/installed-apps.json" ATL_PEER_APPS="$M/run/peer-apps.txt" $STARTENV \
 	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA $LOCENV \
 	sh "$M/rt/AppRun" "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL (kernel $(uname -r))"
+# launch-bridge watcher: every decision lands in nr.log AND the manager's launch-bridge.log, so a
+# silent external-player failure is diagnosable from send-log even if the app then crashes (ATL-6AF9C9:
+# no launch lines at all). tcache_count=0 above: HD VideoBox died in tcache_thread_shutdown
+# (unaligned tcache chunk, OkHttp Dispatch thread) - no per-thread cache, no shutdown abort.
+blog() { o "launch bridge: $*"; mkdir -p "$M/run" 2>/dev/null; echo "$(date '+%F %T' 2>/dev/null) $ID $*" >> "$M/run/launch-bridge.log" 2>/dev/null; }
+blog "watcher started pid=$$ atl=$ATL req=$R/launch.req"
 ( SELF=$(sed -n 's/^PKG=//p' "$D/apk.conf" | head -1); PRE=${ID%"$SELF"}
   while kill -0 $ATL 2>/dev/null; do
 	if [ -f "$R/install.req" ]; then
@@ -2970,8 +2988,9 @@ o "ATL pid $ATL (kernel $(uname -r))"
 	fi
 	if [ -f "$R/launch.req" ]; then
 		mv -f "$R/launch.req" "$R/launch.done" 2>/dev/null
+		blog "request seen: $(head -c 300 "$R/launch.done" 2>/dev/null | tr '\n' ' ')"
 		PKG=$(sed -n 's/^package=//p' "$R/launch.done" | head -1)
-		case "$PKG" in *[!A-Za-z0-9_.]*|"") o "launch request refused (bad package: $PKG)"; toast "ATL WebOS: не вдалося відкрити зовнішній плеєр (поганий пакет $PKG)" ;;
+		case "$PKG" in *[!A-Za-z0-9_.]*|"") blog "request refused (bad package: $PKG)"; toast "ATL WebOS: не вдалося відкрити зовнішній плеєр (поганий пакет $PKG)" ;;
 		*)
 			mkdir -p /tmp/atlnr 2>/dev/null
 			# package -> webOS app id from the manager registry (authoritative). The old code
@@ -2984,7 +3003,7 @@ o "ATL pid $ATL (kernel $(uname -r))"
 				TARGET=$BASE$(printf '%s' "$PKG" | tr -d '.')
 			fi
 			cp -f "$R/launch.done" "/tmp/atlnr/launch-$TARGET.intent" 2>/dev/null
-			o "launching peer app $TARGET (package $PKG, external player bridge)"
+			blog "launching peer app $TARGET (package $PKG, external player bridge)"
 			OUT=""; RC=1
 			for b in luna-send-pub luna-send; do
 				command -v $b >/dev/null 2>&1 || continue
@@ -2993,16 +3012,16 @@ o "ATL pid $ATL (kernel $(uname -r))"
 				[ $RC -eq 0 ] && break
 			done
 			if [ $RC -ne 0 ]; then
-				o "launch peer FAILED rc=$RC target=$TARGET package=$PKG luna: $(printf '%s' "$OUT" | head -c 300 | tr '\n' ' ')"
+				blog "launch peer FAILED rc=$RC target=$TARGET package=$PKG luna: $(printf '%s' "$OUT" | head -c 300 | tr '\n' ' ')"
 				toast "ATL WebOS: плеєр $PKG не відкрився (ціль $TARGET). Деталі у логі застосунку"
 			else
-				o "launch peer ok target=$TARGET package=$PKG luna: $(printf '%s' "$OUT" | head -c 200 | tr '\n' ' ')"
+				blog "launch peer ok target=$TARGET package=$PKG luna: $(printf '%s' "$OUT" | head -c 200 | tr '\n' ' ')"
 			fi
 			;;
 		esac
 	fi
 	sleep 1
-  done ) < /dev/null > /dev/null 2>&1 &
+  done; blog "watcher ended (app exited)" ) < /dev/null >> "$R/watcher.log" 2>&1 &
 WATCH=$!
 # extra logging: where the app stands 20 s after its start (AppRun execs the loader, so $ATL is the app). An app that
 # never writes to app.log and never shows a window (webOS 3.9, issue 19) is then caught in the act: its state, the
