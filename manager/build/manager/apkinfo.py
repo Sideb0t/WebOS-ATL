@@ -241,6 +241,72 @@ def info(apk):
     return r
 
 
+def _attr_str(at, *names):
+    for n in names:
+        v = at.get(n)
+        if v and v[2]:
+            return v[2]
+    return None
+
+
+def intent_info(apk):
+    """exported activities + intent filters + <queries> packages of an APK, for the installed-apps
+    registry (external-player discovery): {"package", "activities": [{"class", "exported",
+    "filters": [{"actions", "categories", "mime", "schemes"}]}], "queries": [package, ...]}.
+    An activity with an intent filter and no android:exported counts as exported (pre-API-31 rule;
+    the registry only feeds discovery/launch of peer ATL apps)."""
+    out = {"package": None, "activities": [], "queries": []}
+    with zipfile.ZipFile(apk) as z:
+        ev, _ = axml(z.read("AndroidManifest.xml"))
+    stack, cur, filt = [], None, None
+    for kind, tag, at in ev:
+        if kind == "start":
+            stack.append(tag)
+            if tag == "manifest":
+                out["package"] = _attr_str(at, "package")
+            elif tag in ("activity", "activity-alias"):
+                name = _attr_str(at, A_NAME, "name")
+                exp = at.get(0x01010010) or at.get("exported")  # android:exported
+                cur = {"class": name, "exported": (exp[1] != 0) if exp else None, "filters": []}
+                out["activities"].append(cur)
+            elif tag == "intent-filter" and cur is not None:
+                filt = {"actions": [], "categories": [], "mime": [], "schemes": []}
+                cur["filters"].append(filt)
+            elif filt is not None and tag in ("action", "category"):
+                n = _attr_str(at, A_NAME, "name")
+                if n:
+                    filt["actions" if tag == "action" else "categories"].append(n)
+            elif filt is not None and tag == "data":
+                mime, scheme = _attr_str(at, "mimeType"), _attr_str(at, "scheme")
+                if mime:
+                    filt["mime"].append(mime)
+                if scheme:
+                    filt["schemes"].append(scheme)
+            elif tag == "package" and "queries" in stack:
+                n = _attr_str(at, A_NAME, "name")
+                if n:
+                    out["queries"].append(n)
+        else:
+            if tag == "intent-filter":
+                filt = None
+            elif tag in ("activity", "activity-alias"):
+                cur, filt = None, None
+            if stack:
+                stack.pop()
+    pkg = out["package"] or ""
+    for a in out["activities"]:
+        n = a["class"] or ""
+        if n.startswith("."):
+            n = pkg + n
+        elif n and "." not in n:
+            n = pkg + "." + n
+        a["class"] = n
+        if a["exported"] is None:
+            a["exported"] = bool(a["filters"])
+    out["activities"] = [a for a in out["activities"] if a["class"]]
+    return out
+
+
 A_EXTRACTNATIVELIBS = 0x010104EA
 
 

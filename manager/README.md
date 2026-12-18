@@ -111,3 +111,19 @@ the uninstall-cleanup helper `io.github.sarahahzub.webosatl.clean` and the apps 
 The manager has to stay open while it installs (webOS stops developer apps that are not in front); no closing of
 LG's preloaded apps for memory; no boot hook; the runtime is unpacked (no squashfs mount); an app that goes Home is
 closed after 3 s (`XDGSHIM_HOME_CLOSE`), because nothing tells it to pause.
+
+## External players, developer mode, crash log (Sideb0t fork, 2026-12-18)
+
+- **External player:** the manager writes `run/peer-apps.txt` (`ATL_PEER_APPS`, runtime patch zz95123)
+  and `run/installed-apps.json` (package, webOS id, exported activities, intent filters, `<queries>`,
+  parsed by `apkinfo.intent_info`), so `queryIntentActivities(ACTION_VIEW, video/*)` and
+  `getPackageInfo()` see peer apps. Each app's launcher exports `ATL_LAUNCH_REQ`; the runtime
+  (patch zz95124) writes the peer intent there with action/data/type/extras, the launcher watcher
+  hands it to the peer app through `/tmp/atlnr/launch-<appid>.intent` and starts it with Luna, and
+  the peer starts with that intent (`ATL_START_INTENT`, patch zz95127). Needs a runtime rebuild for
+  zz95124/zz95127; the manager side alone does not change a shipped runtime.
+- **Developer mode (not ADB):** General settings switch, off by default. On, the PIN session gains
+  `/api/dev/log|launch|stop|shell`; `atldev.py` is the CLI. No adbd exists in ATL; the shell runs as
+  the manager user in the app folder, an app jail cannot be entered.
+- **Crash log:** each app card has a "Crash log" button (`/api/crashlog`): how the last runs ended,
+  likely causes, crash lines and log tails in one redacted text file. "Get report" remains the full zip.

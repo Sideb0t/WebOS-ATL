@@ -277,6 +277,124 @@ def installed():
     return out
 
 
+# ---------------------------------------------------------------- installed-apps registry (external players)
+# run/installed-apps.json: every installed ATL app's package, webOS id, exported activities and intent
+# filters, parsed from its APK by apkinfo.intent_info. Each app's launcher exports its path as
+# ATL_INSTALLED_REGISTRY; the runtime answers queryIntentActivities/getPackageInfo for peer apps from it
+# (an app jail cannot read another app's app.apk), and the launch bridge resolves package -> webOS id
+# through it. Rebuilt when the app set or an APK's size/mtime changes (cache in run/registry-cache.json).
+REGISTRY = os.path.join(RUN, "installed-apps.json")
+_registry_lock = threading.Lock()
+
+
+def write_installed_registry():
+    with _registry_lock:
+        try:
+            cache = json.load(open(os.path.join(RUN, "registry-cache.json")))
+        except (OSError, ValueError):
+            cache = {}
+        apps, new_cache = [], {}
+        for a in installed():
+            apk = os.path.join(APPS, a["id"], "app.apk")
+            try:
+                st = os.stat(apk)
+                key = "%d:%d" % (st.st_size, int(st.st_mtime))
+            except OSError:
+                continue
+            ent = cache.get(a["id"])
+            if not ent or ent.get("key") != key:
+                try:
+                    ent = {"key": key, "info": apkinfo.intent_info(apk)}
+                except Exception as e:
+                    log("registry: cannot parse", a["id"], repr(e))
+                    continue
+            new_cache[a["id"]] = ent
+            info = ent["info"]
+            apps.append({"package": info.get("package") or a["pkg"], "appid": a["id"], "label": a["title"],
+                         "activities": info.get("activities", []), "queries": info.get("queries", [])})
+        data = json.dumps({"version": 1, "apps": apps}, ensure_ascii=False)
+        # ATL_PEER_APPS: the runtime's peer list ("<package>\t<apk path>" per line, patch zz95123).
+        # Without it queryIntentActivities/getPackageInfo see only the app itself on webOS, so an
+        # external-player list stays empty. App folders are 0777 and app.apk 0644, so a peer app
+        # can parse the manifest; its private data stays 0700.
+        peers = "".join("%s\t%s\n" % (a["package"], os.path.join(APPS, a["appid"], "app.apk"))
+                        for a in apps if a["package"])
+        try:
+            if open(REGISTRY).read() != data:
+                _publish(REGISTRY, data, 0o644)
+            _publish(os.path.join(RUN, "registry-cache.json"), json.dumps(new_cache), 0o600)
+            peer_path = os.path.join(RUN, "peer-apps.txt")
+            if not os.path.exists(peer_path) or open(peer_path).read() != peers:
+                _publish(peer_path, peers, 0o644)
+        except OSError as e:
+            log("registry not written:", repr(e))
+        return apps
+
+
+def registry_app(package):
+    """the registry entry for an Android package, or None"""
+    for a in write_installed_registry():
+        if a["package"] == package:
+            return a
+    return None
+
+
+# ---------------------------------------------------------------- developer mode (not ADB)
+# Off by default. When the General-settings switch is on, the PIN-authenticated page API gains /api/dev/*:
+# log tail, launch/stop of an installed app, and a shell as the manager user in the app's folder. This is
+# NOT the ADB protocol: ATL has no adbd and no Android system to attach one to, and an app jail cannot be
+# entered from the manager. The CLI client is atldev.py next to this file. Nothing here listens anywhere
+# new: same port 8792, same PIN session, and every endpoint refuses while the switch is off.
+DEV_LOG_FILES = ("app.log", "nr.log", "shim.log", "vdec.log", "runs.log")
+
+
+def dev_enabled():
+    return read_general().get("devmode") == "on"
+
+
+def dev_log(appid, name, tail=200):
+    if not appid.startswith(PREFIX) or "/" in appid or name not in DEV_LOG_FILES:
+        return False, "unknown app or log"
+    p = os.path.join(APPS, appid, "run", name)
+    try:
+        lines = open(p, errors="replace").read().splitlines()
+    except OSError as e:
+        return False, "cannot read %s: %s" % (name, e)
+    return True, "\n".join(lines[-max(1, min(int(tail or 200), 2000)):]) + "\n"
+
+
+def dev_launch(appid, params=None):
+    if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
+        return False, "unknown app"
+    r = lunapub("luna://com.webos.applicationManager/launch", {"id": appid, "params": params or {}}, wait_ms=5000)
+    return bool(r and r.get("returnValue")), json.dumps(r)[:500]
+
+
+def dev_stop(appid):
+    if not appid.startswith(PREFIX) or "/" in appid:
+        return False, "unknown app"
+    r = lunapub("luna://com.webos.applicationManager/closeByAppId", {"id": appid}, wait_ms=5000)
+    return bool(r and r.get("returnValue")), json.dumps(r)[:500]
+
+
+def dev_shell(appid, cmd):
+    """one shell command as the manager user, cwd = the app folder (or the manager folder for id="").
+    Developer mode + PIN session only; output capped, 20 s timeout."""
+    if appid and (not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid))):
+        return False, "unknown app"
+    if not cmd or len(cmd) > 2000:
+        return False, "empty or too long command"
+    cwd = os.path.join(APPS, appid) if appid else D
+    try:
+        p = subprocess.run(["/bin/sh", "-c", cmd], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           timeout=20, universal_newlines=True, errors="replace")
+        return p.returncode == 0, (p.stdout or "")[-65536:] + "\n[exit %d]" % p.returncode
+    except subprocess.TimeoutExpired as e:
+        return False, ((e.stdout or "")[-65536:] if isinstance(e.stdout, str) else "") + "\n[timeout 20s]"
+    except OSError as e:
+        return False, "cannot run: %s" % e
+
+
 def app_version(appid):
     try:
         return json.load(open(os.path.join(APPS, appid, "appinfo.json"))).get("version")
@@ -347,7 +465,7 @@ GENERAL = os.path.join(RUN, "general.conf")
 # towards it), before webOS restarts the TV. On by default, at 10 MB (the runtime's own level is 20 MB): low enough
 # that an app with a burst of memory (4K video) keeps running, still a margin before the TV restarts.
 MEMGUARD_MB = 10
-GENERAL_DEFAULTS = {"memguard": "on"}
+GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off"}
 
 
 def read_general():
@@ -356,6 +474,8 @@ def read_general():
         for line in open(GENERAL):
             if line.startswith("MEMGUARD="):
                 g["memguard"] = "on" if line.strip().endswith("=1") else "off"
+            if line.startswith("DEVMODE="):
+                g["devmode"] = "on" if line.strip().endswith("=1") else "off"
     except OSError:
         pass
     return g
@@ -369,7 +489,9 @@ def _general_text(g):
             "# the new A/V pipeline (Mode B) for every app; an app set to Old has ENV_ATL_AV_MODE=A of its own\n"
             "ENV_ATL_AV_MODE=B\n"
             "# memory guard: close an app below this many MB free on the TV (0 = never)\n"
-            "ENV_ATL_LOWMEM_EXIT_MB=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0))
+            "ENV_ATL_LOWMEM_EXIT_MB=%d\n"
+            "# developer mode (page /api/dev/*, atldev.py; not ADB): off unless the General switch is on\n"
+            "DEVMODE=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0))
 
 
 def write_general(g):
@@ -387,10 +509,12 @@ def write_general(g):
         return False
 
 
-def set_general(memguard=None):
+def set_general(memguard=None, devmode=None):
     g = read_general()
     if memguard in ("on", "off"):
         g["memguard"] = memguard
+    if devmode in ("on", "off"):
+        g["devmode"] = devmode
     if not write_general(g):
         return False, "cannot save the general settings"
     return True, "saved: applies the next time each app starts"
@@ -2523,15 +2647,43 @@ RESAPK=
 if grep -qx 'DENSITY_SPLIT=1' "$D/apk.conf"; then
     RESAPK="$D/density.apk"
 fi
+# external-player bridge: the runtime writes a peer launch request (key=value lines: package, class,
+# action, data, type, extras) to $R/launch.req (ATL_LAUNCH_REQ); the watcher below hands the intent to
+# the peer app through /tmp/atlnr (shared, sticky) and starts it with Luna. A request left for this app
+# by a peer becomes ATL_START_INTENT for this start. Discovery data: $M/run/installed-apps.json.
+rm -f "$R/launch.req"
+STARTENV=
+if [ -f "/tmp/atlnr/launch-$ID.intent" ]; then
+	mv -f "/tmp/atlnr/launch-$ID.intent" "$R/start-intent" 2>/dev/null && STARTENV="ATL_START_INTENT=$R/start-intent"
+	o "start intent from a peer app: $(head -c 200 "$R/start-intent" 2>/dev/null | tr '\n' ' ')"
+fi
 GT0=$(up)
 env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
+	ATL_LAUNCH_REQ="$R/launch.req" ATL_INSTALLED_REGISTRY="$M/run/installed-apps.json" ATL_PEER_APPS="$M/run/peer-apps.txt" $STARTENV \
 	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
 	sh "$M/rt/AppRun" "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL (kernel $(uname -r))"
+( SELF=$(sed -n 's/^PKG=//p' "$D/apk.conf" | head -1); PRE=${ID%"$SELF"}
+  while kill -0 $ATL 2>/dev/null; do
+	if [ -f "$R/launch.req" ]; then
+		mv -f "$R/launch.req" "$R/launch.done" 2>/dev/null
+		PKG=$(sed -n 's/^package=//p' "$R/launch.done" | head -1)
+		case "$PKG" in *[!A-Za-z0-9_.]*|"") o "launch request refused (bad package: $PKG)" ;;
+		*)
+			mkdir -p /tmp/atlnr 2>/dev/null
+			cp -f "$R/launch.done" "/tmp/atlnr/launch-$PRE$PKG.intent" 2>/dev/null
+			o "launching peer app $PRE$PKG (external player bridge)"
+			for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$PRE$PKG\"}" >/dev/null 2>&1 && break; done
+			;;
+		esac
+	fi
+	sleep 1
+  done ) < /dev/null > /dev/null 2>&1 &
+WATCH=$!
 # extra logging: where the app stands 20 s after its start (AppRun execs the loader, so $ATL is the app). An app that
 # never writes to app.log and never shows a window (webOS 3.9, issue 19) is then caught in the act: its state, the
 # kernel call each thread waits in (first number of syscall), sandbox flags, and what app.log holds by then.
@@ -2556,7 +2708,7 @@ done; }
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
 vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
-stop() { o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; exit 0; }
+stop() { kill $WATCH 2>/dev/null; o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; exit 0; }
 trap 'stop TERM' TERM
 trap 'stop INT' INT
 trap 'stop HUP' HUP
@@ -2575,7 +2727,7 @@ else
 	o "ATL exited rc=$RC"
 	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"rc\": $RC}"
 fi
-kill $TRIM 2>/dev/null
+kill $TRIM 2>/dev/null; kill $WATCH 2>/dev/null
 vstop
 # ATL closed the app itself because the TV was about to run out of memory (ATLMemoryGuard): webOS would have restarted
 # the whole TV. Say so, the app just disappeared otherwise
@@ -3621,9 +3773,13 @@ function tog(id){open_[id]=!open_[id];const e=document.getElementById('a_'+id.re
 const CHEV='<svg width=18 height=18 viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill=none stroke="#e8eaf0" stroke-width=2.4 stroke-linecap=round stroke-linejoin=round></path></svg>';
 $('genchev').innerHTML=CHEV;let lastGen='';
 function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'" data-v='+v+' onclick="gset(this)">'+t+'</button>';
+ const d=(v,t)=>'<button class="'+((g.devmode||'off')==v?'sel':'')+'" data-v='+v+' onclick="dset(this)">'+t+'</button>';
  return '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
- '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'}
+ '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'+
+ '<div class=row2><span class=lbl>Developer mode</span><span class=seg>'+d('off','Off')+d('on','On')+'</span></div>'+
+ '<div class=hint>Off (the default). On: this page\'s PIN session gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'}
 async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+async function dset(e){const j=await api('/api/general',JSON.stringify({devmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
  '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; '+a.mb+' MB</div></div>'+
@@ -3642,7 +3798,7 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
  '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
  (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
- '<div class=btns><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
+ '<div class=btns><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
  '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){return}
  if(s.auth===false){location.reload();return}
@@ -3704,11 +3860,26 @@ class H(http.server.BaseHTTPRequestHandler):
             if u.path == "/api/state":
                 return self.send(200, json.dumps({"auth": False}), "application/json")
             return self.send(200, LOGIN % (CSS, ""))
+        if u.path == "/api/dev/log":
+            if not dev_enabled():
+                return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+            q = urllib.parse.parse_qs(u.query)
+            ok, msg = dev_log(q.get("id", [""])[0], q.get("file", ["app.log"])[0], q.get("tail", ["200"])[0])
+            return self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
         if u.path == "/icon":
             i = urllib.parse.parse_qs(u.query).get("id", [""])[0]
             if i.startswith(PREFIX) and "/" not in i:
                 return self.file(os.path.join(APPS, i, "icon.png"))
             return self.send(404, "", "text/plain")
+        if u.path == "/api/crashlog":
+            appid = urllib.parse.parse_qs(u.query).get("id", [""])[0]
+            if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
+                return self.send(404, "no such app", "text/plain")
+            title = next((a["title"] for a in installed() if a["id"] == appid), appid)
+            text = report.crash_log(title, appid, os.path.join(APPS, appid, "run"))
+            name = "crashlog-%s.txt" % report.safe_name(title)
+            return self.send(200, text, "text/plain; charset=utf-8",
+                             {"Content-Disposition": 'attachment; filename="%s"' % name})
         if u.path in ("/api/report", "/api/summary"):
             try:
                 z, summary, name = problem_report(urllib.parse.parse_qs(u.query).get("id", [""])[0])
@@ -3722,6 +3893,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 st = open(STATUS).read()
             except OSError:
                 st = ""
+            write_installed_registry()
             lines = st.strip().splitlines()
             return self.send(200, json.dumps({"apps": installed(), "busy": busy["what"],
                                               "status": "\n".join(reversed(lines)),
@@ -3785,7 +3957,8 @@ class H(http.server.BaseHTTPRequestHandler):
             elif path.path == "/api/storage/move":
                 ok, msg = work(storage_move, str(body.get("id", "")), str(body.get("to", "")))
             elif path.path == "/api/general":
-                ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None)
+                ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None,
+                                  body.get("devmode") if body.get("devmode") in ("on", "off") else None)
             elif path.path == "/api/settings" and "startup" in body:
                 ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
@@ -3794,6 +3967,15 @@ class H(http.server.BaseHTTPRequestHandler):
                                        body.get("hw") if isinstance(body.get("hw"), bool) else None,
                                        body.get("skia") if isinstance(body.get("skia"), bool) or body.get("skia") in ("off", "on", "gpu") else None,
                                        body.get("av") if body.get("av") in ("old", "new") else None, buffers=body.get("buffers"))
+            elif path.path in ("/api/dev/launch", "/api/dev/stop", "/api/dev/shell"):
+                if not dev_enabled():
+                    return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+                if path.path == "/api/dev/launch":
+                    ok, msg = dev_launch(str(body.get("id", "")))
+                elif path.path == "/api/dev/stop":
+                    ok, msg = dev_stop(str(body.get("id", "")))
+                else:
+                    ok, msg = dev_shell(str(body.get("id", "")), str(body.get("cmd", "")))
             else:
                 return self.send(404, json.dumps({"ok": False, "msg": "?"}), "application/json")
         self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
@@ -3893,6 +4075,7 @@ def main():
                 log("manager folder is gone (uninstalled) — stopping")
                 os._exit(0)
     threading.Thread(target=_watch_self, daemon=True).start()
+    write_installed_registry()  # external-player discovery for the apps
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
