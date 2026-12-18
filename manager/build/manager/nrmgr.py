@@ -25,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import zlib
 import threading
 import tempfile
 import time
@@ -405,35 +406,37 @@ def dev_shell(appid, cmd):
 CACHE_DIRS = (os.path.join("run", "home", ".cache"), os.path.join("run", "data", "app.apk_"))
 
 
-def dev_backup(appid, include_cache=True):
+def dev_backup(appid, include_cache=False, include_apk=False):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return None, "unknown app"
     base = os.path.join(APPS, appid)
-    # Helium pattern: respect android:allowBackup. If the app forbids backup, private data
-    # (run/home, run/data) is not captured and is marked app-forbidden in the manifest; the APK
-    # and manager config, which the manager legitimately owns, are still archived.
+    # Owner-directed backup of his own data: android:allowBackup is recorded in the manifest
+    # for information only and does not block capture (Helium greys those apps out; here the
+    # owner explicitly wants his data regardless). Data only by default; APK only with apk=1.
     allow_backup = True
     try:
         allow_backup = apkinfo.intent_info(os.path.join(base, "app.apk")).get("allow_backup", True)
     except Exception:
         pass
     entries, excluded = [], []
-    if not allow_backup:
-        excluded.append({"path": "run/home", "reason": "app-forbidden: android:allowBackup=false"})
-        excluded.append({"path": "run/data", "reason": "app-forbidden: android:allowBackup=false"})
     for root, dirs, files in os.walk(base):
         rel_root = os.path.relpath(root, base)
-        if not allow_backup and (rel_root.startswith(os.path.join("run", "home"))
-                                 or rel_root.startswith(os.path.join("run", "data"))):
-            dirs[:] = []
-            continue
         if not include_cache and any(rel_root == c or rel_root.startswith(c + os.sep) for c in CACHE_DIRS):
             excluded.append({"path": rel_root, "reason": "cache excluded by flag"})
+            dirs[:] = []
+            continue
+        if rel_root == "bin" or rel_root.startswith("bin" + os.sep):
             dirs[:] = []
             continue
         for fn in files:
             full = os.path.join(root, fn)
             rel = os.path.relpath(full, base)
+            if rel in ("appinfo.json", "icon.png"):
+                continue
+            if rel == "app.apk" and not include_apk:
+                continue
+            if not (rel.startswith("run" + os.sep) or rel == "app.apk"):
+                continue
             if os.path.islink(full):
                 excluded.append({"path": rel, "reason": "symlink -> %s" % os.readlink(full)})
                 continue
@@ -445,7 +448,7 @@ def dev_backup(appid, include_cache=True):
                 continue
             entries.append(rel)
     manifest = {"package": appid[len(PREFIX):], "appid": appid, "date": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "full": True, "allow_backup": allow_backup, "include_cache": bool(include_cache), "files": {}, "excluded": excluded}
+                "full": True, "data_only": not include_apk, "allow_backup": allow_backup, "include_cache": bool(include_cache), "files": {}, "excluded": excluded}
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w:gz") as tar:
         for rel in sorted(entries):
@@ -512,6 +515,102 @@ def dev_restore(appid, data):
     write_installed_registry()
     return True, "restored %d data/config files from full backup of %s (%d excluded at backup time)" % (
         n, manifest.get("date", "?"), len(manifest.get("excluded", [])))
+
+# ---------------------------------------------------------------- Android Backup (.ab) import/export
+# Unencrypted .ab: header lines (ANDROID BACKUP / version / compressed / encryption) + zlib tar
+# with apps/<package>/... paths. Encrypted .ab (AES+password) is refused clearly -- password
+# decryption is not built. Export writes the same unencrypted format (Helium/adb-style tools can
+# read it; keystore-bound secrets may not be usable after restore anywhere).
+AB_MAP = {"db": "databases", "shared_prefs": "shared_prefs", "files": "files", "cache": "cache",
+          "no_backup": "no_backup", "r": "r", "sp": "shared_prefs", "f": "files", "c": "cache"}
+
+
+def parse_ab(data):
+    lines = data.split(b"\n", 4)
+    if len(lines) < 5 or lines[0].strip() != b"ANDROID BACKUP":
+        return None, "not an Android Backup (.ab) file"
+    compressed, encryption = lines[2].strip(), lines[3].strip()
+    if encryption != b"none":
+        return None, "encrypted .ab (%s): password decryption is not built; export unencrypted from Helium/adb" % encryption.decode(errors="replace")
+    payload = lines[4]
+    if compressed == b"1":
+        try:
+            payload = zlib.decompress(payload)
+        except zlib.error as e:
+            return None, "corrupt .ab payload: %s" % e
+    try:
+        tar = tarfile.open(fileobj=io.BytesIO(payload), mode="r:")
+    except Exception as e:
+        return None, "corrupt .ab tar: %s" % e
+    pkgs = {}
+    for m in tar.getmembers():
+        parts = m.name.split("/")
+        if len(parts) >= 3 and parts[0] == "apps" and m.isfile():
+            pkgs.setdefault(parts[1], []).append(m)
+    if not pkgs:
+        return None, "no apps/<package> data in .ab"
+    return (tar, pkgs), ""
+
+
+def dev_restore_ab(data):
+    parsed, err = parse_ab(data)
+    if parsed is None:
+        return False, err
+    tar, pkgs = parsed
+    done, missing = [], []
+    for pkg, members in sorted(pkgs.items()):
+        appid = PREFIX + pkg
+        base = os.path.join(APPS, appid)
+        if not os.path.isdir(base):
+            missing.append(pkg)
+            continue
+        try:
+            dev_stop(appid)
+        except Exception:
+            pass
+        n = 0
+        for m in members:
+            parts = m.name.split("/")
+            if ".." in parts or len(parts) < 4:
+                continue
+            sub = AB_MAP.get(parts[2], parts[2])
+            dest = os.path.join(base, "run", "home", sub, *parts[3:])
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(tar.extractfile(m).read())
+            n += 1
+        done.append("%s: %d files" % (pkg, n))
+    if not done:
+        return False, "no matching installed app for: %s -- install the app first, then restore" % ", ".join(missing)
+    msg = "restored " + "; ".join(done)
+    if missing:
+        msg += "; not installed, skipped: " + ", ".join(missing)
+    return True, msg
+
+
+def dev_backup_ab(appid):
+    if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
+        return None, "unknown app"
+    pkg = appid[len(PREFIX):]
+    base = os.path.join(APPS, appid, "run", "home")
+    rev = {"databases": "db", "shared_prefs": "shared_prefs", "files": "files", "cache": "cache"}
+    buf = io.BytesIO()
+    n = 0
+    with tarfile.open(fileobj=buf, mode="w") as tar:
+        for sub in ("databases", "shared_prefs", "files", "no_backup"):
+            for root, dirs, files in os.walk(os.path.join(base, sub)):
+                for fn in files:
+                    full = os.path.join(root, fn)
+                    if os.path.islink(full):
+                        continue
+                    try:
+                        tar.add(full, arcname="apps/%s/%s/%s" % (pkg, rev.get(sub, sub),
+                                  os.path.relpath(full, os.path.join(base, sub))))
+                        n += 1
+                    except OSError:
+                        pass
+    return b"ANDROID BACKUP\n5\n1\nnone\n" + zlib.compress(buf.getvalue()), "ab backup: %d files" % n
+
 
 def app_version(appid):
     try:
@@ -3989,12 +4088,21 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
             q = urllib.parse.parse_qs(u.query)
             appid = q.get("id", [""])[0]
-            data, msg = dev_backup(appid, q.get("cache", ["1"])[0] != "0")
+            data, msg = dev_backup(appid, q.get("cache", ["0"])[0] == "1", q.get("apk", ["0"])[0] == "1")
             if data is None:
                 return self.send(404, json.dumps({"ok": False, "msg": msg}), "application/json")
             name = "backup-%s.tar.gz" % appid[len(PREFIX):]
             return self.send(200, data, "application/gzip",
                              {"Content-Disposition": 'attachment; filename="%s"' % name})
+        if u.path == "/api/dev/backup-ab":
+            if not dev_enabled():
+                return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+            appid = urllib.parse.parse_qs(u.query).get("id", [""])[0]
+            data, msg = dev_backup_ab(appid)
+            if data is None:
+                return self.send(404, json.dumps({"ok": False, "msg": msg}), "application/json")
+            return self.send(200, data, "application/octet-stream",
+                             {"Content-Disposition": 'attachment; filename="backup-%s.ab"' % appid[len(PREFIX):]})
         if u.path == "/icon":
             i = urllib.parse.parse_qs(u.query).get("id", [""])[0]
             if i.startswith(PREFIX) and "/" not in i:
@@ -4045,6 +4153,13 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, LOGIN % (CSS, "<p class='msg err'>Wrong PIN</p>"))
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
+        if path.path == "/api/dev/restore-ab":
+            if not dev_enabled():
+                return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+            if n <= 0 or n > MAX_APK:
+                return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
+            ok, msg = dev_restore_ab(self.rfile.read(n))
+            return self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
         if path.path == "/api/dev/restore":
             if not dev_enabled():
                 return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
