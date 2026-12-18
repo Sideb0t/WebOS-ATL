@@ -35,8 +35,26 @@ a "Starting <app>" splash; all apps share the runtime.
 
 `bundleapk.py` merges `.apks` (SAI / bundletool), `.xapk` (APKPure) and `.apkm` into one APK before the install: the
 base APK plus the `armeabi-v7a` split's `lib/*.so` and `assets/` (`.so` stored uncompressed and 4096-aligned).
-Density and language splits are not merged (the base defaults are used). 64-bit-only bundles and `.aab` are refused
+The manager installs one matching density split as `density.apk` alongside `app.apk`. ATL loads both resource
+tables directly. The TV prefers xhdpi (320 dpi), then the nearest available density. Reinstall existing bundles
+to add the split. Language splits still use base defaults. 64-bit-only bundles and `.aab` are refused
 with a message. The merged APK is unsigned (ATL does not check signatures).
+
+## Local app privacy
+
+The manager creates the PIN and lockout files with mode 0600. On manager startup it updates recognized,
+writable legacy launchers. Rebuild older apps whose launchers cannot be updated. On the next app start,
+the app UID creates `run/private` with mode 0700 and moves Android data and home files inside it.
+The WebView profile is also 0700. If migration fails, retain the original files and check ownership before retrying.
+
+Some firmware resets permissions under `/media/developer` to 0777 during developer-mode startup.
+ATL restores 0700 on app-owned private directories when that app next launches and publishes a new
+0600 PIN when the manager starts. Data may be exposed between boot and launch. Restoring modes cannot
+undo prior access or verify the integrity of stored files.
+
+This limits direct file access by other app users. Shared code, ART caches, logs and writable parent
+directories remain outside that protection. A developer app able to replace the launcher or shared runtime
+could still compromise the app. Treat installed apps as trusted, even after migration.
 
 ## USB storage
 
@@ -44,7 +62,7 @@ A FAT32, exFAT or NTFS stick that webOS mounts itself (`/tmp/usb/<dev>/<part>`, 
 hold an app's `app.apk` and its ART cache. LG's signed `build/jail_app.conf` + `.sig` (downloaded from
 developer.lge.com, never edited) make the app jail mount the stick; every app carries the pair. The move copies,
 verifies, switches and only then deletes the old copy, and leaves symlinks, so the app's paths don't change.
-`run/home`, `run/data` and the runtime stay internal (they need symlinks and FIFOs these filesystems can't hold). A
+`run/private` and the runtime stay internal (they need symlinks and FIFOs these filesystems can't hold). A
 reinstall or manager update moves the app home first; `run.sh` refuses to start on a missing drive.
 
 ## Build
@@ -93,3 +111,19 @@ the uninstall-cleanup helper `io.github.sarahahzub.webosatl.clean` and the apps 
 The manager has to stay open while it installs (webOS stops developer apps that are not in front); no closing of
 LG's preloaded apps for memory; no boot hook; the runtime is unpacked (no squashfs mount); an app that goes Home is
 closed after 3 s (`XDGSHIM_HOME_CLOSE`), because nothing tells it to pause.
+
+## External players, developer mode, crash log (Sideb0t fork, 2026-12-18)
+
+- **External player:** the manager writes `run/peer-apps.txt` (`ATL_PEER_APPS`, runtime patch zz95123)
+  and `run/installed-apps.json` (package, webOS id, exported activities, intent filters, `<queries>`,
+  parsed by `apkinfo.intent_info`), so `queryIntentActivities(ACTION_VIEW, video/*)` and
+  `getPackageInfo()` see peer apps. Each app's launcher exports `ATL_LAUNCH_REQ`; the runtime
+  (patch zz95124) writes the peer intent there with action/data/type/extras, the launcher watcher
+  hands it to the peer app through `/tmp/atlnr/launch-<appid>.intent` and starts it with Luna, and
+  the peer starts with that intent (`ATL_START_INTENT`, patch zz95127). Needs a runtime rebuild for
+  zz95124/zz95127; the manager side alone does not change a shipped runtime.
+- **Developer mode (not ADB):** General settings switch, off by default. On, the PIN session gains
+  `/api/dev/log|launch|stop|shell`; `atldev.py` is the CLI. No adbd exists in ATL; the shell runs as
+  the manager user in the app folder, an app jail cannot be entered.
+- **Crash log:** each app card has a "Crash log" button (`/api/crashlog`): how the last runs ended,
+  likely causes, crash lines and log tails in one redacted text file. "Get report" remains the full zip.

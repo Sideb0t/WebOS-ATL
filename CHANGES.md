@@ -2,6 +2,172 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.239
+
+- **Android apps can see your USB drive.** Apps that offer to save downloads or open media on removable storage now list each USB drive the TV has mounted, next to internal storage. A read-only drive shows as read-only, and a drive plugged in later appears the next time the app looks. ATL mounts nothing and changes no permissions: an app sees only what webOS already lets it read.
+- **The manager leaves apps moved by a rooted USB store alone.** On rooted TVs, an optional root tool can move an app's APK and data to a USB drive. The manager now recognises such apps. It doesn't move, uninstall or repackage them, and it hands a new APK for them to that tool to apply. Nothing changes on TVs without it.
+
+## 0.2.238
+
+- **Native apps that read the device configuration start.** Apps written in native code (Rust apps, for example) ask Android for the device's configuration at start. ATL gave them nothing, so they crashed before drawing. They now get the same locale, screen size, density, orientation and TV settings as other apps.
+- **Taps land where you press in native apps.** These apps read the touch position in a way ATL answered with 0, so every tap hit the top-left corner.
+- **Typing works in native apps:** capital letters, `:` and the other shifted punctuation now come through, so you can type a URL.
+- **Apps that draw only when something changes show their latest frame.** Before, the last frame could be missed (typed text not appearing, for example), and long use could stall such an app's drawing.
+- Native libraries that load a small embedded piece of Java code at start no longer crash.
+
+## 0.2.237
+
+- **Uninstalling ATL WebOS removes its apps on more webOS versions.** On webOS 4.x the cleanup helper stopped a fraction of a second after it started, before the TV's database answered, so no app was removed. On webOS 11.2 the manager's own marker service stopped the same way before it saved its marker, so the cleanup was never set up. Both now stay running until each answer arrives (at most 30 seconds). The manager also no longer logs that the cleanup is set up when every try failed. Tested on webOS 4.4, 4.10, 8.4, 9.2 and 11.2. Opening the manager once updates the helper.
+- **An app that fails while starting stops with its own error.** When an app failed as it was being created, ATL went on and ART then crashed the process, which hid the app's real error. ATL now stops the app at once, and its report shows the actual error.
+
+## 0.2.236
+
+- **No white border over video.** Some apps play video behind a transparent view that fills the whole screen. When that view had the focus, the D-pad outline was drawn around the whole screen, and it showed as a white border over the video. The outline is now hidden when it would go around the whole window, and it comes back as soon as the focus moves to a button or a smaller view.
+
+## 0.2.235
+
+- **Uninstalling ATL WebOS removes all its Android apps.** The cleanup helper stopped after the first app: webOS ended it a few seconds after it started, while it was still checking that the first app was gone. The helper now keeps itself running until it has gone through every app. It also checks with the app list webOS lets it read, so it can tell when an app is gone and remove itself at the end. Before, every check failed, and the helper stayed installed. If a pass stops early, for example because the TV switched off, the helper finishes within the hour. Opening the manager once updates the helper.
+
+## 0.2.234
+
+- **Up and Down work on screens with rows of cards.** Many TV apps move between their rows themselves when you press Up or Down. When the row they picked couldn't take the focus yet, the key did nothing, so Up or Down seemed broken on those screens. The focus now goes to the next row in that direction instead, and a row that is only partly on screen scrolls into view.
+
+## 0.2.233
+
+- **The uninstall cleanup keeps its app list up to date.** Since 0.2.232 the helper saved its list the first time, but every later save failed, because webOS's database replaces an entry only when it is told the entry's current revision. The helper now reads that revision first, so the list follows every app you add or remove.
+
+## 0.2.232
+
+- **The manager stays open on Mali TVs.** At every start, the manager tested the GPU, and on TVs whose GPU driver needs a window to draw (Mali), that test opened a small window of its own. When the test window closed while the manager's window was up, webOS closed the manager within a second, often several times in a row. The manager no longer opens a test window. On those TVs, **Screen on GPU** now shows the result of the GPU check that each Android app runs when it starts.
+- **The uninstall cleanup saves its app list again.** The cleanup helper's database entry had an ID longer than webOS's database allows, so it never saved which apps to remove, on any TV. It only knew them from the apps folder. Opening the manager once updates the helper.
+
+## 0.2.231
+
+- **Each Android app keeps its data private.** At its next start, an app moves its data and home folder into its own `run/private` folder, which only that app can open, and its WebView's cookies and storage get the same protection. webOS opens all developer storage to every developer app each time the TV starts, so each app closes its folder again when it starts. Between a TV restart and the app's next start, its data is not protected, and other developer apps can still change ATL WebOS's own program files: only install apps you trust.
+- **The manager's PIN can only be read by the manager.** Before, other apps on the TV could read the current PIN.
+- The manager updates older apps' launchers as soon as it starts. If an app's data can't be moved, the app doesn't start, and its files stay where they were.
+
+## 0.2.230
+
+- The TV screen's header is larger, so the logo, name and subtitle line up with the status lights on the right, and the version shows as a chip next to the name.
+
+## 0.2.229
+
+- **Drawing has two choices: Standard and Skia.** Skia draws on the GPU when it can and on the CPU when it can't, so the separate Skia (CPU) choice is gone. Apps set to it draw as Skia from their next start. Choosing Skia again retries the GPU after it failed.
+- **Get report** and **Copy summary** sit side by side on an app's card, like Reinstall and Uninstall.
+- The manager page is shorter: the explanations under Startup and CPU buffers moved to the README's new **Per-app settings** section, and the PIN page only says the connection is not encrypted.
+
+## 0.2.228
+
+- **No red and blue frames over apps.** ATL told apps that Android's "Show layout bounds" developer option was on. Compose apps made for Android 11 and newer then drew a frame around every element on screen. Views now report it off, as on a normal Android device.
+
+## 0.2.227
+
+- **Bundles keep their screen-density resources.** A `.apks`, `.xapk` or `.apkm` upload now installs its density split (xhdpi for the TV, or the nearest one) next to the app, and ATL loads both. Apps whose images are only in that split no longer stop with a missing-resource error. Reinstall keeps the split. Apps already installed from a bundle get it when you upload the bundle again.
+- **System properties agree with each other.** Native code that lists the TV's Android properties, or reads them through a property handle, now gets the same values as a direct read. Before, it saw no properties at all, and an app with a device-fingerprinting library crashed a few seconds after start.
+
+## 0.2.226
+
+- The manager's PIN limit holds when several PIN attempts arrive at once: checking the lock, comparing the PIN and counting a wrong one are one step, so no more than 5 wrong PINs are tried before PIN entry locks for 10 minutes. A counter file that can't be read locks PIN entry, and if the count can't be saved, the limit still holds until the manager closes.
+
+## 0.2.225
+
+- Includes the GPU, memory, package and startup changes from 0.2.224. Focus mode is the default. An unhandled Red button switches to Cursor and Red returns to Focus.
+- Follow a key release when a button loses focus. Clear pressed state when focus changes. Report touch mode to the active view tree on click and leave it on a navigation key.
+- Forward unhandled transport keys to an active media session. Send keyboard requests directly to the input bridge. Guard hover exit before the first touch.
+- Use Drawing → Skia GPU to retry a GPU fallback. Leave Startup on Normal for smaller caches. Optimize uses more storage and may increase RAM use.
+
+## 0.2.224
+
+- Arrows default to Focus. Use Movement → Cursor for apps that need a mouse. In Focus mode the app gets Red and Channel/Page keys first. If ignored, Red switches to Cursor and Channel/Page scroll. Red returns to Focus. Real pointer movement can take over sooner.
+- Shared key timing and repeat counts, paced held arrows, fewer duplicate focus moves and OK clicks, long-click handling, mouse hover and two-axis scroll. Back supports registered activity callbacks. Input traces and GPU diagnostics are under Extra logging.
+- Skia GPU stays the default. Selecting it again retries a previous GPU fallback. TVs without a usable driver retain software drawing. Removed startup GPU diagnostic flushes and reduced memory polling work.
+- Startup → Optimize recompiles compatible internal apps with their startup profile. Close the app first and wait for the manager to finish preparing it. This may increase memory and storage use. Normal restores regular compilation. CPU buffers → Low RAM trades software scrolling speed for memory.
+- Smaller package through compression and sharing identical files.
+
+## 0.2.222
+
+- **The new A/V pipeline is the default for every app.** An app's sound now goes into the TV's video pipeline with
+  the picture, on one clock (Mode B), unless the app is set to Old on its card. Apps already set to Old or New keep
+  their choice.
+- **General settings on the manager page**, a section above the installed apps, closed until you open it with the
+  arrow on its right. It has the **memory guard**: when on, an app closes itself when the TV is about to run out of
+  memory (under 10 MB free, or falling fast towards it), before webOS restarts the TV. It is **on by default, at
+  10 MB** instead of the 20 MB before, so an app that needs a burst of memory (4K video in mpvex or VLC) has more room;
+  turn it off to never close apps for memory (webOS may then restart the TV). The settings apply to every app the next time it starts; installed apps' launchers
+  are updated in place when the manager opens.
+
+## 0.2.221
+
+- **Video in a Compose app's player shows with Skia drawing.** Compose draws a view it embeds (a player's TextureView
+  or SurfaceView) into its own layer, a recording, where the view's widget that cuts the hole for the TV's video plane
+  cannot go. The hole was never cut and the app's background covered the video: sound, no picture (Flow). The
+  player is now marked in the recording; while its hardware video plays, the window's drawing clears its area there,
+  below anything drawn above it (controls), and keeps the window's alpha.
+
+## 0.2.220
+
+- Uninstall cleanup: the helper's seven days for USB data count from the first pass that could list the installed
+  apps.
+
+## 0.2.219
+
+- **Uninstall cleanup: a pass that could not list the installed apps is not the last one.** When neither the apps
+  folder nor webOS's app list can be read, the helper stays and tries again, so an app the saved list missed is still
+  found later.
+
+## 0.2.218
+
+- **Uninstall cleanup finds the manager's apps itself.** Besides the list the manager saved, the helper reads
+  webOS's own app list and the apps folder at each pass, so an app installed just before the manager was uninstalled
+  is removed too, even if the manager had no time to save its list. The README says where the manager's files on a
+  USB drive are, for the case that they stay after the helper's week of trying.
+
+## 0.2.217
+
+- **Uninstall cleanup: a USB drive that cannot be read counts as not done.** Before, a drive the helper could not list
+  looked the same as no drive, so the helper could stop while that drive still held the manager's folders; now it tries
+  again. After seven days it stops trying for USB data in any case (files on a drive harm nothing once the apps are
+  gone); an app that is still installed is never given up.
+- **The manager saves its app list for the cleanup helper again when that fails**, up to five times, and at its next
+  start, so an app installed just before an uninstall is not left out.
+
+## 0.2.216
+
+- **Uninstall cleanup: errors count as "not done yet".** An app counts as removed only when webOS confirms it (its
+  folder is gone from a readable list, or webOS answers that it does not know the app); a failed lookup keeps it on
+  the list. A failed read of the helper's own state no longer removes the helper, and its state is replaced in place,
+  so a failed write keeps the previous one. On a USB drive, an error reading or deleting one of the manager's folders
+  keeps the drive marker for the next try, and only a drive that stays unplugged is given up after seven days.
+
+## 0.2.215
+
+- **Uninstall cleanup, safer in the cases a review found.**
+  - The USB drive's marker is deleted last, and only once the manager's folders on it are gone, so a later try still
+    finds a drive whose deletion failed halfway.
+  - The cleanup helper learns about USB data as soon as a drive is set up for ATL or an app moves to it (before, only
+    at the next install or removal).
+  - A retry does nothing unless webOS clearly says the manager is gone: a failed lookup no longer counts as an
+    uninstalled manager.
+  - An app that could not be removed is tried again every hour until it is gone; the helper no longer gives up on it
+    after seven days. (Installing the manager again also brings such an app back under it.) Only USB data on a drive
+    that stays unplugged is given up after seven days.
+
+## 0.2.214
+
+- **No Google Play stand-in for licence checks.** ATL told every app it had been installed from Google Play and
+  answered the Play licensing service itself, so apps whose licence check trusts the installer started as if Play
+  had verified them. Apps now see no installer, as for an app installed with adb, and the licensing service is not
+  there, as on a device without Google Play. Apps that require a Play licence show their own message instead.
+- **Uninstall cleanup that finishes the job.** When the manager is uninstalled, the helper now closes each app before
+  removing it, checks that it is gone and tries three times. It also deletes what the manager put on a USB drive
+  (each app's folder, the runtime copy and the drive marker; files of your own stay). It removes itself only when
+  nothing is left: otherwise, for example while the USB drive is not plugged in, it tries again every hour for up to
+  seven days.
+- **A shorter-lived PIN and login for the manager page.** The page is plain HTTP on your home network, so the PIN is
+  new at every start of ATL WebOS and a login lasts only until it closes (it was kept for a year). The PIN page says
+  the connection is not encrypted.
+
 ## 0.2.213
 
 Everything since 0.2.183, in one update (0.2.184 to 0.2.212 below were test builds):

@@ -106,6 +106,7 @@ struct Gtk {
 	void *(*memory_texture_new)(int w, int h, int format, void *bytes, gsize stride) = nullptr;
 	void *(*bytes_new_with_free_func)(const void *data, gsize size, void (*free_func)(gpointer), gpointer user) = nullptr;
 	void (*bytes_unref)(void *bytes) = nullptr;
+	void *(*object_get_data)(void *obj, const char *key) = nullptr;
 	void *(*object_ref)(void *obj) = nullptr;
 	void (*object_unref)(void *obj) = nullptr;
 	void (*texture_download)(void *texture, unsigned char *data, gsize stride) = nullptr;
@@ -125,6 +126,7 @@ void gtk_load()
 	SYM(memory_texture_new, "gdk_memory_texture_new");
 	SYM(bytes_new_with_free_func, "g_bytes_new_with_free_func");
 	SYM(bytes_unref, "g_bytes_unref");
+	SYM(object_get_data, "g_object_get_data");
 	SYM(object_ref, "g_object_ref");
 	SYM(object_unref, "g_object_unref");
 	SYM(texture_download, "gdk_texture_download");
@@ -195,6 +197,14 @@ sk_sp<SkImage> image_for_texture(void *texture)
 	}
 	int w = gtk.texture_get_width(texture), h = gtk.texture_get_height(texture);
 	sk_sp<SkImage> shared = shared_image(texture, w, h);
+	/* A swapped EGL frame is never reused as another frame. Retaining
+	 * its texture can pin every buffer in the producer's three-buffer
+	 * pool. A shared 1080p readback also pins ~8 MB outside the byte limit. */
+	bool transient = gtk.object_get_data && gtk.object_get_data(texture, "atl-egl-frame");
+	if (shared && transient) {
+		pthread_mutex_unlock(&g_image_lock);
+		return shared;
+	}
 	if (shared) {
 		/* the texture's own bytes: nothing is counted against the cache, which keeps a bounded number of them */
 		gtk.object_ref(texture);
@@ -219,6 +229,10 @@ sk_sp<SkImage> image_for_texture(void *texture)
 	gtk.texture_download(texture, (unsigned char *)bm.getPixels(), bm.rowBytes());
 	bm.setImmutable();
 	sk_sp<SkImage> img = bm.asImage();
+	if (transient) {
+		pthread_mutex_unlock(&g_image_lock);
+		return img;
+	}
 	size_t bytes = (size_t)w * h * 4;
 	gtk.object_ref(texture);
 	g_images.push_front({texture, img, bytes});
@@ -1716,6 +1730,50 @@ void n_node_discard(JNIEnv *, jclass, jlong n)
 		N(n)->content.reset();
 }
 
+/* ---- video views in recordings. A view that Compose embeds (AndroidView: a player's TextureView or SurfaceView) is
+ * drawn into its layer's RenderNode, a Skia recording, which cannot hold the view's GTK widget: the widget that cuts the
+ * hole for the hardware video plane never reached the window, and the app's background covered the video. Java marks
+ * such a view in the recording (SkiaCanvas.atlMarkVideo); when the recording is drawn, the mark asks ATL whether the
+ * view's video plays in a hole now and, if so, clears its area there, in the drawing order (what is drawn above it
+ * stays). ATL also hands the window's drawing those holes (atlskia_root_video_holes), so the window keeps its alpha and
+ * GTK clears below it. */
+int (*g_video_hole_fn)(void *view_widget) = nullptr; /* android_view_SurfaceView.c atl_video_view_hole, main thread */
+
+EXPORT void atlskia_set_video_hole_fn(int (*fn)(void *))
+{
+	g_video_hole_fn = fn;
+}
+
+class VideoMark final : public SkDrawable {
+public:
+	VideoMark(void *widget, float w, float h) : widget(widget), w(w), h(h) {}
+
+private:
+	void *widget; /* the view's widget, only compared by ATL (the view may be gone) */
+	float w, h;
+
+	SkRect onGetBounds() override { return SkRect::MakeWH(w, h); }
+
+	void onDraw(SkCanvas *k) override
+	{
+		if (!g_video_hole_fn || !g_video_hole_fn(widget))
+			return;
+		SkPaint p;
+		p.setBlendMode(SkBlendMode::kClear);
+		k->drawRect(SkRect::MakeWH(w, h), p);
+	}
+};
+
+void n_mark_video(JNIEnv *, jclass, jlong p, jfloat w, jfloat h, jlong widget)
+{
+	Ctx *c = C(p);
+	if (!c || !widget || !(w > 0) || !(h > 0) || !cv(c))
+		return;
+	sk_sp<VideoMark> m = sk_make_sp<VideoMark>((void *)(intptr_t)widget, w, h);
+	c->canvas->drawDrawable(m.get());
+	mark_clip(c);
+}
+
 /* draws a node on a canvas: on a view's surface it is drawn now, in a recording it is kept as a live reference */
 void n_draw_node(JNIEnv *, jclass, jlong p, jlong n)
 {
@@ -2248,6 +2306,7 @@ JNINativeMethod METHODS[] = {
     {"nCreate", "()J", (void *)n_create},
     {"nDestroy", "(J)V", (void *)n_destroy},
     {"nRecCreate", "(II)J", (void *)n_rec_create},
+    {"nMarkVideo", "(JFFJ)V", (void *)n_mark_video},
     {"nRecFinish", "(J)J", (void *)n_rec_finish},
     {"nPicRef", "(J)V", (void *)n_pic_ref},
     {"nPicUnref", "(J)V", (void *)n_pic_unref},

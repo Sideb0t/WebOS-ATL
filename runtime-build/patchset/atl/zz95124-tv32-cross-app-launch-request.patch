@@ -1,7 +1,7 @@
 From eeaaefea5f072fe255913fc2e5b70c36bf7c94cd Mon Sep 17 00:00:00 2001
 From: Zub <280742739+sarahahzub@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 00:29:52 +0530
-Subject: [PATCH] explicit intents for another installed app go to the ATL_LAUNCH_REQ request file
+Subject: [PATCH] intents for another installed app go to the ATL_LAUNCH_REQ request file, with data/extras
 
 ---
  src/api-impl/android/app/Activity.java        |  3 +
@@ -44,23 +44,29 @@ new file mode 100644
 index 00000000..88f86138
 --- /dev/null
 +++ b/src/api-impl/android/atl/ATLExternalLaunch.java
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,234 @@
 +package android.atl;
 +
 +import android.content.ComponentName;
 +import android.content.Intent;
 +import android.content.pm.PackageParser;
++import android.net.Uri;
++import android.os.Bundle;
 +import android.util.Slog;
 +import java.io.File;
 +import java.io.FileOutputStream;
 +import java.io.IOException;
 +import java.nio.charset.StandardCharsets;
++import java.nio.file.Files;
++import java.util.List;
 +
 +/* an activity of another installed app runs in that app's own process.
 + * When every app is its own runtime process (webOS no-root: one wrapper app per APK), the
-+ * launcher script names a request file in ATL_LAUNCH_REQ; an explicit intent for a visible
-+ * peer package is written there as "<package>/<class>" and the script starts the peer app.
-+ * Without ATL_LAUNCH_REQ nothing changes. */
++ * launcher script names a request file in ATL_LAUNCH_REQ; an intent for a visible peer package
++ * is written there as key=value lines (package, class, action, data, type, extras as JSON) and
++ * the script starts the peer app, handing it the same lines as ATL_START_INTENT. An implicit
++ * ACTION_VIEW intent (the external-player case) resolves to the first visible peer whose
++ * exported activity filter matches the action. Without ATL_LAUNCH_REQ nothing changes. */
 +public final class ATLExternalLaunch {
 +	private static final String TAG = "ATLExternalLaunch";
 +
@@ -79,19 +85,39 @@ index 00000000..88f86138
 +		} else if (intent.getPackage() != null) {
 +			pkgName = intent.getPackage();
 +		}
-+		if (pkgName == null || pkgName.equals("atl") || pkgName.equals("android")
-+		    || ATLLoadedApp.play_services.contains(pkgName))
-+			return false;
 +		ATLLoadedApp primary = ATLLoadedApp.getPrimaryApplication();
-+		if (primary == null || primary.pkg == null || pkgName.equals(primary.pkg.packageName))
++		if (primary == null || primary.pkg == null)
++			return false;
++		if (pkgName == null) {
++			/* implicit intent: only hand over ACTION_VIEW with data or a type (external player),
++			 * never MAIN/LAUNCHER or the app's own deep links */
++			if (!Intent.ACTION_VIEW.equals(intent.getAction())
++			    || (intent.getData() == null && intent.getType() == null))
++				return false;
++			String[] peer = resolvePeer(intent, primary.pkg.packageName);
++			if (peer == null)
++				return false;
++			pkgName = peer[0];
++			className = peer[1];
++		}
++		if (pkgName.equals("atl") || pkgName.equals("android")
++		    || ATLLoadedApp.play_services.contains(pkgName)
++		    || pkgName.equals(primary.pkg.packageName))
 +			return false;
 +		/* null when not installed or not visible to the caller (Android 11 rules) */
 +		PackageParser.Package pkg = ATLLoadedAppManager.getPackageFromPackageName(pkgName);
 +		if (pkg == null)
 +			return false;
++		StringBuilder sb = new StringBuilder();
++		sb.append("package=").append(pkgName).append('\n');
++		sb.append("class=").append(className == null ? "" : className).append('\n');
++		sb.append("action=").append(intent.getAction() == null ? "" : intent.getAction()).append('\n');
++		sb.append("data=").append(intent.getData() == null ? "" : intent.getData().toString()).append('\n');
++		sb.append("type=").append(intent.getType() == null ? "" : intent.getType()).append('\n');
++		sb.append("extras=").append(extrasJson(intent.getExtras())).append('\n');
 +		File f = new File(req), tmp = new File(req + ".tmp");
 +		try (FileOutputStream out = new FileOutputStream(tmp)) {
-+			out.write((pkgName + "/" + className + "\n").getBytes(StandardCharsets.UTF_8));
++			out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
 +		} catch (IOException e) {
 +			Slog.w(TAG, "cannot write " + tmp + ": " + e);
 +			return false;
@@ -102,6 +128,155 @@ index 00000000..88f86138
 +		}
 +		Slog.i(TAG, "launch request " + pkgName + "/" + className + " for " + intent);
 +		return true;
++	}
++
++	/* first visible peer package with an exported activity matching the intent action */
++	private static String[] resolvePeer(Intent intent, String self) {
++		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
++			if (p.packageName.equals(self) || ATLLoadedApp.play_services.contains(p.packageName))
++				continue;
++			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
++				continue;
++			for (PackageParser.Activity activity : p.activities) {
++				if (!activity.info.exported)
++					continue;
++				for (PackageParser.IntentInfo filter : activity.intents) {
++					if (filter.matchAction(intent.getAction()))
++						return new String[] { p.packageName, activity.className };
++				}
++			}
++		}
++		return null;
++	}
++
++	/* the intent a peer app handed this app (ATL_START_INTENT file), or null */
++	public static Intent startIntent() {
++		String path = System.getenv("ATL_START_INTENT");
++		if (path == null || path.isEmpty())
++			return null;
++		List<String> lines;
++		try {
++			lines = Files.readAllLines(new File(path).toPath(), StandardCharsets.UTF_8);
++		} catch (IOException e) {
++			Slog.w(TAG, "cannot read start intent " + path + ": " + e);
++			return null;
++		}
++		String pkgName = "", className = "", action = "", data = "", type = "", extras = "";
++		for (String line : lines) {
++			int eq = line.indexOf('=');
++			if (eq < 0)
++				continue;
++			String k = line.substring(0, eq), v = line.substring(eq + 1);
++			switch (k) {
++			case "package": pkgName = v; break;
++			case "class": className = v; break;
++			case "action": action = v; break;
++			case "data": data = v; break;
++			case "type": type = v; break;
++			case "extras": extras = v; break;
++			default: break;
++			}
++		}
++		Intent intent = new Intent(action.isEmpty() ? Intent.ACTION_VIEW : action);
++		if (!data.isEmpty() && !type.isEmpty())
++			intent.setDataAndType(Uri.parse(data), type);
++		else if (!data.isEmpty())
++			intent.setData(Uri.parse(data));
++		else if (!type.isEmpty())
++			intent.setType(type);
++		if (!className.isEmpty())
++			intent.setClassName(pkgName, className);
++		parseExtras(extras, intent);
++		Slog.i(TAG, "start intent from peer: " + intent);
++		return intent;
++	}
++
++	/* extras as a flat JSON object; only String/Number/Boolean survive the bridge */
++	private static String extrasJson(Bundle extras) {
++		StringBuilder sb = new StringBuilder("{");
++		boolean first = true;
++		if (extras != null) {
++			for (String key : extras.keySet()) {
++				Object v = extras.get(key);
++				if (!(v instanceof String || v instanceof Number || v instanceof Boolean))
++					continue;
++				if (!first)
++					sb.append(',');
++				first = false;
++				sb.append('"').append(jsonEscape(key)).append("\":");
++				if (v instanceof String)
++					sb.append('"').append(jsonEscape((String) v)).append('"');
++				else
++					sb.append(v.toString());
++			}
++		}
++		return sb.append('}').toString();
++	}
++
++	private static String jsonEscape(String s) {
++		return s.replace("\\", "\\\\").replace("\"", "\\\"")
++			.replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t");
++	}
++
++	/* minimal flat-JSON reader for extrasJson output (string/number/boolean values) */
++	private static void parseExtras(String json, Intent intent) {
++		int i = 0, n = json.length();
++		while (i < n) {
++			int ks = json.indexOf('"', i);
++			if (ks < 0)
++				return;
++			StringBuilder key = new StringBuilder();
++			i = readJsonString(json, ks, key);
++			if (i < 0)
++				return;
++			int colon = json.indexOf(':', i);
++			if (colon < 0)
++				return;
++			i = colon + 1;
++			while (i < n && json.charAt(i) == ' ')
++				i++;
++			if (i >= n)
++				return;
++			if (json.charAt(i) == '"') {
++				StringBuilder val = new StringBuilder();
++				i = readJsonString(json, i, val);
++				if (i < 0)
++					return;
++				intent.putExtra(key.toString(), val.toString());
++			} else {
++				int end = i;
++				while (end < n && json.charAt(end) != ',' && json.charAt(end) != '}')
++					end++;
++				String raw = json.substring(i, end).trim();
++				i = end;
++				try {
++					if (raw.equals("true") || raw.equals("false"))
++						intent.putExtra(key.toString(), Boolean.parseBoolean(raw));
++					else if (raw.contains("."))
++						intent.putExtra(key.toString(), Double.parseDouble(raw));
++					else
++						intent.putExtra(key.toString(), Long.parseLong(raw));
++				} catch (NumberFormatException e) {
++					intent.putExtra(key.toString(), raw);
++				}
++			}
++		}
++	}
++
++	/* read a JSON string starting at the quote; returns index past the closing quote, or -1 */
++	private static int readJsonString(String json, int start, StringBuilder out) {
++		for (int i = start + 1; i < json.length(); i++) {
++			char c = json.charAt(i);
++			if (c == '"')
++				return i + 1;
++			if (c == '\\' && i + 1 < json.length()) {
++				char e = json.charAt(++i);
++				out.append(e == 'n' ? '\n' : e == 'r' ? '\r' : e == 't' ? '\t' : e);
++			} else {
++				out.append(c);
++			}
++		}
++		return -1;
 +	}
 +}
 diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build

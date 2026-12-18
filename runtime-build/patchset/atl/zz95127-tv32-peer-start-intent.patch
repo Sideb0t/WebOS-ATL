@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Vitalii (Sideb0t) <noreply@users.noreply.github.com>
+Date: Fri, 18 Dec 2026 18:36:30 +0100
+Subject: [PATCH] the main activity's Intent is the peer start intent when ATL_START_INTENT is set
+
+External-player bridge: a peer app (e.g. a video catalogue) hands this app an
+ACTION_VIEW intent through the launcher (ATLExternalLaunch writes the request,
+the launcher starts this app with ATL_START_INTENT naming the intent file).
+The main activity then starts with that intent (data, type, extras) instead of
+the MAIN/LAUNCHER one, as on Android. Without ATL_START_INTENT nothing changes.
+Untested on a TV; needs a runtime rebuild.
+---
+ src/api-impl/android/app/Activity.java | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/api-impl/android/app/Activity.java b/src/api-impl/android/app/Activity.java
+--- a/src/api-impl/android/app/Activity.java
++++ b/src/api-impl/android/app/Activity.java
+@@ -137,6 +137,14 @@ public class Activity extends ContextThemeWrapper implements Window.Callback, La
+ 			System.err.println("Failed to find main Activity");
+ 			System.exit(1);
+ 		}
++		/* a peer app handed this app an intent (external player): start with it */
++		Intent peer = android.atl.ATLExternalLaunch.startIntent();
++		if (peer != null) {
++			String peerClass = peer.getComponent() != null ? peer.getComponent().getClassName() : className;
++			peer.setClassName(ATLLoadedApp.getPrimaryApplication().pkg.packageName, peerClass);
++			return internalCreateActivity(peerClass, native_window, peer);
++		}
+ 		/* the launcher intent has action MAIN and the (LEANBACK_)LAUNCHER category, as on Android
+ 		 * (029 FlixFling: getIntent().getAction().equalsIgnoreCase(...) NPE on an empty Intent) */
+ 		Intent launch;
