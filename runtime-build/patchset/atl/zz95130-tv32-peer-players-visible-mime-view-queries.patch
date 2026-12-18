@@ -27,7 +27,7 @@ index ea4ef71..2632fed 100644
 +		 * stayed empty (2026-12-18). One user, one TV, apps the owner installed side by side. */
 +		if (peerApks().containsKey(targetPackageName))
 +			return true;
-+		if (always_visible_packages.contains(targetPackageName))
++		if (always_visible_packages.contains(targetPackageName)
  		    || always_allow_query_all_packages.contains(sourcePackageName))
  			return true;
  		PackageParser.Package src = ATLLoadedApp.getPrimaryApplication().pkg;
