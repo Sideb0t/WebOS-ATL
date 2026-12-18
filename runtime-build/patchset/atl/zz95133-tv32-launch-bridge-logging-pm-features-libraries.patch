@@ -16,7 +16,7 @@ Features" - PackageManager reported none; report the TV's real set.
 diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
 --- a/src/api-impl/android/atl/ATLExternalLaunch.java
 +++ b/src/api-impl/android/atl/ATLExternalLaunch.java
-@@ -36,8 +36,10 @@ public final class ATLExternalLaunch {
+@@ -36,7 +36,9 @@ public final class ATLExternalLaunch {
  	public static boolean tryLaunch(Intent intent) {
  		String req = System.getenv("ATL_LAUNCH_REQ");
 -		if (req == null || req.isEmpty() || intent == null)
@@ -54,7 +54,7 @@ diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/andr
 diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
 --- a/src/api-impl/android/content/pm/PackageManager.java
 +++ b/src/api-impl/android/content/pm/PackageManager.java
-@@ -2238,6 +2238,30 @@ public class PackageManager {
+@@ -2238,6 +2238,36 @@ public class PackageManager {
  	public boolean hasSystemFeature(String name, int version) {
  		return hasSystemFeature(name);
  	}
