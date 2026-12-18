@@ -497,6 +497,31 @@ EXPORT int atlfix_openat64(int dirfd, const char *path, int flags, ...)
 		real_openat64 = dlsym(RTLD_NEXT, "openat64");
 	return real_openat64 ? real_openat64(dirfd, machine_id_path(path), flags, mode) : -1;
 }
+/* glibc/dbus on the TV may use the 64-bit/At variants (ATL-FC78F3: portal still failed) */
+static int (*real_stat64)(const char *, struct stat64 *);
+EXPORT int atlfix_stat64(const char *path, struct stat64 *st) __asm__("stat64");
+EXPORT int atlfix_stat64(const char *path, struct stat64 *st)
+{
+	if (!real_stat64)
+		real_stat64 = dlsym(RTLD_NEXT, "stat64");
+	return real_stat64 ? real_stat64(machine_id_path(path), st) : -1;
+}
+static int (*real_lstat64)(const char *, struct stat64 *);
+EXPORT int atlfix_lstat64(const char *path, struct stat64 *st) __asm__("lstat64");
+EXPORT int atlfix_lstat64(const char *path, struct stat64 *st)
+{
+	if (!real_lstat64)
+		real_lstat64 = dlsym(RTLD_NEXT, "lstat64");
+	return real_lstat64 ? real_lstat64(machine_id_path(path), st) : -1;
+}
+static int (*real_faccessat)(int, const char *, int, int);
+EXPORT int atlfix_faccessat(int dirfd, const char *path, int mode, int flags) __asm__("faccessat");
+EXPORT int atlfix_faccessat(int dirfd, const char *path, int mode, int flags)
+{
+	if (!real_faccessat)
+		real_faccessat = dlsym(RTLD_NEXT, "faccessat");
+	return real_faccessat ? real_faccessat(dirfd, machine_id_path(path), mode, flags) : -1;
+}
 EXPORT FILE *atlfix_fopen(const char *path, const char *mode) __asm__("fopen");
 EXPORT FILE *atlfix_fopen(const char *path, const char *mode)
 {

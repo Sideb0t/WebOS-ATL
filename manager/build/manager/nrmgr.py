@@ -4671,67 +4671,125 @@ def _upload_log_text(text, filename):
             errors.append("%s: %s" % (svc, str(e)[:80]))
     return None, "; ".join(errors)
 
-def log_issue_url(code, title, text):
-    """Prefilled GitHub issue (truncated to fit a URL); the owner taps Submit on the phone."""
-    body = "Код логу: %s\nМенеджер: %s\n\n```\n%s\n```" % (code, manager_version(), text[:2800])  # URL-encoded Ukrainian triples in size
-    return ("https://github.com/%s/issues/new?title=%s&body=%s"
-            % (SELF_REPO, urllib.parse.quote("Лог з телевізора %s: %s" % (code, title)),
-               urllib.parse.quote(body)))
-
-def build_send_log(appid):
-    """(title, redacted text) for one app, or manager+all apps when appid is 'all'/empty."""
-    if appid and appid.startswith(PREFIX) and "/" not in appid and os.path.isdir(os.path.join(APPS, appid)):
-        title = next((a["title"] for a in installed() if a["id"] == appid), appid)
-        text = report.crash_log(title, appid, os.path.join(APPS, appid, "run"), tail=400)
-    else:
-        title = "всі застосунки"
-        parts = ["ATL WebOS log (all apps)", "Manager: %s" % manager_version(),
-                 "Made: %s" % time.strftime("%Y-%m-%d %H:%M:%S"), ""]
-        for a in installed():
-            parts.append(report.crash_log(a["title"], a["id"], os.path.join(APPS, a["id"], "run"), tail=200))
-            parts.append("\n" + "=" * 60 + "\n")
-        text = "\n".join(parts)
-    # manager log tail + launch-bridge lines: the manager side of external-player launches and
-    # web updates was missing from send-log (ATL-827D3B, 2026-12-18), so bridge failures were blind
-    def _tail(path, n):
-        try:
-            return open(path, encoding="utf-8", errors="replace").read().splitlines()[-n:]
-        except OSError:
-            return []
-    mgr = _tail(LOG, 300)
-    bridge = [l for l in _tail(LOG, 3000)
-              if re.search(r"launch|peer|external|intent|bridge|web update|self-update|оновлен", l, re.I)]
-    for a in installed():
-        for name in ("nr.log", "app.log"):
-            bridge += ["%s %s: %s" % (a["title"], name, l)
-                       for l in _tail(os.path.join(APPS, a["id"], "run", name), 1500)
-                       if re.search(r"launch request|peer|external player|start intent|ATLLoadedAppManager|query.*player|chooser", l, re.I)]
-    text += ("\n\n== Manager log (nrmgr.log) last 300 lines ==\n" + "\n".join(mgr or ["(empty)"]) +
-             "\n\n== Launch bridge / update lines ==\n" + "\n".join(bridge[-150:] or ["(none)"]))
-    text, _n = report.redact(text)
-    return title, text[:160000]
-
-def send_log(appid):
-    """One tap «Надіслати лог»: redacted upload attempt + issue fallback + short code."""
-    title, text = build_send_log(appid)
-    code = "ATL-" + secrets.token_hex(3).upper()
-    text = "Код логу: %s\n%s" % (code, text)
-    url, svc_or_err = _upload_log_text(text, "atl-log-%s.txt" % code)
-    issue = log_issue_url(code, title, text)
-    rec = {"code": code, "url": url, "issue_url": issue, "app": title, "ts": int(time.time())}
+def _next_log_number():
+    """Simple persistent 1,2,3... sequence for GitHub issue titles (ATL code stays in body)."""
+    path=os.path.join(RUN,"logsend-counter.json")
+    try: n=int(json.load(open(path)).get("next",1))
+    except Exception: n=1
+    if n<1: n=1
     try:
-        os.makedirs(RUN, exist_ok=True)
-        _publish(os.path.join(RUN, "logsend-last.json"), json.dumps(rec), 0o600)
+        os.makedirs(RUN,exist_ok=True)
+        _publish(path,json.dumps({"next":n+1}),0o600)
     except OSError:
         pass
-    if url:
-        status("лог надіслано: код %s" % code)
-        return True, json.dumps(dict(rec, msg="Лог надіслано. Код: %s Посилання: %s (діє тимчасово, "
-                                              "надішли код Muse)" % (code, url)), ensure_ascii=False)
-    status("лог не завантажився (%s): код %s, є посилання на GitHub issue" % (svc_or_err[:80], code))
-    return True, json.dumps(dict(rec, msg="Автозавантаження не вдалося (%s). Код: %s — відкрий "
-                                          "посилання GitHub issue і натисни Submit, лог уже вписаний."
-                                          % (svc_or_err, code)), ensure_ascii=False)
+    return n
+
+def log_issue_url(code, title, text, url=None, number=None, urls=None):
+    """Prefilled GitHub issue: title is only the simple log number; ATL code and all
+    full-log part links are in the body. No truncated log excerpt is put in the body."""
+    links=list(urls or ([url] if url else []))
+    part_lines=["Частина %d/%d: %s"%(i+1,len(links),u) for i,u in enumerate(links)] or ["(автозавантаження не вдалося)"]
+    body=("Лог №%s\nКод логу: %s\nЗастосунок: %s\nМенеджер: %s\n"
+          "Увага: репозиторій публічний, лог очищено від секретів.\n"
+          "Повний лог без обрізання, частин: %d, байтів: %d\n%s"
+          %(number if number is not None else "?",code,title,manager_version(),len(links),
+            len(text.encode("utf-8","replace")),"\n".join(part_lines)))
+    issue_title=str(number if number is not None else code)
+    return ("https://github.com/%s/issues/new?title=%s&body=%s"
+            %(SELF_REPO,urllib.parse.quote(issue_title),urllib.parse.quote(body)))
+
+def _full_log_file(path,label):
+    try:
+        data=open(path,"rb").read()
+    except OSError as e:
+        return "\n== %s ==\n(missing/unreadable: %s)\n"%(label,e)
+    return "\n== %s (%d bytes, complete) ==\n%s\n"%(label,len(data),data.decode("utf-8","replace").replace("\x00",""))
+
+def _complete_app_log(a):
+    rundir=os.path.join(APPS,a["id"],"run")
+    parts=[report.crash_log(a["title"],a["id"],rundir,tail=10**9)]
+    found=[]
+    for root,dirs,files in os.walk(rundir):
+        dirs.sort()
+        for name in sorted(files):
+            if ".log" in name or name.endswith(".txt"):
+                found.append(os.path.join(root,name))
+    parts.append("\n== Complete log files for %s: %d ==\n"%(a["title"],len(found)))
+    for path in found:
+        parts.append(_full_log_file(path,os.path.relpath(path,rundir)))
+    if not found:
+        parts.append("(no log files)\n")
+    return "".join(parts)
+
+def build_send_log(appid):
+    """(title, complete redacted text). No tails, filters or size truncation: every
+    log file of the selected app (or all apps), plus the complete manager log."""
+    if appid and appid.startswith(PREFIX) and "/" not in appid and os.path.isdir(os.path.join(APPS,appid)):
+        apps=[a for a in installed() if a["id"]==appid] or [{"id":appid,"title":appid}]
+        title=apps[0]["title"]
+    else:
+        apps=installed(); title="всі застосунки"
+    parts=["ATL WebOS complete log","Scope: %s"%title,"Manager: %s"%manager_version(),
+           "Made: %s"%time.strftime("%Y-%m-%d %H:%M:%S"),"Apps: %d"%len(apps),""]
+    for a in apps:
+        parts.append("\n"+"="*80+"\nAPP: %s (%s)\n"%(a["title"],a["id"]))
+        parts.append(_complete_app_log(a))
+    parts.append("\n"+"="*80+"\nMANAGER\n")
+    parts.append(_full_log_file(LOG,"nrmgr.log"))
+    parts.append(_full_log_file(os.path.join(RUN,"launch-bridge.log"),"launch-bridge.log"))
+    text,_n=report.redact("".join(parts))
+    return title,text
+
+def _split_log_parts(text,limit=240000):
+    """Split on line boundaries; joining parts restores the complete text."""
+    if len(text.encode("utf-8","replace"))<=limit:
+        return [text]
+    parts=[]; cur=[]; size=0
+    for line in text.splitlines(True):
+        n=len(line.encode("utf-8","replace"))
+        if cur and size+n>limit:
+            parts.append("".join(cur)); cur=[]; size=0
+        if n>limit:
+            for i in range(0,len(line),limit//2):
+                chunk=line[i:i+limit//2]
+                if cur: parts.append("".join(cur)); cur=[]; size=0
+                parts.append(chunk)
+        else:
+            cur.append(line); size+=n
+    if cur: parts.append("".join(cur))
+    return parts or [""]
+
+def send_log(appid):
+    """One tap «Надіслати лог»: complete log in litter/dpaste parts + numbered issue."""
+    title,text=build_send_log(appid)
+    number=_next_log_number()
+    code="ATL-"+secrets.token_hex(3).upper()
+    text="Лог №%d\nКод логу: %s\n%s"%(number,code,text)
+    chunks=_split_log_parts(text)
+    urls=[]; errors=[]
+    for i,chunk in enumerate(chunks):
+        part=("Лог №%d, код %s, частина %d/%d\n%s"%(number,code,i+1,len(chunks),chunk))
+        url,svc_or_err=_upload_log_text(part,"atl-log-%d-%s-part%02d.txt"%(number,code,i+1))
+        if url: urls.append(url)
+        else: errors.append("частина %d: %s"%(i+1,svc_or_err))
+    issue=log_issue_url(code,title,text,urls[0] if urls else None,number=number,urls=urls)
+    rec={"number":number,"code":code,"url":urls[0] if urls else None,"urls":urls,
+         "parts":len(chunks),"uploaded_parts":len(urls),"issue_url":issue,"app":title,
+         "bytes":len(text.encode("utf-8","replace")),"ts":int(time.time())}
+    try:
+        os.makedirs(RUN,exist_ok=True)
+        _publish(os.path.join(RUN,"logsend-last.json"),json.dumps(rec),0o600)
+    except OSError:
+        pass
+    if len(urls)==len(chunks):
+        status("лог №%d надіслано: код %s, частин %d"%(number,code,len(chunks)))
+        return True,json.dumps(dict(rec,msg="Лог №%d готовий повністю, частин: %d. Код: %s. "
+            "Натисни «Створити GitHub issue» і Submit — заголовок буде тільки «%d», код і всі частини в тілі."
+            %(number,len(chunks),code,number)),ensure_ascii=False)
+    status("лог №%d: завантажено %d/%d частин, код %s"%(number,len(urls),len(chunks),code))
+    return True,json.dumps(dict(rec,msg="Лог №%d: завантажено %d/%d частин (%s). Код: %s — "
+        "відкрий GitHub issue і натисни Submit; заголовок тільки «%d», код і посилання на частини в тілі."
+        %(number,len(urls),len(chunks),"; ".join(errors),code,number)),ensure_ascii=False)
 
 def auto_logsend_once(sender=send_log):
     """Only when the owner turned the toggle ON (default off): send a crash log once per new
@@ -5119,7 +5177,7 @@ function selfUpdInstall(){const warn=LANG=='uk'?'Оновити ATL WebOS зар
  if(confirm(warn))run('/api/self-update-install',JSON.stringify({confirm:true}),null,t('working'))}
 async function sendLog(id){const m=$(id=='all'?'rmsg':'logmsg_'+id.replace(/\./g,'_'));if(m){m.textContent='Надсилаю лог...';m.className='msg'}
  try{const j=await api('/api/send-log',JSON.stringify({id:id}));let r={};try{r=JSON.parse(j.msg)}catch(e){}
-  if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':'')+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">GitHub issue</a>':'')}}
+  if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':'')+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">Створити GitHub issue (публічно, Submit)</a>':'')}}
  catch(e){if(m){m.textContent=t('lost');m.className='msg err'}}refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
