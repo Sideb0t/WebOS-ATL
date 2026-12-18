@@ -1,0 +1,83 @@
+From 57dbac6c98dddb99a04b57396a3b28eb7569209d Mon Sep 17 00:00:00 2001
+From: Vitalii <vitalii@localhost>
+Date: Fri, 18 Dec 2026 21:33:42 +0000
+Subject: [PATCH] tv32: http/https VIEW links the app does not claim go to the
+ manager, not back to itself
+
+YouTube Pro's update prompt fired ACTION_VIEW https://9mod.com/youtube-revanced.html; resolveOwnActivity's scheme-only fallback matched its https filter (which names YouTube hosts, not 9mod.com) and relaunched MainActivity, showing the update dialog forever. Now: no scheme-only own-activity fallback for http/https, and ATLExternalLaunch hands an implicit web VIEW whose host no own filter claims to the manager as install.req kind=web (manager fetches the page, finds an .apk link, installs only after owner confirmation, else TV browser). Own deep links by host+path stay with the app. Decision is logged either way.
+---
+ src/api-impl/android/app/ContextImpl.java     |  6 +++
+ .../android/atl/ATLExternalLaunch.java        | 40 +++++++++++++++++++
+ 2 files changed, 46 insertions(+)
+
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index f2a7cf8..d885e5c 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -526,6 +526,12 @@ public final class ContextImpl extends Context {
+ 					schemeOnly = activity.info.targetActivity != null ? activity.info.targetActivity : activity.className;
+ 			}
+ 		}
++		/* http/https: a filter that names other hosts does not claim this one. The scheme-only
++		 * fallback sent YouTube Pro's update page (https://9mod.com/youtube-revanced.html) back to
++		 * its own MainActivity, which showed the update dialog again forever (2026-12-18). A web
++		 * link the app does not claim by host belongs to the manager/browser, not to itself. */
++		if ("http".equals(scheme) || "https".equals(scheme))
++			return null;
+ 		return schemeOnly;
+ 	}
+ 
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+index d8419e5..157dfec 100644
+--- a/src/api-impl/android/atl/ATLExternalLaunch.java
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -58,6 +58,46 @@ public final class ATLExternalLaunch {
+ 			Slog.i(TAG, "install request for manager: " + data);
+ 			return true;
+ 		}
++		/* web link (app update page etc.): an implicit http/https VIEW whose host this app does not
++		 * claim in any activity filter must not resolve back to its own activity (YouTube Pro update
++		 * dialog loop, 2026-12-18). Hand it to the manager as a web install request: the manager
++		 * fetches the page, finds an .apk link and installs only after the owner confirms, or opens
++		 * the TV browser. Own deep links (filter names this host and path) stay with the app. */
++		if ("android.intent.action.VIEW".equals(act) && intent.getComponent() == null
++		    && (data.startsWith("http://") || data.startsWith("https://"))) {
++			ATLLoadedApp self = ATLLoadedApp.getPrimaryApplication();
++			String host = intent.getData().getHost();
++			String path = intent.getData().getPath();
++			boolean own = false;
++			if (self != null && self.pkg != null)
++				for (PackageParser.Activity a : self.pkg.activities)
++					for (PackageParser.IntentInfo f : a.intents)
++						if (f.matchAction(act) && f.hasDataScheme(intent.getData().getScheme())
++						    && f.countDataAuthorities() > 0 && f.atlMatchesHost(host)
++						    && f.atlMatchesPath(path))
++							own = true;
++			if (!own) {
++				String dir = new File(req).getParent();
++				File f = new File(dir, "install.req"), tmp = new File(dir, "install.req.tmp");
++				StringBuilder sb = new StringBuilder();
++				sb.append("kind=web\n");
++				sb.append("action=").append(act).append('\n');
++				sb.append("data=").append(data).append('\n');
++				sb.append("type=").append(type).append('\n');
++				sb.append("package=").append(self != null && self.pkg != null ? self.pkg.packageName : "").append('\n');
++				try (FileOutputStream out = new FileOutputStream(tmp)) {
++					out.write(sb.toString().getBytes(StandardCharsets.UTF_8));
++				} catch (IOException e) {
++					Slog.w(TAG, "cannot write web update request: " + e);
++					return false;
++				}
++				if (!tmp.renameTo(f))
++					return false;
++				Slog.i(TAG, "web link handed to manager (not own host " + host + "): " + data);
++				return true;
++			}
++			Slog.i(TAG, "web link is an own deep link (" + host + "), app handles it: " + data);
++		}
+ 		String pkgName = null, className = "";
+ 		ComponentName cn = intent.getComponent();
+ 		if (cn != null) {
+-- 
+2.43.0
+

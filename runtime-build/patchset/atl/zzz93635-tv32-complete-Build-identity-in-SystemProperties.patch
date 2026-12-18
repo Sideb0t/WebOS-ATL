@@ -1,0 +1,63 @@
+From 90a2063310ae28f2abade9e380ff0a4175977f1d Mon Sep 17 00:00:00 2001
+From: Vitalii <vitalii@localhost>
+Date: Fri, 18 Dec 2026 21:31:41 +0000
+Subject: [PATCH] tv32: complete Build identity in SystemProperties
+
+HD AlfaBox (2026-12-18) read the whole Build identity, got 'unknown' for build id/display/fingerprint/release/incremental/board/bootloader/serial/date/user/host/codename/security patch, and exited rc=255. Fill a consistent identity (ATL_PROPS still overrides), report an empty abilist64 on the 32-bit runtime, and make Build.getStringList return an empty array for it instead of [""]
+---
+ src/api-impl/android/os/Build.java            |  2 +-
+ src/api-impl/android/os/SystemProperties.java | 18 ++++++++++++++++++
+ 2 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/os/Build.java b/src/api-impl/android/os/Build.java
+index 9b123d3..e4eb523 100644
+--- a/src/api-impl/android/os/Build.java
++++ b/src/api-impl/android/os/Build.java
+@@ -1103,7 +1103,7 @@ public class Build {
+ 
+ 	private static String[] getStringList(String property, String separator) {
+ 		String value = getString(property);
+-		if (UNKNOWN.equals(value))
++		if (UNKNOWN.equals(value) || value.isEmpty())
+ 			return new String[0];
+ 		return value.split(separator);
+ 	}
+diff --git a/src/api-impl/android/os/SystemProperties.java b/src/api-impl/android/os/SystemProperties.java
+index c928bd5..3008e76 100644
+--- a/src/api-impl/android/os/SystemProperties.java
++++ b/src/api-impl/android/os/SystemProperties.java
+@@ -17,6 +17,23 @@ public class SystemProperties {
+ 		properties.put("ro.product.brand", "google");
+ 		properties.put("ro.build.tags", "release-keys");
+ 		properties.put("ro.build.type", "user");
++		// A complete, consistent Build identity (HD AlfaBox log 2026-12-18: the app read the whole
++		// identity, got "unknown" for most of it, and exited rc=255 seconds after start; native code
++		// reads the same values from bionic's property table). ATL_PROPS below can still override.
++		properties.put("ro.build.id", "LRX21M");
++		properties.put("ro.build.display.id", "LRX21M");
++		properties.put("ro.build.version.release", "5.0");
++		properties.put("ro.build.version.incremental", "20261218");
++		properties.put("ro.build.version.codename", "REL");
++		properties.put("ro.build.version.security_patch", "2015-01-01");
++		properties.put("ro.build.version.base_os", "");
++		properties.put("ro.build.date.utc", "1420070400");
++		properties.put("ro.build.user", "atl");
++		properties.put("ro.build.host", "webos");
++		properties.put("ro.build.fingerprint", "lge/webos_tv/webos_tv:5.0/LRX21M/20261218:user/release-keys");
++		properties.put("ro.product.board", "webos");
++		properties.put("ro.bootloader", "unknown");
++		properties.put("ro.serialno", "unknown");
+ 		if (System.getenv("ATL_IS_TELEVISION") != null) {
+ 			properties.put("ro.product.manufacturer", "LGE");
+ 			properties.put("ro.product.brand", "lge");
+@@ -51,6 +68,7 @@ public class SystemProperties {
+ 			properties.put("ro.product.cpu.abi2", "armeabi");
+ 			properties.put("ro.product.cpu.abilist", "armeabi-v7a,armeabi");
+ 			properties.put("ro.product.cpu.abilist32", "armeabi-v7a,armeabi");
++			properties.put("ro.product.cpu.abilist64", ""); // 32-bit runtime: no 64-bit ABIs (not "unknown")
+ 		}
+ 	}
+ 
+-- 
+2.43.0
+

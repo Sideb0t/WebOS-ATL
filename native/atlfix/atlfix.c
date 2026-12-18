@@ -25,9 +25,16 @@
  * 7. glMapBufferOES NULL -> glMapBufferRange (ATLFIX_NOGLMAP=1 disables).
  * 8. ATLFIX_EGL_ALPHA=1: eglChooseConfig asks for alpha, so GLSurfaceView frames can be shared with GTK on PowerVR.
  * 9. eglTerminate is a no-op (the app's display is GTK's); ATLFIX_EGLTERM=1 passes it on.
+ * 10. machine-id: webOS has no /etc/machine-id or /var/lib/dbus/machine-id, so GDBus/libportal refuse
+ *     to spawn a session bus ("Cannot spawn a message bus without a machine-id", HD AlfaBox log
+ *     2026-12-18) and DBUS_MACHINE_ID_FILE is not honoured by the portal code. The launcher generates a
+ *     stable per-app id and exports ATL_MACHINE_ID_FILE; opens of the two system paths are redirected
+ *     to it when the real file is missing. ATLFIX_NOMACHINEID=1 disables.
  */
 #define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <errno.h>
 #include <link.h>
 #include <pwd.h>
@@ -396,13 +403,68 @@ static FILE *fb_attach(FILE *f)
 	return f;
 }
 
+/* 10. machine-id redirect (see header) */
+static const char *machine_id_path(const char *path)
+{
+	const char *alt;
+	if (!path || getenv("ATLFIX_NOMACHINEID"))
+		return path;
+	if (strcmp(path, "/etc/machine-id") && strcmp(path, "/var/lib/dbus/machine-id"))
+		return path;
+	if (access(path, R_OK) == 0)
+		return path; /* the TV has a real one: use it */
+	alt = getenv("ATL_MACHINE_ID_FILE");
+	return alt && *alt ? alt : path;
+}
+
+static int (*real_open)(const char *, int, ...);
+static int (*real_open64)(const char *, int, ...);
+static int (*real_openat)(int, const char *, int, ...);
+
+EXPORT int atlfix_open(const char *path, int flags, ...) __asm__("open");
+EXPORT int atlfix_open(const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & (O_CREAT | O_TMPFILE)) {
+		va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
+	}
+	if (!real_open)
+		real_open = dlsym(RTLD_NEXT, "open");
+	return real_open(machine_id_path(path), flags, mode);
+}
+
+EXPORT int atlfix_open64(const char *path, int flags, ...) __asm__("open64");
+EXPORT int atlfix_open64(const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & (O_CREAT | O_TMPFILE)) {
+		va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
+	}
+	if (!real_open64)
+		real_open64 = dlsym(RTLD_NEXT, "open64");
+	return real_open64(machine_id_path(path), flags, mode);
+}
+
+EXPORT int atlfix_openat(int dirfd, const char *path, int flags, ...) __asm__("openat");
+EXPORT int atlfix_openat(int dirfd, const char *path, int flags, ...)
+{
+	mode_t mode = 0;
+	if (flags & (O_CREAT | O_TMPFILE)) {
+		va_list ap; va_start(ap, flags); mode = va_arg(ap, mode_t); va_end(ap);
+	}
+	if (!real_openat)
+		real_openat = dlsym(RTLD_NEXT, "openat");
+	/* only absolute system paths redirect; relative ones keep their dirfd */
+	return real_openat(dirfd, machine_id_path(path), flags, mode);
+}
+
 /* asm labels: with _FILE_OFFSET_BITS=64 (the default on newer toolchains) the headers redirect fopen to fopen64 */
 EXPORT FILE *atlfix_fopen(const char *path, const char *mode) __asm__("fopen");
 EXPORT FILE *atlfix_fopen(const char *path, const char *mode)
 {
 	if (!real_fopen)
 		real_fopen = dlsym(RTLD_NEXT, "fopen");
-	return fb_attach(real_fopen(path, mode));
+	return fb_attach(real_fopen(machine_id_path(path), mode));
 }
 
 EXPORT FILE *atlfix_fopen64(const char *path, const char *mode) __asm__("fopen64");
@@ -410,7 +472,7 @@ EXPORT FILE *atlfix_fopen64(const char *path, const char *mode)
 {
 	if (!real_fopen64)
 		real_fopen64 = dlsym(RTLD_NEXT, "fopen64");
-	return fb_attach(real_fopen64(path, mode));
+	return fb_attach(real_fopen64(machine_id_path(path), mode));
 }
 
 EXPORT FILE *atlfix_fdopen(int fd, const char *mode) __asm__("fdopen");

@@ -239,6 +239,19 @@ _CAUSES = [
      "needs Google Play services (not available on the TV)"),
     (r"only has 64-bit \(arm64-v8a\) native libraries|refused .*64-bit", "64-bit only app: the 32-bit runtime cannot "
      "run it"),
+    (r"Could not read prelink_info_t|app\.apk_/(?:\.[^/]+|lib)/lib[0-9a-z]+\.so",
+     "the app is packed/protected: it extracts random-named native libraries at run time and exits "
+     "without a Java exception (HD AlfaBox rc=255). ATL fixes what it can around it (pthread wrappers, "
+     "Build identity, machine-id); if it still exits, the packer's own check is the boundary"),
+    (r"symbol may need to be wrapped: pthread_(once|getspecific|key_create|key_delete)",
+     "a native library used pthread_once/key functions ATL did not wrap (fixed in the runtime after "
+     "0.2.247: bionic pthread_once/key wrappers)"),
+    (r"Cannot spawn a message bus without a machine-id",
+     "no machine-id for the session bus/portal (fixed after 0.2.247: per-app machine-id redirected "
+     "by atlfix)"),
+    (r"ATL exited rc=255|exited by itself \(code 255\)",
+     "the app exited by itself with code 255 and no crash line: usually its own native/packer check "
+     "refused this environment; the exit diagnostics in nr.log name the last app lines and libraries"),
     (r"UnsatisfiedLinkError", "a native library or function is missing (UnsatisfiedLinkError)"),
     (r"ClassNotFoundException|NoClassDefFoundError", "a Java class is missing (ClassNotFound / NoClassDefFound)"),
     (r"NoSuchMethodError|NoSuchFieldError|AbstractMethodError", "an Android API method is missing in ATL"),

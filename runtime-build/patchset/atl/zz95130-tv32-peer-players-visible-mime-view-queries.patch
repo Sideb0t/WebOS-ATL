@@ -1,0 +1,126 @@
+From f045b5e2396d0f15f2485276830095f7d25da2f2 Mon Sep 17 00:00:00 2001
+From: Vitalii <vitalii@localhost>
+Date: Fri, 18 Dec 2026 21:34:12 +0000
+Subject: [PATCH] tv32: peer players visible, MIME-typed VIEW queries match
+ player filters
+
+HD VideoBox did not see newly installed players (Just Player com.brouken.player was in peer apps): Android 11 visibility hid any package not in the caller's <queries>, and intent-filter mimeType was dropped at parse time so VIEW video/* could not match a player's filter by type. Owner-installed peer apps on the TV are now visible to each other, mimeType is parsed and matched wildcard-aware, ResolveInfo carries a readable label, and each query match is logged for chooser diagnosis.
+---
+ .../android/atl/ATLLoadedAppManager.java      |  8 ++++-
+ .../android/content/IntentFilter.java         | 35 +++++++++++++++++++
+ .../android/content/pm/PackageManager.java    | 12 +++++++
+ .../android/content/pm/PackageParser.java     |  3 ++
+ 4 files changed, 57 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/atl/ATLLoadedAppManager.java b/src/api-impl/android/atl/ATLLoadedAppManager.java
+index ea4ef71..2632fed 100644
+--- a/src/api-impl/android/atl/ATLLoadedAppManager.java
++++ b/src/api-impl/android/atl/ATLLoadedAppManager.java
+@@ -192,7 +192,13 @@ public final class ATLLoadedAppManager {
+ 	 * API 30 (visibility predates Android 11), declares the package in <queries>, or
+ 	 * declares a <queries> intent the target's activities match. */
+ 	private static boolean isPackageVisible(String sourcePackageName, String targetPackageName) {
+-		if (always_visible_packages.contains(targetPackageName)
++		/* owner-installed peer apps on this TV are visible to each other: Android 11 <queries>
++		 * gating hid a newly installed player (Just Player com.brouken.player) from HD VideoBox
++		 * (dkc.video.hdbox), whose <queries> names other players, so its external-player list
++		 * stayed empty (2026-12-18). One user, one TV, apps the owner installed side by side. */
++		if (peerApks().containsKey(targetPackageName))
++			return true;
++		if (always_visible_packages.contains(targetPackageName))
+ 		    || always_allow_query_all_packages.contains(sourcePackageName))
+ 			return true;
+ 		PackageParser.Package src = ATLLoadedApp.getPrimaryApplication().pkg;
+diff --git a/src/api-impl/android/content/IntentFilter.java b/src/api-impl/android/content/IntentFilter.java
+index 43204e8..adaea92 100644
+--- a/src/api-impl/android/content/IntentFilter.java
++++ b/src/api-impl/android/content/IntentFilter.java
+@@ -113,6 +113,41 @@ public class IntentFilter {
+ 		return dataSchemes.contains(dataScheme);
+ 	}
+ 
++	/* MIME types are kept for external-player discovery: a VIEW video/* query must match a
++	 * player's video/* filter and not every VIEW filter (HD VideoBox saw no new players,
++	 * 2026-12-18; the mimeType attribute was dropped at parse time). */
++	private List<String> dataTypes = new ArrayList<>();
++
++	public void addDataType(String type) {
++		if (type != null)
++			dataTypes.add(type.toLowerCase());
++	}
++
++	public int countDataTypes() {
++		return dataTypes.size();
++	}
++
++	/** @hide wildcard-aware MIME match: "video/*" matches "video/mp4" and vice versa */
++	public boolean atlMatchesType(String type) {
++		if (dataTypes.isEmpty())
++			return true;
++		if (type == null)
++			return false;
++		type = type.toLowerCase();
++		int semi = type.indexOf(';');
++		if (semi >= 0)
++			type = type.substring(0, semi).trim();
++		for (String t : dataTypes) {
++			if (t.equals("*/*") || type.equals("*/*") || t.equals(type))
++				return true;
++			if (t.endsWith("/*") && type.startsWith(t.substring(0, t.length() - 1)))
++				return true;
++			if (type.endsWith("/*") && t.startsWith(type.substring(0, type.length() - 1)))
++				return true;
++		}
++		return false;
++	}
++
+ 	public int countDataSchemes() {
+ 		return dataSchemes.size();
+ 	}
+diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 9786f45..478feb1 100644
+--- a/src/api-impl/android/content/pm/PackageManager.java
++++ b/src/api-impl/android/content/pm/PackageManager.java
+@@ -2772,6 +2772,12 @@ public class PackageManager {
+ 						ResolveInfo ri = new ResolveInfo();
+ 						ri.activityInfo = activity.info;
+ 						ri.activityInfo.exported = true;
++						/* a readable label for chooser lists even when the peer's resources
++						 * are not loaded in this process */
++						if (ri.nonLocalizedLabel == null)
++							ri.nonLocalizedLabel = activity.info.loadLabel(this);
++						Slog.i(TAG, "queryIntentActivities match: " + p.packageName + "/" + activity.className
++						    + " label=" + ri.nonLocalizedLabel);
+ 						if ((flags & GET_INTENT_FILTERS) != 0)
+ 							ri.filter = filter;
+ 						out.add(ri);
+@@ -2802,6 +2808,12 @@ public class PackageManager {
+ 			if (filter.countDataSchemes() == 0 || !filter.hasDataScheme(intent.getData().getScheme()))
+ 				return false;
+ 		}
++		/* MIME: VIEW video/* (external player) matches only filters declaring a video type;
++		 * a filter with no type does not claim typed intents */
++		if (intent.getType() != null) {
++			if (filter.countDataTypes() == 0 || !filter.atlMatchesType(intent.getType()))
++				return false;
++		}
+ 		return true;
+ 	}
+ 
+diff --git a/src/api-impl/android/content/pm/PackageParser.java b/src/api-impl/android/content/pm/PackageParser.java
+index 85a7076..54f2f3f 100644
+--- a/src/api-impl/android/content/pm/PackageParser.java
++++ b/src/api-impl/android/content/pm/PackageParser.java
+@@ -2333,6 +2333,9 @@ public class PackageParser {
+ 				String pathPrefix = dataAttr(res, attrs, "pathPrefix");
+ 				if (!TextUtils.isEmpty(pathPrefix))
+ 					outInfo.addDataPath(pathPrefix, android.os.PatternMatcher.PATTERN_PREFIX);
++				String mimeType = dataAttr(res, attrs, "mimeType");
++				if (!TextUtils.isEmpty(mimeType))
++					outInfo.addDataType(mimeType);
+ 				String pathPattern = dataAttr(res, attrs, "pathPattern");
+ 				if (!TextUtils.isEmpty(pathPattern))
+ 					outInfo.addDataPath(pathPattern, android.os.PatternMatcher.PATTERN_SIMPLE_GLOB);
+-- 
+2.43.0
+
