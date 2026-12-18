@@ -54,16 +54,31 @@ index 157dfec..f135257 100644
  		sb.append("package=").append(pkgName).append('\n');
  		sb.append("class=").append(className == null ? "" : className).append('\n');
 diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/android/content/pm/PackageManager.java
+index 478feb1..a4e6cad 100644
 --- a/src/api-impl/android/content/pm/PackageManager.java
 +++ b/src/api-impl/android/content/pm/PackageManager.java
-@@ -2238,6 +2238,36 @@ public class PackageManager {
- 	public boolean hasSystemFeature(String name, int version) {
- 		return hasSystemFeature(name);
+@@ -2445,7 +2445,13 @@ public class PackageManager {
+ 	 *
+ 	 */
+ 	public String[] getSystemSharedLibraryNames() {
+-		return null;
++		/* Aurora/gplayapi device config (log ATL-6AF9C9): null dropped the SharedLibraries key */
++		return new String[] {
++			"android.test.runner", "com.android.future.usb.accessory",
++			"com.android.location.provider", "com.android.media.remotedisplay",
++			"com.android.mediadrm.signer", "com.android.nfc_extras",
++			"org.apache.http.legacy",
++		};
  	}
-+
-+	/* Aurora/gplayapi device config (log ATL-6AF9C9): missing SharedLibraries/Features keys
-+	 * because these reported nothing. Report the TV's real set. */
-+	public FeatureInfo[] getSystemAvailableFeatures() {
+ 
+ 	/**
+@@ -2456,7 +2462,24 @@ public class PackageManager {
+ 	 * that are available on the system, or null if there are none(!!).
+ 	 */
+ 	public FeatureInfo[] getSystemAvailableFeatures() {
+-		return new FeatureInfo[0];
++		/* Aurora/gplayapi device config (log ATL-6AF9C9): empty dropped the Features key;
++		 * report the TV's real set */
 +		String[] names = {
 +			"android.hardware.type.television", "android.software.leanback",
 +			"android.hardware.wifi", "android.hardware.ethernet",
@@ -80,18 +95,9 @@ diff --git a/src/api-impl/android/content/pm/PackageManager.java b/src/api-impl/
 +			out[i].reqGlEsVersion = FeatureInfo.GL_ES_VERSION_UNDEFINED;
 +		}
 +		return out;
-+	}
-+
-+	public String[] getSystemSharedLibraryNames() {
-+		return new String[] {
-+			"android.test.runner", "com.android.future.usb.accessory",
-+			"com.android.location.provider", "com.android.media.remotedisplay",
-+			"com.android.mediadrm.signer", "com.android.nfc_extras",
-+			"org.apache.http.legacy",
-+		};
-+	}
+ 	}
  
  	/**
- 	 * Determine the best action to perform for a given Intent.  This is how
+
 -- 
 2.43.0
