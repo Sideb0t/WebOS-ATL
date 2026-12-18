@@ -66,6 +66,42 @@ check("auto on sends crash once", n == 1 and sent == [appid])
 check("auto does not resend", nrmgr.auto_logsend_once(sender=lambda i: sent.append(i)) == 0)
 nrmgr.set_general(logsend="off")
 
+
+# --- shared download: GitHub-style 302/308 redirect to a signed asset host path, progress, errors
+import http.server, threading, hashlib
+PAYLOAD = b"IPKDATA" * 300000  # ~2.1 MB
+class _H(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def do_GET(self):
+        if self.path == "/releases/download/v0.2.248/app.ipk":
+            self.send_response(302); self.send_header("Location", "/signed/asset?sig=secret"); self.end_headers()
+        elif self.path == "/old.ipk":
+            self.send_response(308); self.send_header("Location", "/signed/asset?sig=secret"); self.end_headers()
+        elif self.path.startswith("/signed/asset"):
+            rng = self.headers.get("Range", "")
+            start = int(rng.split("=")[1].rstrip("-")) if rng else 0
+            body = PAYLOAD[start:]
+            self.send_response(206 if start else 200)
+            self.send_header("Content-Length", str(len(body))); self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.send_response(404); self.end_headers()
+srv = http.server.HTTPServer(("127.0.0.1", 0), _H)
+threading.Thread(target=srv.serve_forever, daemon=True).start()
+base = "http://127.0.0.1:%d" % srv.server_address[1]
+for path in ("/releases/download/v0.2.248/app.ipk", "/old.ipk"):
+    out = os.path.join(tmp, "dl.ipk")
+    n, digest = nrmgr._download_file(base + path, out, 400 << 20, "IPK")
+    check("redirect download " + path, n == len(PAYLOAD)
+          and digest == hashlib.sha256(PAYLOAD).hexdigest()
+          and open(out, "rb").read() == PAYLOAD)
+try:
+    nrmgr._download_file(base + "/nope.ipk", os.path.join(tmp, "x.ipk"), 400 << 20, "IPK")
+    check("404 ukrainian error", False)
+except ValueError as e:
+    check("404 ukrainian error", "HTTP 404" in str(e) and "сервер відмовив" in str(e))
+srv.shutdown()
+
 # --- UI wiring present
 page = nrmgr.PAGE
 for needle in ("selfupd", "Оновити одним тапом", "Надіслати лог", "Авто-лог Muse",
