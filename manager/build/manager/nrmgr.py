@@ -292,7 +292,7 @@ def installed():
                     "ver": app_version(d) or "",
                     "xl": report.extra_requested(os.path.join(APPS, d, "run")),
                     "xl_once": not launcher_keeps_extra(d),
-                    "gdeps": google_deps_cached(d),
+                    "gdeps": google_deps_cached(d), "sizes": app_sizes(d),
                     "usb": app_usb_state(d),
                     "usb_cache_bad": _usb_cache_has_zero_bytes(os.path.join(APPS, d))})
     return out
@@ -707,7 +707,7 @@ GENERAL = os.path.join(RUN, "general.conf")
 # towards it), before webOS restarts the TV. On by default, at 10 MB (the runtime's own level is 20 MB): low enough
 # that an app with a burst of memory (4K video) keeps running, still a margin before the TV restarts.
 MEMGUARD_MB = 10
-GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "on"}
+GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "off", "locale": "uk_UA", "autobackup": "off", "remote": "standard"}
 
 
 def read_general():
@@ -720,6 +720,12 @@ def read_general():
                 g["devmode"] = "on" if line.strip().endswith("=1") else "off"
             if line.startswith("PINMODE="):
                 g["pinmode"] = "on" if line.strip().endswith("=1") else "off"
+            if line.startswith("LOCALE="):
+                g["locale"] = line.strip().split("=",1)[1] or "uk_UA"
+            if line.startswith("REMOTE="):
+                g["remote"] = line.strip().split("=",1)[1] or "standard"
+            if line.startswith("AUTOBACKUP="):
+                g["autobackup"] = line.strip().split("=",1)[1] or "off"
     except OSError:
         pass
     return g
@@ -736,9 +742,15 @@ def _general_text(g):
             "ENV_ATL_LOWMEM_EXIT_MB=%d\n"
             "# developer mode (page /api/dev/*, atldev.py; not ADB): off unless the General switch is on\n"
             "DEVMODE=%d\n"
-            "# PIN code for the manager page: on unless the owner turned it off in General settings\n"
-            "PINMODE=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
-                              1 if g.get("pinmode", "on") == "on" else 0))
+            "# PIN code for the manager page: off by default (owner choice 2026-12-18); toggle in General settings\n"
+            "PINMODE=%d\n"
+            "# app locale (General settings): launchers export it as LANG/LC_ALL and ATL_LOCALE\n"
+            "LOCALE=%s\nENV_LANG=%s.UTF-8\nENV_LC_ALL=%s.UTF-8\nENV_ATL_LOCALE=%s\n"
+            "# scheduled backup of all app data while the manager is alive: off|daily|weekly\n"
+            "AUTOBACKUP=%s\nREMOTE=%s\nENV_ATL_REMOTE_MAP=%s\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
+                              1 if g.get("pinmode", "off") == "on" else 0,
+                              g.get("locale","uk_UA"), g.get("locale","uk_UA"), g.get("locale","uk_UA"),
+                              g.get("locale","uk_UA"), g.get("autobackup","off"), g.get("remote","standard"), g.get("remote","standard")))
 
 
 def write_general(g):
@@ -756,7 +768,7 @@ def write_general(g):
         return False
 
 
-def set_general(memguard=None, devmode=None, pinmode=None):
+def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autobackup=None, remote=None):
     g = read_general()
     if memguard in ("on", "off"):
         g["memguard"] = memguard
@@ -764,6 +776,12 @@ def set_general(memguard=None, devmode=None, pinmode=None):
         g["devmode"] = devmode
     if pinmode in ("on", "off"):
         g["pinmode"] = pinmode
+    if locale in ("uk_UA", "en_US", "de_DE", "ru_RU"):
+        g["locale"] = locale
+    if remote in ("standard", "media", "game"):
+        g["remote"] = remote
+    if autobackup in ("off", "daily", "weekly"):
+        g["autobackup"] = autobackup
     if not write_general(g):
         return False, "cannot save the general settings"
     return True, "saved: applies the next time each app starts"
@@ -2900,7 +2918,10 @@ fi
 # action, data, type, extras) to $R/launch.req (ATL_LAUNCH_REQ); the watcher below hands the intent to
 # the peer app through /tmp/atlnr (shared, sticky) and starts it with Luna. A request left for this app
 # by a peer becomes ATL_START_INTENT for this start. Discovery data: $M/run/installed-apps.json.
-rm -f "$R/launch.req"
+rm -f "$R/launch.req" "$R/install.req"
+# stable machine-id for apps/portals that refuse to start without one (HD AlfaBox log:
+# xdp_portal "Cannot spawn a message bus without a machine-id"); per-app, generated once
+if [ ! -s "$R/machine-id" ]; then head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' > "$R/machine-id" 2>/dev/null; echo >> "$R/machine-id"; fi
 STARTENV=
 if [ -f "/tmp/atlnr/launch-$ID.intent" ]; then
 	mv -f "/tmp/atlnr/launch-$ID.intent" "$R/start-intent" 2>/dev/null && STARTENV="ATL_START_INTENT=$R/start-intent"
@@ -2911,13 +2932,18 @@ env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_A
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
-	ATL_LAUNCH_REQ="$R/launch.req" ATL_INSTALLED_REGISTRY="$M/run/installed-apps.json" ATL_PEER_APPS="$M/run/peer-apps.txt" $STARTENV \
+	DBUS_MACHINE_ID_FILE="$R/machine-id" ATL_LAUNCH_REQ="$R/launch.req" ATL_INSTALLED_REGISTRY="$M/run/installed-apps.json" ATL_PEER_APPS="$M/run/peer-apps.txt" $STARTENV \
 	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA \
 	sh "$M/rt/AppRun" "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
 ATL=$!
 o "ATL pid $ATL (kernel $(uname -r))"
 ( SELF=$(sed -n 's/^PKG=//p' "$D/apk.conf" | head -1); PRE=${ID%"$SELF"}
   while kill -0 $ATL 2>/dev/null; do
+	if [ -f "$R/install.req" ]; then
+		mkdir -p /tmp/atlnr 2>/dev/null
+		mv -f "$R/install.req" "/tmp/atlnr/install-$ID.req" 2>/dev/null
+		o "in-app install request handed to the manager (confirm on the manager page)"
+	fi
 	if [ -f "$R/launch.req" ]; then
 		mv -f "$R/launch.req" "$R/launch.done" 2>/dev/null
 		PKG=$(sed -n 's/^package=//p' "$R/launch.done" | head -1)
@@ -3881,6 +3907,235 @@ def from_upload(path, name):
             pass
 
 
+# ---------------------------------------------------------------- catalog, sizes, cache, backup-all, updates, install bridge
+# One-tap catalog: official direct APK links only (no mirrors). Installed state comes from installed().
+CATALOG = [
+    {"id": "vlc", "title": "VLC", "pkg": "org.videolan.vlc", "kind": "player",
+     "url": "https://artifacts.videolan.org/vlc-android/release/VLC-Android-3.7.2-armeabi-v7a.apk",
+     "note": "офіційний плеєр VideoLAN, 32-bit"},
+    {"id": "justplayer", "title": "Just Player", "pkg": "com.brouken.player", "kind": "player",
+     "url": "https://github.com/moneytoo/Player/releases/download/v0.220/Just.Player.v0.220-legacy.apk",
+     "note": "легкий плеєр, GitHub автора"},
+    {"id": "mpv", "title": "mpv-android", "pkg": "is.xyz.mpv", "kind": "player",
+     "url": "https://github.com/mpv-android/mpv-android/releases/download/2026-09-17/app-default-armeabi-v7a-release.apk",
+     "note": "mpv, 32-bit, GitHub проєкту"},
+    {"id": "aurora", "title": "Aurora Store", "pkg": "com.aurora.store", "kind": "store",
+     "url": "https://f-droid.org/repo/com.aurora.store_77.apk",
+     "note": "застосунки з серверів Google без акаунта (F-Droid збірка)"},
+    {"id": "fdroid", "title": "F-Droid", "pkg": "org.fdroid.fdroid", "kind": "store",
+     "url": "https://f-droid.org/F-Droid.apk",
+     "note": "відкриті застосунки, офіційний APK"},
+    {"id": "microg", "title": "microG Services", "pkg": "com.google.android.gms", "kind": "experiment",
+     "url": "https://microg.org/fdroid/repo/com.google.android.gms-252432036.apk",
+     "note": "експеримент: сервісом Google в ATL не стане"},
+]
+
+def catalog_state():
+    have = {a["pkg"]: a for a in installed() if a.get("pkg")}
+    out = []
+    for c in CATALOG:
+        a = have.get(c["pkg"])
+        out.append(dict(c, installed=bool(a), ver=(a or {}).get("ver", ""), appid=(a or {}).get("id", "")))
+    return out
+
+def catalog_install(cid):
+    for c in CATALOG:
+        if c["id"] == cid:
+            return from_url(c["url"])
+    return False, "невідомий пункт каталогу"
+
+def _tree_size(path):
+    total = 0
+    for root, dirs, files in os.walk(path):
+        for fn in files:
+            try:
+                total += os.path.getsize(os.path.join(root, fn))
+            except OSError:
+                pass
+    return total
+
+def app_sizes(appid):
+    """APK + data + cache sizes for the card (bytes). Cache = run/home/.cache + private cache dirs."""
+    base = os.path.join(APPS, appid)
+    def sz(p):
+        try:
+            return os.path.getsize(p)
+        except OSError:
+            return 0
+    cache = 0
+    for rel in (os.path.join("run", "home", ".cache"), os.path.join("run", "private", "home", ".cache"),
+                os.path.join("run", "private", "data", "app.apk_")):
+        cache += _tree_size(os.path.join(base, rel))
+    data = _tree_size(os.path.join(base, "run"))
+    return {"apk_mb": round(sz(os.path.join(base, "app.apk")) / 1048576.0, 1),
+            "data_mb": round(data / 1048576.0, 1), "cache_mb": round(cache / 1048576.0, 1)}
+
+def clear_cache(appid):
+    """One-tap cache clear: removes cache dirs only, never data/databases/shared_prefs."""
+    if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
+        return False, "невідомий застосунок"
+    try:
+        dev_stop(appid)
+    except Exception:
+        pass
+    freed = 0
+    for rel in (os.path.join("run", "home", ".cache"), os.path.join("run", "private", "home", ".cache")):
+        p = os.path.join(APPS, appid, rel)
+        freed += _tree_size(p)
+        shutil.rmtree(p, ignore_errors=True)
+        try:
+            os.makedirs(p, exist_ok=True)
+        except OSError:
+            pass
+    return True, "кеш очищено: %.1f MB" % (freed / 1048576.0)
+
+def backup_all():
+    """One archive with every app data backup (dev_backup per app) + manifest. Data only."""
+    buf = io.BytesIO()
+    done, failed = [], []
+    with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+        for a in installed():
+            data, msg = dev_backup(a["id"])
+            if data is None:
+                failed.append({"id": a["id"], "msg": msg})
+                continue
+            ti = tarfile.TarInfo("apps/%s.tar.gz" % a["id"]); ti.size = len(data); ti.mtime = int(time.time())
+            tar.addfile(ti, io.BytesIO(data))
+            done.append(a["id"])
+        man = json.dumps({"date": time.strftime("%Y-%m-%dT%H:%M:%S"), "apps": done, "failed": failed}, indent=1).encode()
+        ti = tarfile.TarInfo("manifest.json"); ti.size = len(man); ti.mtime = int(time.time())
+        tar.addfile(ti, io.BytesIO(man))
+    return buf.getvalue(), "бекап усіх: %d застосунків, %d помилок, %d байт" % (len(done), len(failed), len(buf.getvalue()))
+
+def autobackup_due(now=None):
+    """Scheduled auto-backup runs only while the manager process is alive (TV sleep/background
+    limits apply). Returns True when the configured interval passed since run/autobackup.stamp."""
+    mode = read_general().get("autobackup", "off")
+    if mode not in ("daily", "weekly"):
+        return False
+    interval = 86400 if mode == "daily" else 604800
+    try:
+        last = float(open(os.path.join(RUN, "autobackup.stamp")).read().strip())
+    except (OSError, ValueError):
+        last = 0
+    return (now or time.time()) - last >= interval
+
+def autobackup_run():
+    """Write backup-all archive to the USB app-data drive if present, else manager run/backups.
+    Keeps newest 3. Honest limit: only while manager alive; no wake from TV sleep."""
+    if not autobackup_due():
+        return False, "автобекап не настав або вимкнений"
+    data, msg = backup_all()
+    dest_dir = None
+    try:
+        drive = atl_usb_drive()
+        if drive:
+            dest_dir = os.path.join(drive, "atl-backups")
+    except Exception:
+        pass
+    if not dest_dir:
+        dest_dir = os.path.join(RUN, "backups")
+    os.makedirs(dest_dir, exist_ok=True)
+    name = "atl-backup-all-%s.tar.gz" % time.strftime("%Y%m%d-%H%M%S")
+    with open(os.path.join(dest_dir, name), "wb") as f:
+        f.write(data)
+    olds = sorted([f for f in os.listdir(dest_dir) if f.startswith("atl-backup-all-")], reverse=True)[3:]
+    for f in olds:
+        try:
+            os.remove(os.path.join(dest_dir, f))
+        except OSError:
+            pass
+    try:
+        _publish(os.path.join(RUN, "autobackup.stamp"), str(int(time.time())), 0o600)
+    except OSError:
+        pass
+    return True, "%s -> %s" % (msg, os.path.join(dest_dir, name))
+
+def _ver_tuple(v):
+    return tuple(int(x) for x in re.findall(r"\d+", str(v or ""))[:4]) or (0,)
+
+def update_check():
+    """Manager-side update check for catalog-known apps: compare installed version with catalog
+    version hint parsed from the official URL. Unknown sources are reported as unknown."""
+    out = []
+    for c in catalog_state():
+        if not c["installed"]:
+            continue
+        m = re.search(r"(\d+\.\d+(?:\.\d+)?)", c["url"])
+        latest = m.group(1) if m else ""
+        out.append({"id": c["id"], "title": c["title"], "pkg": c["pkg"], "installed_ver": c["ver"],
+                    "latest_ver": latest,
+                    "update": bool(latest and _ver_tuple(latest) > _ver_tuple(c["ver"]))})
+    return out
+
+def update_install(cid):
+    """Install catalog update over the existing app; manager install preserves run/ data."""
+    return catalog_install(cid)
+
+# In-app install bridge: an app that wants to install an APK (mod self-update, Aurora/F-Droid
+# installer intent) cannot install inside ATL. The runtime patch writes run/install.req
+# (key=value: action, data=file path or url, package) and the launcher watcher copies it to
+# /tmp/atlnr/install-<appid>.req; the manager polls that folder, lists pending requests on the
+# page, and only installs after the owner taps confirm. Data is preserved by normal install.
+INSTALL_REQ_DIR = "/tmp/atlnr"
+
+def pending_installs():
+    out = []
+    try:
+        names = os.listdir(INSTALL_REQ_DIR)
+    except OSError:
+        return out
+    for n in sorted(names):
+        if not (n.startswith("install-") and n.endswith(".req")):
+            continue
+        req = {}
+        try:
+            for line in open(os.path.join(INSTALL_REQ_DIR, n)):
+                if "=" in line:
+                    k, v = line.rstrip("\n").split("=", 1)
+                    req[k.strip()] = v.strip()
+        except OSError:
+            continue
+        out.append({"file": n, "from": n[len("install-"):-len(".req")],
+                    "action": req.get("action", ""), "data": req.get("data", ""),
+                    "package": req.get("package", "")})
+    return out
+
+def confirm_install(fname):
+    """Owner-confirmed in-app install request: install the APK file/URL it names, preserving data."""
+    if "/" in fname or not (fname.startswith("install-") and fname.endswith(".req")):
+        return False, "поганий запит встановлення"
+    path = os.path.join(INSTALL_REQ_DIR, fname)
+    req = {}
+    try:
+        for line in open(path):
+            if "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                req[k.strip()] = v.strip()
+    except OSError as e:
+        return False, "запит зник: %s" % e
+    data = req.get("data", "")
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    if re.match(r"^https?://", data):
+        return from_url(data)
+    if data.startswith("file://"):
+        data = data[len("file://"):]
+    if data and os.path.isfile(data) and data.lower().endswith((".apk", ".apks", ".xapk", ".apkm")):
+        return _install_file(data, os.path.basename(data))
+    return False, "застосунок не дав файл APK для встановлення (%s)" % (data[:80] or "порожньо")
+
+def dismiss_install(fname):
+    if "/" in fname or not (fname.startswith("install-") and fname.endswith(".req")):
+        return False, "поганий запит"
+    try:
+        os.remove(os.path.join(INSTALL_REQ_DIR, fname))
+    except OSError:
+        pass
+    return True, "запит відхилено"
+
 # ------------------------------------------------------------------ web
 CSS = """
 :root{--bg:#0b0f14;--card:#151b23;--card2:#1c2430;--line:#263142;--fg:#e8eaf0;--mut:#93a0b4;--acc:#3ddc84;--acc2:#2bb86b;--bad:#ff7a7a}
@@ -3942,12 +4197,16 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <header><img src=/logo.png alt=""><div><h1>ATL WebOS</h1><small>Android apps on your TV</small></div></header>
 <div class=card><h2>Add an app</h2>
 <div class=drop id=drop onclick="document.getElementById('file').click()"><b>Choose an app or drop it here</b>
-<small>APK, APKS, XAPK or APKM &middot; 32-bit ARM</small></div>
-<input type=file id=file accept=".apk,.apks,.xapk,.apkm,.aab,application/vnd.android.package-archive,application/zip,application/octet-stream" hidden>
+<small>APK, APKS, XAPK, APKM або бекап .ab &middot; 32-bit ARM</small></div>
+<input type=file id=file accept=".apk,.apks,.xapk,.apkm,.aab,.ab,application/vnd.android.package-archive,application/zip,application/octet-stream" hidden>
 <div class=or>or from a link</div>
 <div class=urlrow><input type=text id=url placeholder="https://example.com/app.apk"><button id=go>Install</button></div>
 <div class=prog id=prog><span id=pt>Working...</span><div class=bar><i></i></div><small style="color:var(--mut)">Keep ATL WebOS open on the TV.</small></div>
 <div class=msg id=msg></div></div>
+<div class=card><h2>Каталог одним тапом</h2><div id=catalog><div class=empty>Loading...</div></div>
+<div class=btns><a class=btn href="/api/backup-all">Бекап усіх застосунків</a></div>
+<div class=hint>Бекап усіх: один архів з даними кожного застосунку. Файл містить ваші дані і токени, тримайте локально.</div></div>
+<div class=card id=pendcard hidden><h2>Запити встановлення з застосунків</h2><div id=pending></div></div>
 <div class="card gen" id=gen><div class=head onclick="$('gen').classList.toggle('open')"><div class=txt><h2 style="margin:0">General settings</h2></div><div class=chev id=genchev></div></div>
 <div class=more id=genbody></div><div class=msg id=gmsg></div></div>
 <div class=card><h2>Installed apps</h2><div id=apps><div class=empty>Loading...</div></div>
@@ -3963,11 +4222,15 @@ function msg(t,c){const m=$('msg');m.textContent=t||'';m.className='msg '+(c||''
 function prog(on,t){$('prog').className='prog'+(on?' on':'');if(t)$('pt').textContent=t;busy=on;$('go').disabled=on}
 async function api(u,body,h){const r=await fetch(u,{method:'POST',body:body,headers:h||{'Content-Type':'application/json'}});
  if(r.status==403){location.reload();return {ok:false,msg:'PIN needed'}}return r.json()}
-async function run(u,body,h,label){if(busy)return;msg('');prog(true,label);try{const j=await api(u,body,h);msg(j.msg,j.ok?'ok':'err')}
+async function run(u,body,h,label){if(busy)return;msg('');prog(true,label);try{const j=(body instanceof File)?await uploadXhr(u,body,h):await api(u,body,h);msg(j.msg,j.ok?'ok':'err')}
  catch(e){msg('Lost the connection: is ATL WebOS still open on the TV?','err')}prog(false);refresh()}
 $('go').onclick=()=>{const u=$('url').value.trim();if(!/^https?:\\/\\//.test(u)){msg('Paste a link that starts with http(s)://','err');return}
  run('/api/url',JSON.stringify({url:u}),null,'Downloading and installing...')};
-function upload(f){if(!f)return;if(!/\\.(apk|apks|xapk|apkm|aab|zip)$/i.test(f.name)&&f.type!='application/vnd.android.package-archive'&&f.type!='application/zip'&&f.type!='application/octet-stream'&&f.type!=''){msg('That is not an APK or bundle (.apk, .apks, .xapk)','err');return}
+function uploadXhr(u,f,h){return new Promise((res,rej)=>{const x=new XMLHttpRequest();x.open('POST',u);
+ Object.keys(h||{}).forEach(k=>x.setRequestHeader(k,h[k]));
+ x.upload.onprogress=e=>{if(e.lengthComputable)$('pt').textContent='Завантаження з телефона: '+Math.round(e.loaded*100/e.total)+'%% ('+Math.round(e.loaded/1048576)+' з '+Math.round(e.total/1048576)+' MB)'};
+ x.onload=()=>{try{res(JSON.parse(x.responseText))}catch(e){rej(e)}};x.onerror=rej;x.send(f)})}
+function upload(f){if(!f)return;if(/\\.ab$/i.test(f.name)){run('/api/dev/restore-ab',f,{'Content-Type':'application/octet-stream'},'Відновлюю бекап '+f.name+'...');return}if(!/\\.(apk|apks|xapk|apkm|aab|zip)$/i.test(f.name)&&f.type!='application/vnd.android.package-archive'&&f.type!='application/zip'&&f.type!='application/octet-stream'&&f.type!=''){msg('That is not an APK or bundle (.apk, .apks, .xapk)','err');return}
  run('/api/upload?name='+encodeURIComponent(f.name),f,{'Content-Type':'application/octet-stream'},'Uploading '+f.name+' and installing...')}
 $('file').onchange=e=>upload(e.target.files[0]);const d=$('drop');
 ['dragenter','dragover'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.add('on')}));
@@ -4023,19 +4286,31 @@ const CHEV='<svg width=18 height=18 viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" f
 $('genchev').innerHTML=CHEV;let lastGen='';
 function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'" data-v='+v+' onclick="gset(this)">'+t+'</button>';
  const d=(v,t)=>'<button class="'+((g.devmode||'off')==v?'sel':'')+'" data-v='+v+' onclick="dset(this)">'+t+'</button>';
- const p=(v,t)=>'<button class="'+((g.pinmode||'on')==v?'sel':'')+'" data-v='+v+' onclick="pset(this)">'+t+'</button>';
- return '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
+ const p=(v,t)=>'<button class="'+((g.pinmode||'off')==v?'sel':'')+'" data-v='+v+' onclick="pset(this)">'+t+'</button>';
+ const l=(v,t)=>'<button class="'+((g.locale||'uk_UA')==v?'sel':'')+'" data-v='+v+' onclick="lset(this)">'+t+'</button>';
+ const rm2=(v,t)=>'<button class="'+((g.remote||'standard')==v?'sel':'')+'" data-v='+v+' onclick="rset(this)">'+t+'</button>';
+ const ab=(v,t)=>'<button class="'+((g.autobackup||'off')==v?'sel':'')+'" data-v='+v+' onclick="aset(this)">'+t+'</button>';
+ return '<div class=row2><span class=lbl>Мова застосунків</span><span class=seg>'+l('uk_UA','Українська')+l('en_US','English')+l('de_DE','Deutsch')+'</span></div>'+
+ '<div class=hint>Локаль для застосунків (LANG/LC_ALL, ATL_LOCALE). Клавіатура телевізора лишається LG; українські літери вводить пульт або телефон, якщо застосунок їх приймає. Застосовується при наступному старті застосунку.</div>'+
+ '<div class=row2><span class=lbl>Автобекап даних</span><span class=seg>'+ab('off','Off')+ab('daily','Щодня')+ab('weekly','Щотижня')+'</span></div>'+
+ '<div class=hint>Бекап усіх даних на USB або у менеджер, тільки поки ATL відкритий або у фоні до 30 хвилин. Зі сну телевізор не будить. Тримаються 3 останні архіви.</div>'+
+ '<div class=row2><span class=lbl>Кнопки пульта</span><span class=seg>'+rm2('standard','Стандарт')+rm2('media','Медіа')+rm2('game','Гра')+'</span></div>'+
+ '<div class=hint>Профіль кнопок пульта для застосунків (ATL_REMOTE_MAP): стандартний D-pad, медіа (play/pause/перемотка) або ігровий. Діє там, де runtime читає профіль; застосовується при наступному старті.</div>'+
+ '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
  '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'+
  '<div class=row2><span class=lbl>Developer mode</span><span class=seg>'+d('off','Off')+d('on','On')+'</span></div>'+
  '<div class=hint>Off (the default). On: the PIN session of this page gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'+
  '<div class=row2><span class=lbl>PIN code</span><span class=seg>'+p('off','Off')+p('on','On')+'</span></div>'+
- '<div class=hint>On (the default): the page asks for the PIN from the TV screen; a correct PIN is remembered on this phone for 30 days. Off: no PIN at all — anyone on your home network who opens this address can install and remove apps, and with Developer mode on also use its endpoints. Only turn it off on a network you trust.</div>'}
+ '<div class=hint>Off (the default): no PIN, the page opens at once. On: the page asks for the PIN from the TV screen; a correct PIN is remembered on this phone for 30 days. With PIN off — anyone on your home network who opens this address can install and remove apps, and with Developer mode on also use its endpoints. Only turn it off on a network you trust.</div>'}
 async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function dset(e){const j=await api('/api/general',JSON.stringify({devmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+async function lset(e){const j=await api('/api/general',JSON.stringify({locale:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+async function rset(e){const j=await api('/api/general',JSON.stringify({remote:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+async function aset(e){const j=await api('/api/general',JSON.stringify({autobackup:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
  '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
- '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; '+a.mb+' MB</div></div>'+
+ '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; APK '+a.mb+' MB'+(a.sizes?' &middot; дані '+a.sizes.data_mb+' MB &middot; кеш '+a.sizes.cache_mb+' MB':'')+'</div></div>'+
  '<div class=chev>'+CHEV+'</div></div><div class=more>'+
  '<div class=sec>App settings</div>'+
  '<div class=row2><span class=lbl>Movement</span>'+seg(a.id,'dpad',a.dpad,[['keys','Focus'],['mouse','Cursor']])+'</div>'+
@@ -4046,7 +4321,7 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  '<div class=row2><span class=lbl>Startup</span>'+seg(a.id,'startup',a.startup,[['normal','Normal'],['speed','Optimize']])+'</div>'+
  '<div class=row2><span class=lbl>CPU buffers</span>'+seg(a.id,'buffers',a.buffers,[['auto','Auto'],['small','Low RAM']])+'</div>'+
  '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
- '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
+ '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">Reinstall</button><button class=ghost onclick="cacheClear(\\''+a.id+'\\',\\''+q+'\\')">Очистити кеш</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">Uninstall</button></div>'+
  '<div class=sec>Logging</div>'+
  '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
  '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
@@ -4054,10 +4329,21 @@ function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+
  (a.gdeps&&a.gdeps.length?'<div class=hint>Google: '+a.gdeps.map(g=>esc(g.name)+' — '+esc(g.note_ua)).join('; ')+'</div>':'')+
  '<div class=btns><a class=btn href="/api/dev/backup?id='+a.id+'">Backup</a><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
  '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button></div></div></div>'}
+function catInstall(id,t){run('/api/catalog',JSON.stringify({id:id}),null,'Встановлюю '+t+'...')}
+function cacheClear(id,t){if(confirm('Очистити кеш '+t+'? Дані і налаштування лишаться.'))run('/api/cache-clear',JSON.stringify({id:id}),null,'Чищу кеш...')}
+function updInstall(id,t){run('/api/update',JSON.stringify({id:id}),null,'Оновлюю '+t+' зі збереженням даних...')}
+function instConfirm(f){run('/api/install-confirm',JSON.stringify({file:f}),null,'Встановлюю зі збереженням даних...')}
+function instDismiss(f){run('/api/install-dismiss',JSON.stringify({file:f}),null,'Відхиляю...')}
+function catalogCard(items,updates){if(!items)return '<div class=empty>Loading...</div>';const up={};(updates||[]).forEach(u=>{if(u.update)up[u.id]=u});
+ return items.map(c=>'<div class=row2><span class=lbl>'+esc(c.title)+(c.installed?' <span class=tag>встановлено '+esc(c.ver||'')+'</span>':'')+'</span><span>'+
+ (up[c.id]?'<button onclick="updInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">Оновити до '+esc(up[c.id].latest_ver)+'</button> ':'')+
+ '<button class="'+(c.installed?'ghost':'')+'" onclick="catInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+(c.installed?'Перевстановити':'Встановити')+'</button></span></div><div class=hint>'+esc(c.note)+'</div>').join('')}
+function pendingCard(items){const card=$('pendcard');if(!items||!items.length){card.hidden=true;return}
+ card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+esc(p.data)+'</span></div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>Cannot reach the TV manager. Is ATL WebOS still open on the TV?</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;
+ $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
  $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>No apps yet. Add your first one above.</div>'
@@ -4101,7 +4387,7 @@ def remembered_token():
 
 
 def pin_required():
-    return read_general().get("pinmode", "on") == "on"
+    return read_general().get("pinmode", "off") == "on"
 
 
 
@@ -4167,6 +4453,10 @@ class H(http.server.BaseHTTPRequestHandler):
                 return self.send(404, json.dumps({"ok": False, "msg": msg}), "application/json")
             return self.send(200, data, "application/octet-stream",
                              {"Content-Disposition": 'attachment; filename="backup-%s.ab"' % appid[len(PREFIX):]})
+        if u.path == "/api/backup-all":
+            data, msg = backup_all()
+            return self.send(200, data, "application/gzip",
+                             {"Content-Disposition": 'attachment; filename="atl-backup-all.tar.gz"'})
         if u.path == "/icon":
             i = urllib.parse.parse_qs(u.query).get("id", [""])[0]
             if i.startswith(PREFIX) and "/" not in i:
@@ -4200,7 +4490,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
-                                              "legacy": legacy_items()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):
@@ -4217,9 +4507,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, LOGIN % (CSS, "<p class='msg err'>Wrong PIN</p>"))
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
-        if path.path == "/api/dev/restore-ab":
-            if not dev_enabled():
-                return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
+        if path.path == "/api/dev/restore-ab":  # owner page upload of his own .ab; no dev toggle needed
             if n <= 0 or n > MAX_APK:
                 return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
             ok, msg = dev_restore_ab(self.rfile.read(n))
@@ -4255,7 +4543,17 @@ class H(http.server.BaseHTTPRequestHandler):
                 body = json.loads(self.rfile.read(min(n, 10000)) or b"{}")
             except ValueError:
                 body = {}
-            if path.path == "/api/url":
+            if path.path == "/api/catalog":
+                ok, msg = work(catalog_install, str(body.get("id", "")))
+            elif path.path == "/api/cache-clear":
+                ok, msg = clear_cache(str(body.get("id", "")))
+            elif path.path == "/api/update":
+                ok, msg = work(update_install, str(body.get("id", "")))
+            elif path.path == "/api/install-confirm":
+                ok, msg = work(confirm_install, str(body.get("file", "")))
+            elif path.path == "/api/install-dismiss":
+                ok, msg = dismiss_install(str(body.get("file", "")))
+            elif path.path == "/api/url":
                 ok, msg = work(from_url, str(body.get("url", "")).strip())
             elif path.path == "/api/remove":
                 ok, msg = work(remove_app, str(body.get("id", "")))
@@ -4275,7 +4573,10 @@ class H(http.server.BaseHTTPRequestHandler):
             elif path.path == "/api/general":
                 ok, msg = set_general(body.get("memguard") if body.get("memguard") in ("on", "off") else None,
                                   body.get("devmode") if body.get("devmode") in ("on", "off") else None,
-                                  body.get("pinmode") if body.get("pinmode") in ("on", "off") else None)
+                                  body.get("pinmode") if body.get("pinmode") in ("on", "off") else None,
+                                  body.get("locale") if body.get("locale") in ("uk_UA", "en_US", "de_DE", "ru_RU") else None,
+                                  body.get("autobackup") if body.get("autobackup") in ("off", "daily", "weekly") else None,
+                                  body.get("remote") if body.get("remote") in ("standard", "media", "game") else None)
             elif path.path == "/api/settings" and "startup" in body:
                 ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
@@ -4392,6 +4693,14 @@ def main():
     write_installed_registry()  # external-player discovery for the apps
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
+    def _autobackup_loop():
+        while True:
+            try:
+                autobackup_run()
+            except Exception as e:
+                log("autobackup:", repr(e))
+            time.sleep(3600)
+    threading.Thread(target=_autobackup_loop, daemon=True).start()
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     log("listening on", PORT)
