@@ -15,7 +15,7 @@ name contains youtube; no such peer logs and stays in the app.
 diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
 --- a/src/api-impl/android/atl/ATLExternalLaunch.java
 +++ b/src/api-impl/android/atl/ATLExternalLaunch.java
-@@ -195,9 +195,17 @@ public final class ATLExternalLaunch {
+@@ -195,7 +195,15 @@ public final class ATLExternalLaunch {
  	private static String[] resolvePeer(Intent intent, String self) {
  		String scheme = intent.getData() == null ? null : intent.getData().getScheme();
 +		String low = intent.getData() == null ? "" : intent.getData().toString().toLowerCase();
