@@ -455,14 +455,51 @@ def tv_remote(action,body=None):
     body=body or {}; net=tv_network()
     if action=="wol": return wol_send(net.get("mac",""),net.get("ip",""))
     if action in ("wake_panel","sleep_panel"):
-        meth="turnOnScreen" if action=="wake_panel" else "turnOffScreen"
+        want_on=(action=="wake_panel"); meth="turnOnScreen" if want_on else "turnOffScreen"
+        def power_state():
+            try:
+                pl=ssap_request("ssap://com.webos.service.tvpower/power/getPowerState",timeout=5)
+                v=str(pl.get("state") or pl.get("powerState") or pl.get("screenState") or "").lower()
+                log("ssap power state",pl)
+                if any(x in v for x in ("active","on","screen on")) and "off" not in v: return True
+                if any(x in v for x in ("screen off","panel off","standby","suspend","off")): return False
+            except Exception as e: log("ssap getPowerState failed",repr(e))
+            return None
+        st=power_state()
+        if st is want_on:
+            return True,("екран телевізора вже увімкнено (SSAP)" if want_on else "екран телевізора вже вимкнено, менеджер живий (SSAP)")
+        errs=[]
         try:
             ssap_request("ssap://com.webos.service.tvpower/power/"+meth)
-            return True,("екран телевізора увімкнено (SSAP)" if meth=="turnOnScreen" else "екран телевізора вимкнено, менеджер лишається живим (SSAP)")
-        except Exception as e: log("ssap panel failed",repr(e))
+            if power_state() is not (not want_on):
+                return True,("екран телевізора увімкнено (SSAP)" if want_on else "екран телевізора вимкнено, менеджер лишається живим (SSAP)")
+            errs.append(meth+" прийнято, але стан не змінився")
+        except Exception as e:
+            # Proven on this firmware: paired SSAP can still deny turnOnScreen.
+            log("ssap panel denied/failed",meth,repr(e)); errs.append(meth+" заборонено: "+str(e)[:140])
+        # Allowed SSAP input route: POWER button through the pointer socket. Only when
+        # state is known opposite, so it cannot toggle the panel the wrong way.
+        if st is (not want_on):
+            try:
+                _ssap_button("POWER"); time.sleep(0.8)
+                if power_state() is want_on:
+                    return True,("екран телевізора увімкнено кнопкою Power через SSAP" if want_on else "екран телевізора вимкнено кнопкою Power через SSAP, менеджер живий")
+                errs.append("Power через SSAP надіслано, стан не підтвердився")
+            except Exception as e:
+                log("ssap POWER button failed",repr(e)); errs.append("Power через SSAP: "+str(e)[:120])
+        if want_on:
+            try:
+                ssap_request("ssap://system.launcher/launch",{"id":MANAGER_ID}); time.sleep(0.8)
+                if power_state() is True: return True,"екран телевізора увімкнено запуском ATL через SSAP"
+                errs.append("запуск ATL через SSAP не розбудив панель")
+            except Exception as e:
+                log("ssap launch wake failed",repr(e)); errs.append("запуск ATL через SSAP: "+str(e)[:120])
         ok,out=_luna_try("luna://com.webos.service.tvpower/power/"+meth,{})
-        if ok: return True,("екран телевізора увімкнено" if meth=="turnOnScreen" else "екран телевізора вимкнено, менеджер лишається живим")
-        return False,"webOS не дозволив керувати екраном з менеджера: "+out[:240]
+        if ok: return True,("екран телевізора увімкнено" if want_on else "екран телевізора вимкнено, менеджер лишається живим")
+        return False,("Межа чесно: ця прошивка webOS забороняє "+meth+" навіть спареному SSAP, а дозволені SSAP-шляхи (стан живлення, Power, запуск ATL) панель не перемкнули. "
+                      +("Розбудити може фізичний пульт або Wake-on-LAN, якщо телевізор повністю вимкнений." if want_on else
+                        "Повне вимкнення телевізора не роблю замість панелі: воно вб'є менеджер.")
+                      +" Деталі: "+"; ".join(errs)[:300])
     if action=="launch_atl":
         try:
             ssap_request("ssap://system.launcher/launch",{"id":MANAGER_ID}); return True,"ATL WebOS відкрито на телевізорі (SSAP)"
@@ -5232,10 +5269,11 @@ def _auto_send(appid,why,sender):
     return 1 if ok else 0
 
 
-# ---- Muse control relay: secure outbound only, PIN consent, revocable, no unauthenticated ----
-# TV polls a secret ntfy topic outbound (no inbound port). Enabling requires the PIN-authenticated
-# manager page + typing the PIN shown on TV; that generates a 256-bit pairing token shown once
-# to give Muse. Every command must carry HMAC-SHA256(token, canonical json), fresh ts, unique
+# ---- Muse control relay: secure outbound only, TV-OK consent, revocable, no unauthenticated ----
+# TV polls a secret ntfy topic outbound (no inbound port). Enabling is the big
+# «Підключити Muse» button on the TV screen itself: remote OK is physical consent,
+# PIN is shown big on TV, nobody types it. A 256-bit pairing token is shown on the
+# manager page for 10 minutes to copy to Muse. Every command must carry HMAC-SHA256(token, canonical json), fresh ts, unique
 # nonce; anything else is dropped and audited. Revoke deletes/rotates the token at once.
 # Whitelist only: log, launch, stop, screenshot, tap, key, install (catalog id or https .apk/.ipk).
 import hmac as _hmac
@@ -5243,8 +5281,10 @@ def _relay_path(): return os.path.join(RUN,"claude-relay.json")
 def relay_state():
     try: st=json.load(open(_relay_path()))
     except Exception: st={}
+    fresh=bool(st.get("enabled") and st.get("token") and float(st.get("token_until") or 0)>time.time())
     return {"enabled":bool(st.get("enabled") and st.get("token")),"pin":st.get("pin") or "",
-            "since":st.get("since") or 0,"last":st.get("last") or ""}
+            "since":st.get("since") or 0,"last":st.get("last") or "",
+            "token":st.get("token") if fresh else ""}
 def _relay_save(st):
     os.makedirs(RUN,exist_ok=True); _publish(_relay_path(),json.dumps(st),0o600)
 def relay_pin():
@@ -5252,18 +5292,41 @@ def relay_pin():
     if not st["pin"]:
         st["pin"]="%06d"%(secrets.randbelow(900000)+100000); _relay_save(st)
     return st["pin"]
-def relay_enable(pin):
+def _relay_publish_tv():
     st=relay_state()
-    if not pin or not _hmac.compare_digest(str(pin),relay_pin()):
-        return False,"Невірний PIN з екрана телевізора"
-    token=secrets.token_hex(32)
-    _relay_save({"enabled":True,"token":token,"pin":"","since":int(time.time()),"seen":[]})
-    status("керування Muse увімкнено (відкликається в менеджері)")
-    return True,json.dumps({"token":token,"msg":"Дай цей токен Muse один раз. Відкликання: кнопка в менеджері, токен одразу мертвий."},ensure_ascii=False)
+    try:
+        os.makedirs(RUN,exist_ok=True)
+        _publish(os.path.join(RUN,"claude-relay.txt"),
+                 ("on\t%s\n"%st["pin"]) if st["enabled"] else "off\t\n",0o644)
+    except OSError as e: log("claude relay tv state not written",repr(e))
+def relay_enable_tv():
+    """Big «Підключити Muse» button + remote OK on the TV: consent by physical
+    presence, PIN shown big on the TV, no typing anywhere. Pressing again revokes."""
+    if relay_state()["enabled"]: return relay_revoke()
+    pin="%06d"%(secrets.randbelow(900000)+100000); token=secrets.token_hex(32)
+    _relay_save({"enabled":True,"token":token,"pin":pin,"since":int(time.time()),
+                 "token_until":int(time.time())+600,"seen":[]})
+    _relay_publish_tv()
+    status("Muse підключено. PIN Muse: %s. Токен для Muse — на сторінці менеджера 10 хвилин, скопіюй його Muse. OK на тій самій кнопці відключає."%pin)
+    return True,json.dumps({"pin":pin,"token":token,
+        "msg":"Muse підключено. PIN %s великими цифрами на телевізорі. Скопіюй токен Muse один раз."%pin},ensure_ascii=False)
+def relay_enable(pin=None):
+    # Legacy endpoint name: PIN typing is gone; TV OK / big page button is consent.
+    return relay_enable_tv()
 def relay_revoke():
     _relay_save({"enabled":False,"token":"","pin":"","since":0,"seen":[]})
+    _relay_publish_tv()
     status("керування Muse відкликано")
     return True,"Керування Muse відкликано, токен видалено."
+def tv_claude_loop():
+    """nrui big button writes run/claude-connect.req on remote OK/click."""
+    req=os.path.join(RUN,"claude-connect.req"); _relay_publish_tv()
+    while True:
+        time.sleep(0.5)
+        if not os.path.exists(req): continue
+        try: os.remove(req)
+        except OSError: continue
+        ok,msg=relay_enable_tv(); log("claude tv button",ok,str(msg)[:120])
 def _relay_topic(token,suffix=""):
     return "atl-relay-"+hashlib.sha256(token.encode()).hexdigest()[:40]+suffix
 def _relay_canon(env):
@@ -5569,6 +5632,7 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 .sumbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
 .sumbar .t{font-size:13px;font-weight:700;min-width:0;overflow-wrap:anywhere}.sumbar span{display:flex;gap:8px}
 .sumbar button{padding:7px 14px;font-size:13px}
+.bigbtn{font-size:24px;padding:20px 28px;border-radius:18px;width:100%}.pinbig{font-size:56px;font-weight:800;letter-spacing:10px;text-align:center;color:var(--acc);margin:12px 0}#relaytoken{font-size:15px;padding:16px;min-height:56px}
 #sumbox{width:100%;min-height:180px;margin-top:6px;background:var(--card2);color:var(--fg);border:1px solid var(--line);border-radius:12px;font:12px ui-monospace,monospace;padding:10px}
 """
 
@@ -5578,7 +5642,7 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=relay></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
 <div class=card><h2>Пульт і екран телевізора</h2>
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
-<div class=hint>Панель темна, але менеджер живий: «Увімкнути екран» будить тільки панель. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
+<div class=hint>Панель темна, але менеджер живий: «Увімкнути екран»: turnOnScreen ця прошивка може забороняти навіть спареному SSAP — тоді пробуються дозволені SSAP-шляхи (стан живлення, Power, запуск ATL), а якщо панель не перемкнулася, чесно скажу межу: фізичний пульт або Wake-on-LAN. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
 <div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
 <div style="text-align:center;margin:10px 0"><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none">
 <div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
@@ -5751,11 +5815,11 @@ async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:
 async function lsset(e){const j=await api('/api/general',JSON.stringify({logsend:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 
 
-function relayCard(r){const e=$('relay');if(!e)return;
- if(r&&r.enabled){e.innerHTML='<div class=card><div class=msg ok>Керування Muse увімкнено</div><div class=hint>Тільки підписані команди: лог, запуск, скріншот, тап, встановлення. Без токена ніхто не керує.</div><div class=btns><button class=bad onclick="relayRevoke()">Відкликати керування Muse</button></div></div>';return}
- e.innerHTML='<div class=card><div class=lbl>Керування Muse</div><div class=hint>PIN з екрана телевізора підтверджує згоду. Потім отримаєш токен один раз для Muse. Відкликання вбиває токен одразу.</div><div class=btns><button class=ghost onclick="relayPin()">Показати PIN на телевізорі</button></div><div class=urlrow><input type=text id=relaypin placeholder="PIN з телевізора"><button onclick="relayEnable()">Увімкнути</button></div><div class=msg id=relaymsg></div></div>'}
-async function relayPin(){await api('/api/relay-pin-show','{}')}
-async function relayEnable(){const j=await api('/api/relay-enable',JSON.stringify({pin:$('relaypin').value}));let r={};try{r=JSON.parse(j.msg)}catch(e){}$('relaymsg').textContent=r.token?('Токен для Muse: '+r.token):(j.msg||'');refresh()}
+function relayCard(r){const e=$('relay');if(!e)return;const old=$('relaytoken');if(r&&r.enabled&&old&&old.value===(r.token||''))return;
+ if(r&&r.enabled){e.innerHTML='<div class=card><div class=msg ok>Керування Muse увімкнено</div><div class=pinbig>'+esc(r.pin||'')+'</div><div class=hint>PIN Muse великими цифрами на телевізорі. Вводити нічого не треба.</div>'+(r.token?'<div class=hint>Токен для Muse (показується 10 хвилин після підключення):</div><div class=urlrow><input id=relaytoken readonly value="'+esc(r.token)+'"><button onclick="relayCopy()">Копіювати токен</button></div>':'<div class=hint>Токен уже показано раніше. Щоб отримати новий: відключи і підключи знову кнопкою на телевізорі.</div>')+'<div class=hint>Тільки підписані команди: лог, запуск, скріншот, тап, встановлення. Без токена ніхто не керує.</div><div class=btns><button class=bad onclick="relayRevoke()">Відкликати керування Muse</button></div><div class=msg id=relaymsg></div></div>';return}
+ e.innerHTML='<div class=card><div class=lbl>Керування Muse</div><div class=hint>На телевізорі велика кнопка «Підключити Muse» — натисни OK на пульті. PIN з’явиться великими цифрами, вводити нічого не треба. Або та сама велика кнопка тут:</div><div class=btns><button class=bigbtn onclick="relayEnable()">Підключити Muse</button></div><div class=msg id=relaymsg></div></div>'}
+async function relayEnable(){const j=await api('/api/relay-enable','{}');let r={};try{r=JSON.parse(j.msg)}catch(e){}await refresh();const m=$('relaymsg');if(m)m.textContent=r.pin?('Підключено. PIN Muse: '+r.pin):(j.msg||'')}
+async function relayCopy(){const t=$('relaytoken');if(!t)return;t.focus();t.select();try{await navigator.clipboard.writeText(t.value)}catch(e){document.execCommand('copy')}const m=$('relaymsg');if(m)m.textContent='Токен скопійовано — встав його Muse.'}
 async function relayRevoke(){await api('/api/relay-revoke','{}');refresh()}
 function autologCard(a){const e=$('autolog');if(!e)return;if(!a||!a.pending||a.asked){e.innerHTML='';return}
  e.innerHTML='<div class=card><div class=msg ok>Був '+esc(a.pending)+'. Увімкнути авто-лог?</div><div class=hint>Один раз питаю. Так: після закриття кожного застосунку і оновлень очищений лог піде сам, без кнопок і Submit, на екрані тільки номер. Ні: не надсилаю і більше не питаю.</div><div class=btns><button onclick="autologOptin(true)">Так, авто-лог</button><button class=ghost onclick="autologOptin(false)">Ні</button></div></div>'}
@@ -5833,9 +5897,9 @@ applyLang();refresh();setInterval(refresh,3000);
 LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%s
 .pin{max-width:380px;margin:12vh auto;text-align:center}.pin img{width:96px;border-radius:22px}
-.pin input{font-size:34px;letter-spacing:12px;text-align:center;width:220px;padding:12px;border-radius:14px;border:1px solid var(--line);background:var(--card2);color:var(--fg);margin:18px 0}
+.pin input{font-size:52px;letter-spacing:16px;text-align:center;width:min(88vw,360px);min-height:96px;padding:20px;border-radius:20px;border:3px solid var(--acc);background:var(--card2);color:var(--fg);margin:18px 0;outline:none}.pin input:focus{box-shadow:0 0 0 5px #fff}.pin button{font-size:24px;padding:18px 34px;border-radius:16px;min-height:72px}
 </style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p><p style="color:var(--mut);font-size:14px">The connection is not encrypted. The PIN and the login end when ATL WebOS closes on the TV.</p>
-<form method=post action=/pin><input name=pin inputmode=numeric maxlength=4 autocomplete=off autofocus><br><button>Continue</button></form>%s</div></body></html>"""
+<form method=post action=/pin><input id=pin name=pin type=text inputmode=numeric pattern="[0-9]*" enterkeyhint=go maxlength=4 autocomplete=one-time-code autofocus aria-label=PIN><br><button>Continue</button></form><script>const p=document.getElementById("pin");p.focus();p.click();document.addEventListener("click",()=>p.focus(),{once:true})</script>%s</div></body></html>"""
 
 _session_secret = secrets.token_hex(24)
 _remembered_secret = {"v": None}
@@ -6063,9 +6127,9 @@ class H(http.server.BaseHTTPRequestHandler):
             elif path.path == "/api/self-update-install":
                 ok, msg = work(self_update_install, body.get("confirm") is True)
             elif path.path == "/api/relay-pin-show":
-                status("PIN керування Muse: "+relay_pin()); ok,msg=True,"PIN показано на екрані телевізора"
+                ok,msg=relay_enable_tv()
             elif path.path == "/api/relay-enable":
-                ok, msg = relay_enable(str(body.get("pin","")))
+                ok, msg = relay_enable_tv()
             elif path.path == "/api/relay-revoke":
                 ok, msg = relay_revoke()
             elif path.path == "/api/autolog-optin":
@@ -6241,7 +6305,7 @@ def main():
     threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
     threading.Thread(target=tv_sendlog_loop, daemon=True).start()
-    threading.Thread(target=relay_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
+    threading.Thread(target=relay_loop, daemon=True).start(); threading.Thread(target=tv_claude_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     threading.Thread(target=pending_installs_watch, daemon=True).start()  # YouTube/web update visible: toast+status
