@@ -1,0 +1,76 @@
+<!doctype html><html lang="uk"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Мій пульт ТВ</title>
+<style>body{font-family:system-ui;background:#0b1220;color:#e8eef8;margin:0;padding:16px}
+button{background:#22c55e;color:#05200f;border:0;border-radius:14px;padding:16px;font-size:18px;font-weight:700;margin:4px}
+.ghost{background:#1e293b;color:#e8eef8}input{font-size:22px;padding:16px;border-radius:14px;width:90%;margin:8px 0}
+#wrap{position:relative;background:#000;border-radius:14px}#wrap.full{position:fixed;inset:0;z-index:99;display:flex;align-items:center;justify-content:center}
+#scr{max-width:100%;touch-action:none}#wrap.full #scr{width:100vw;height:100dvh;object-fit:contain}
+#close{display:none;position:absolute;top:12px;right:12px;z-index:100}#wrap.full #close{display:block}
+.grid{display:grid;grid-template-columns:repeat(3,84px);justify-content:center}</style></head><body>
+<h1>Мій пульт ТВ</h1>
+<div id="login"><p>Введи свій пароль, заданий у менеджері на телевізорі.</p>
+<input type="password" id="pw" autocomplete="current-password" placeholder="Пароль">
+<button onclick="login()">Увійти</button></div>
+<div id="main" hidden>
+<div id="wrap"><button id="close" onclick="fullOff()">✕ Закрити</button><img id="scr" alt="Екран телевізора"></div>
+<div><button onclick="shot()">Показати екран</button><button onclick="full()">На весь екран</button></div>
+<div class="grid"><span></span><button onclick="key('up')">▲</button><span></span>
+<button onclick="key('left')">◀</button><button onclick="key('ok')">OK</button><button onclick="key('right')">▶</button>
+<span></span><button onclick="key('down')">▼</button><span></span></div>
+<div><button class="ghost" onclick="key('back')">Назад</button><button class="ghost" onclick="key('home')">Home</button>
+<button class="ghost" onclick="key('menu')">Menu</button><button class="ghost" onclick="key('voldown')">Гучн −</button>
+<button class="ghost" onclick="key('mute')">Mute</button><button class="ghost" onclick="key('volup')">Гучн +</button></div>
+<div id="apps"></div><p id="msg"></p></div>
+<script>
+const BASES=["https://ntfy.adminforge.de","https://ntfy.hostux.net","https://ntfy.envs.net"];
+let token="";
+const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join("");
+async function sha(t){return hex(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(t)))}
+async function hmac(key,msg){const k=await crypto.subtle.importKey("raw",new TextEncoder().encode(key),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+ return hex(await crypto.subtle.sign("HMAC",k,new TextEncoder().encode(msg)))}
+function canon(o){if(Array.isArray(o))return"["+o.map(canon).join(",")+"]";
+ if(o&&typeof o==="object")return"{"+Object.keys(o).sort().map(k=>JSON.stringify(k)+":"+canon(o[k])).join(",")+"}";
+ return JSON.stringify(o)}
+async function topic(suf){return "atl-relay-"+(await sha(token)).slice(0,40)+(suf||"")}
+async function cmd(c,args){
+ const env={cmd:c,args:args||{},ts:Math.floor(Date.now()/1000),nonce:hex(crypto.getRandomValues(new Uint8Array(8)))};
+ env.sig=await hmac(token,canon({cmd:env.cmd,args:env.args,ts:env.ts,nonce:env.nonce}));
+ const t=await topic(""),tr=await topic("-r");
+ await Promise.allSettled(BASES.map(b=>fetch(b+"/"+t+"/publish?message="+encodeURIComponent(JSON.stringify(env)))));
+ const until=Date.now()+120000;
+ while(Date.now()<until){
+  for(const b of BASES){try{const r=await fetch(b+"/"+tr+"/json?poll=1&since="+(env.ts-5));
+   const txt=await r.text();
+   for(const line of txt.split("\n")){if(!line.trim())continue;
+    try{const resp=JSON.parse(JSON.parse(line).message||"{}");
+     if(resp.nonce===env.nonce)return resp}catch(e){}}}catch(e){}}
+  await new Promise(r=>setTimeout(r,3000))}
+ throw new Error("ТВ не відповів. Менеджер живий? Пароль той самий?")}
+function say(m){document.getElementById("msg").textContent=m}
+async function login(){token=await sha("atl-own-remote:"+document.getElementById("pw").value);
+ document.getElementById("login").hidden=true;document.getElementById("main").hidden=false;
+ try{const r=await cmd("status");const st=JSON.parse(r.msg);
+  document.getElementById("apps").innerHTML=st.apps.map(a=>'<button class="ghost" onclick="launch(\''+a.id+'\')">'+a.title+'</button>').join("");
+  say("Підключено, версія "+st.version);shot()}catch(e){say(e.message)}}
+async function launch(id){try{const r=await cmd("launch",{id});say(r.msg);setTimeout(shot,4000)}catch(e){say(e.message)}}
+async function key(k){try{const r=await cmd("key",{key:k});say(r.msg);setTimeout(shot,1500)}catch(e){say(e.message)}}
+async function shot(){try{const r=await cmd("screenshot");const j=JSON.parse(r.msg);
+ let u=j.screenshot_b64_url;if(u.includes("dpaste.com")&&!u.endsWith("/raw"))u=u.replace(/\/?$/,"/raw");
+ const b64=(await (await fetch(u)).text()).trim();
+ document.getElementById("scr").src="data:image/jpeg;base64,"+b64;say("Екран оновлено")}catch(e){say("Екран: "+e.message)}}
+function full(){const w=document.getElementById("wrap");shot();
+ try{const r=w.requestFullscreen?w.requestFullscreen():null;
+  if(r&&r.catch)r.catch(()=>w.classList.add("full"));else if(!w.requestFullscreen)w.classList.add("full");
+  setTimeout(()=>{if(!document.fullscreenElement)w.classList.add("full")},400)}catch(e){w.classList.add("full")}}
+function fullOff(){document.getElementById("wrap").classList.remove("full");
+ if(document.fullscreenElement)document.exitFullscreen()}
+let down=null;const img=document.getElementById("scr");
+const pos=e=>{const r=img.getBoundingClientRect();return{x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),
+ y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}};
+img.addEventListener("pointerdown",e=>down=pos(e));
+img.addEventListener("pointerup",async e=>{if(!down)return;const p=pos(e);
+ const d=Math.hypot(p.x-down.x,p.y-down.y);
+ try{if(d<0.02)await cmd("tap",p);else await cmd("tap",{x:down.x,y:down.y,x2:p.x,y2:p.y})}catch(err){say(err.message)}
+ down=null;setTimeout(shot,1200)});
+</script></body></html>

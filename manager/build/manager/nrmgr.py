@@ -588,7 +588,11 @@ def tv_screen():
             except OSError: pass
             try:
                 pl=ssap_request(uri,{"path":path,"method":"DISPLAY","format":"JPG","width":960,"height":540},timeout=10)
-                data=grab(path)
+                data=b""
+                for _ in range(30):
+                    data=grab(path)
+                    if data: break
+                    time.sleep(0.1)
                 if data: log("tv screen ssap ok",uri,path,len(data)); return data,""
                 errs.append(uri.rsplit("/",2)[-2]+": "+str(pl)[:120])
             except Exception as e:
@@ -600,7 +604,11 @@ def tv_screen():
                 try: os.unlink(path)
                 except OSError: pass
                 ok,out=_luna_try("luna://%s/executeOneShot"%svc,{"path":path,"method":method,"format":"JPG","width":960,"height":540},timeout=10)
-                data=grab(path)
+                data=b""
+                for _ in range(30):
+                    data=grab(path)
+                    if data: break
+                    time.sleep(0.1)
                 if data: log("tv screen ok",svc,method,path,len(data)); return data,""
                 errs.append("%s %s: %s"%(svc,method,(out or "")[:120]))
                 if ok: break
@@ -777,8 +785,22 @@ def dev_log(appid, name, tail=200):
 def dev_launch(appid, params=None):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
+    # SSAP launcher brings the app to the foreground; Luna launch can start it hidden.
+    try:
+        pl=ssap_request("ssap://system.launcher/launch",{"id":appid,"params":params or {}},timeout=8)
+        log("dev_launch ssap foreground",appid,pl)
+        return True,json.dumps({"foreground":"ssap","reply":pl},ensure_ascii=False)[:500]
+    except Exception as e:
+        log("dev_launch ssap failed, luna fallback",appid,repr(e))
     r = lunapub("luna://com.webos.applicationManager/launch", {"id": appid, "params": params or {}}, wait_ms=5000)
     return bool(r and r.get("returnValue")), json.dumps(r)[:500]
+def foreground_app():
+    for uri in ("ssap://com.webos.applicationManager/getForegroundAppInfo",
+                "ssap://system.launcher/getForegroundAppInfo"):
+        try:
+            pl=ssap_request(uri,timeout=5); log("foreground",uri,pl); return pl
+        except Exception as e: log("foreground failed",uri,repr(e))
+    return {}
 
 
 def dev_stop(appid):
@@ -5047,10 +5069,10 @@ def _multipart(fields, filename, data):
     out.write(("\r\n--%s--\r\n" % boundary).encode())
     return out.getvalue(), "multipart/form-data; boundary=" + boundary
 
-def _upload_log_text(text, filename):
+def _upload_log_text(text, filename, order=None):
     """Try the anonymous expiring uploaders; return (url, service) or (None, last error)."""
     errors = []
-    for svc in LOG_UPLOADERS:
+    for svc in (order or LOG_UPLOADERS):
         try:
             if svc == "litterbox":
                 body, ctype = _multipart({"reqtype": "fileupload", "time": "72h"}, filename,
@@ -5382,19 +5404,25 @@ def relay_verify(env,token,seen,now=None):
     want=_hmac.new(token.encode(),_relay_canon(env),hashlib.sha256).hexdigest()
     if not _hmac.compare_digest(sig,want): return False,"bad hmac"
     return True,""
+def _resolve_app(ref):
+    ref=str(ref or "")
+    if ref=="all": return ref
+    for a in installed():
+        if ref in (a["id"],a["title"],a.get("pkg") or ""): return a["id"]
+    return ref
 def relay_exec(env):
     cmd,args=env["cmd"],env.get("args") or {}
-    if cmd=="status": return True,json.dumps({"version":manager_version(),"apps":[a["title"] for a in installed()]},ensure_ascii=False)
-    if cmd=="log": return send_log(str(args.get("id","all")))
-    if cmd=="launch": return dev_launch(str(args.get("id","")))
-    if cmd=="stop": return dev_stop(str(args.get("id","")))
-    if cmd=="tap": return tv_remote("tap",args)
+    if cmd=="status": return True,json.dumps({"version":manager_version(),"foreground":foreground_app(),"apps":[{"title":a["title"],"id":a["id"],"pkg":a.get("pkg") or ""} for a in installed()]},ensure_ascii=False)
+    if cmd=="log": return send_log(_resolve_app(args.get("id","all")))
+    if cmd=="launch": return dev_launch(_resolve_app(args.get("id","")))
+    if cmd=="stop": return dev_stop(_resolve_app(args.get("id","")))
+    if cmd=="tap": return tv_remote("swipe" if "x2" in args else "tap",args)
     if cmd=="key": return tv_remote(str(args.get("key","")),args)
     if cmd=="screenshot":
         data,err=tv_screen()
         if not data: return False,err
-        url,svc=_upload_log_text(base64.b64encode(data).decode(),"tv-screen.jpg.b64.txt")
-        return bool(url),json.dumps({"screenshot_b64_url":url,"bytes":len(data)},ensure_ascii=False) if url else svc
+        url,svc=_upload_log_text(base64.b64encode(data).decode(),"tv-screen.jpg.b64.txt",order=("dpaste","litterbox"))
+        return bool(url),json.dumps({"screenshot_b64_url":url,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()[:16],"ts":int(time.time()),"foreground":foreground_app()},ensure_ascii=False) if url else svc
     if cmd=="install":
         cid=str(args.get("catalog") or ""); url=str(args.get("url") or "")
         if cid: return catalog_install(cid)
@@ -5402,33 +5430,57 @@ def relay_exec(env):
             return ipk_from_url(url) if ".ipk" in url else _web_update_install(url,str(args.get("package") or ""))
         return False,"install: catalog id or https .apk/.ipk only"
     return False,"cmd not allowed"
+OWN_REMOTE_LINK="https://sideb0t.github.io/WebOS-ATL/remote.html"
+def _own_path(): return os.path.join(RUN,"own-remote.json")
+def own_remote_state():
+    try: st=json.load(open(_own_path()))
+    except Exception: st={}
+    return {"enabled":bool(st.get("enabled") and st.get("token")),"link":OWN_REMOTE_LINK}
+def own_remote_set(password):
+    password=str(password or "")
+    if len(password)<6: return False,"Пароль мінімум 6 символів."
+    token=hashlib.sha256(("atl-own-remote:"+password).encode()).hexdigest()
+    os.makedirs(RUN,exist_ok=True)
+    _publish(_own_path(),json.dumps({"enabled":True,"token":token,"seen":[]}),0o600)
+    return True,"Власний пульт увімкнено. Посилання: "+OWN_REMOTE_LINK+" — відкрий звідусіль і введи свій пароль."
+def own_remote_off():
+    os.makedirs(RUN,exist_ok=True)
+    _publish(_own_path(),json.dumps({"enabled":False,"token":"","seen":[]}),0o600)
+    return True,"Власний пульт вимкнено."
 def relay_loop():
     since="all"
     while True:
+        chans=[]
         try:
             st=json.load(open(_relay_path()))
-        except Exception: st={}
-        if not st.get("enabled") or not st.get("token"):
-            time.sleep(5); continue
-        token=st["token"]; seen=st.get("seen") or []
+            if st.get("enabled") and st.get("token"): chans.append((st["token"],st,_relay_save))
+        except Exception: pass
         try:
-            lines=_ntfy_poll(_relay_topic(token),since)
-            since=str(int(time.time()))
-            for line in lines:
-                try: env=json.loads(line or "{}")
-                except Exception: continue
-                ok,why=relay_verify(env,token,seen)
-                log("claude relay cmd",env.get("cmd"),"ok" if ok else "REJECTED "+why)
-                if not ok: continue
-                seen=(seen+[str(env["nonce"])])[-200:]; st["seen"]=seen; st["last"]=env["cmd"]; _relay_save(st)
-                ok2,msg=work(relay_exec,env) if False else relay_exec(env)
-                resp={"nonce":env["nonce"],"ok":ok2,"msg":str(msg)[:3500],"ts":int(time.time())}
-                resp["sig"]=_hmac.new(token.encode(),json.dumps({k:resp[k] for k in ("nonce","ok","msg","ts")},sort_keys=True,ensure_ascii=False).encode(),hashlib.sha256).hexdigest()
-                if not _ntfy_publish(_relay_topic(token,"-r"),json.dumps(resp,ensure_ascii=False)):
-                    log("claude relay reply publish failed all bases")
-                status("Помічник: %s %s"%(env["cmd"],"готово" if ok2 else "помилка"))
-        except Exception as e:
-            log("claude relay poll failed",repr(e)[:160]); time.sleep(10)
+            ost=json.load(open(_own_path()))
+            if ost.get("enabled") and ost.get("token"):
+                chans.append((ost["token"],ost,lambda v:_publish(_own_path(),json.dumps(v),0o600)))
+        except Exception: pass
+        if not chans:
+            time.sleep(5); continue
+        for token,st,save in chans:
+            seen=list(st.get("seen") or [])
+            try:
+                lines=_ntfy_poll(_relay_topic(token),since)
+                for line in lines:
+                    try: env=json.loads(line or "{}")
+                    except Exception: continue
+                    ok,why=relay_verify(env,token,seen)
+                    log("relay cmd",env.get("cmd"),"ok" if ok else "REJECTED "+why)
+                    if not ok: continue
+                    seen=(seen+[str(env["nonce"])])[-200:]; st["seen"]=seen; st["last"]=env["cmd"]; save(st)
+                    ok2,msg=relay_exec(env)
+                    resp={"nonce":env["nonce"],"ok":ok2,"msg":str(msg)[:3500],"ts":int(time.time())}
+                    resp["sig"]=_hmac.new(token.encode(),json.dumps({k:resp[k] for k in ("nonce","ok","msg","ts")},sort_keys=True,ensure_ascii=False).encode(),hashlib.sha256).hexdigest()
+                    if not _ntfy_publish(_relay_topic(token,"-r"),json.dumps(resp,ensure_ascii=False)):
+                        log("relay reply publish failed all bases")
+            except Exception as e:
+                log("relay poll failed",repr(e)[:160]); time.sleep(5)
+        since=str(int(time.time()))
         time.sleep(3)
 
 
@@ -5670,7 +5722,8 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 .sumbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
 .sumbar .t{font-size:13px;font-weight:700;min-width:0;overflow-wrap:anywhere}.sumbar span{display:flex;gap:8px}
 .sumbar button{padding:7px 14px;font-size:13px}
-#tvwrap:fullscreen{display:flex;align-items:center;justify-content:center}#tvwrap:fullscreen img{width:100%;height:100%;object-fit:contain;border-radius:0}
+#tvwrap:fullscreen{display:flex;align-items:center;justify-content:center;background:#000}#tvwrap:fullscreen img{width:100%;height:100%;object-fit:contain;border-radius:0}
+#tvwrap.tvfull{position:fixed;inset:0;z-index:9999;background:#000;display:flex;align-items:center;justify-content:center;border-radius:0!important}#tvwrap.tvfull img{width:100vw;height:100dvh;object-fit:contain;border-radius:0!important}#tvclose{display:none;position:absolute;top:14px;right:14px;z-index:10000;font-size:20px;padding:12px 18px}#tvwrap.tvfull #tvclose{display:block}
 .bigbtn{font-size:24px;padding:20px 28px;border-radius:18px;width:100%}.pinbig{font-size:56px;font-weight:800;letter-spacing:10px;text-align:center;color:var(--acc);margin:12px 0}#relaytoken{font-size:15px;padding:16px;min-height:56px}
 #sumbox{width:100%;min-height:180px;margin-top:6px;background:var(--card2);color:var(--fg);border:1px solid var(--line);border-radius:12px;font:12px ui-monospace,monospace;padding:10px}
 """
@@ -5678,12 +5731,12 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
 <header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
-<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=relay></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
+<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=relay></div><div id=ownremote></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
 <div class=card><h2>Пульт і екран телевізора</h2>
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
 <div class=hint>Панель темна, але менеджер живий: «Увімкнути екран»: turnOnScreen ця прошивка може забороняти навіть спареному SSAP — тоді пробуються дозволені SSAP-шляхи (стан живлення, Power, запуск ATL), а якщо панель не перемкнулася, чесно скажу межу: фізичний пульт або Wake-on-LAN. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
 <div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
-<div style="text-align:center;margin:10px 0"><div id=tvwrap style="background:#000;border-radius:12px"><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none"></div>
+<div style="text-align:center;margin:10px 0"><div id=tvwrap style="background:#000;border-radius:12px"><button id=tvclose onclick="tvFullOff()">✕ Закрити</button><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none"></div>
 <div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button onclick="tvFull()">На весь екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
 <div style="display:grid;grid-template-columns:repeat(3,72px);gap:8px;justify-content:center">
 <span></span><button onclick="tvRemote('up')">▲</button><span></span>
@@ -5910,11 +5963,20 @@ function catalogCard(items,updates){if(!items)return '<div class=empty>Loading..
 function pendingCard(items){const card=$('pendcard');if(!items||!items.length){card.hidden=true;return}
  card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+(p.kind=='web'?'Сторінка оновлення: ':'')+esc(p.data)+'</span></div><div class=hint>'+esc(p.hint||'')+'</div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
 let tvTimer=null,tvTouch=null;
+function ownRemoteCard(o){const e=$('ownremote');if(!e)return;window._ownLink=(o&&o.link)||'';
+ e.innerHTML='<div class=card><h2>Мій пульт звідусіль</h2><div class=hint>'+(o&&o.enabled?'Увімкнено. Відкрий посилання з будь-якого місця і введи свій пароль:':'Задай свій пароль (мінімум 6 символів). Потім пульт, екран, тапи і клавіші працюють звідусіль за посиланням і паролем.')+'</div>'
+ +(o&&o.enabled?'<div class=msg ok style="word-break:break-all">'+esc(o.link)+'</div><div class=btns><button onclick="navigator.clipboard&&navigator.clipboard.writeText(window._ownLink)">Копіювати посилання</button><button class=ghost onclick="ownRemoteOff()">Вимкнути</button></div>':'')
+ +'<div class=urlrow><input type=password id=ownpw placeholder="Мій пароль" autocomplete=new-password><button onclick="ownRemoteSet()">'+(o&&o.enabled?'Змінити пароль':'Увімкнути')+'</button></div><div class=msg id=ownmsg></div></div>'}
+async function ownRemoteSet(){const v=$('ownpw').value;const j=await api('/api/own-remote',JSON.stringify({password:v}));$('ownmsg').textContent=j.msg||'';refresh()}
+async function ownRemoteOff(){await api('/api/own-remote',JSON.stringify({off:true}));refresh()}
 async function tvRemote(a,extra){const m=$('tvmsg');try{const j=await (await fetch('/api/tv-remote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action:a},extra||{}))})).json();m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err')}catch(e){m.textContent='менеджер недоступний';m.className='msg err'}}
 function tvScreen(on){const img=$('tvscreen');if(tvTimer){clearInterval(tvTimer);tvTimer=null}if(!on){img.removeAttribute('src');return}
  const load=()=>{img.src='/api/tv-screen?t='+Date.now()};load();tvTimer=setInterval(load,700);
  img.onerror=async()=>{let m='Екран недоступний: спочатку Wake / увімкни екран, або webOS забороняє capture.';try{const j=await (await fetch('/api/tv-screen')).json();if(j.msg)m=j.msg}catch(e){}$('tvmsg').textContent=m;$('tvmsg').className='msg err';if(tvTimer){clearInterval(tvTimer);tvTimer=null}}}
-function tvFull(){const w=$('tvwrap');tvScreen(true);if(w.requestFullscreen)w.requestFullscreen();else if(w.webkitRequestFullscreen)w.webkitRequestFullscreen()}
+function tvFullOff(){const w=$('tvwrap');w.classList.remove('tvfull');document.body.style.overflow='';if(document.fullscreenElement)document.exitFullscreen()}
+function tvFull(){const w=$('tvwrap');tvScreen(true);const fb=()=>{w.classList.add('tvfull');document.body.style.overflow='hidden';window.scrollTo(0,0)};
+ try{const r=w.requestFullscreen?w.requestFullscreen():null;if(r&&r.catch)r.catch(fb);else if(!w.requestFullscreen)fb();
+ setTimeout(()=>{if(!document.fullscreenElement&&!w.classList.contains('tvfull'))fb()},400)}catch(e){fb()}}
 (function(){const img=document.getElementById('tvscreen');if(!img)return;
  const pos=e=>{const r=img.getBoundingClientRect();const t=e.touches?e.touches[0]:e;return{x:Math.max(0,Math.min(1,(t.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(t.clientY-r.top)/r.height))}};
  img.addEventListener('pointerdown',e=>{tvTouch=pos(e)});img.addEventListener('pointerup',e=>{if(!tvTouch)return;const p=pos(e);const d=Math.hypot(p.x-tvTouch.x,p.y-tvTouch.y);
@@ -5925,7 +5987,7 @@ function diagCard(d){if(!d||!d.lights)return '<div class=empty>Loading...</div>'
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>'+t('cantreach')+'</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);autologCard(s.autolog);relayCard(s.relay);
+ $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);autologCard(s.autolog);relayCard(s.relay);ownRemoteCard(s.own_remote);
  if(s.general&&s.general.uilang&&s.general.uilang!=LANG){LANG=s.general.uilang;applyLang();last='';lastGen=''}
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
@@ -6078,7 +6140,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
-                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history(), "autolog": autolog_state(), "relay": relay_state()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history(), "autolog": autolog_state(), "relay": relay_state(), "own_remote": own_remote_state()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):
@@ -6174,6 +6236,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = relay_revoke()
             elif path.path == "/api/autolog-optin":
                 ok, msg = autolog_optin(body.get("accept") is True)
+            elif path.path == "/api/own-remote":
+                ok, msg = own_remote_off() if body.get("off") else own_remote_set(body.get("password"))
             elif path.path == "/api/send-log":
                 ok, msg = work(send_log, str(body.get("id", "all")))
             elif path.path == "/api/alfabox-install":
