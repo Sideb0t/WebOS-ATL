@@ -54,18 +54,32 @@ S.register('arm', function (m) {
 // is enabled and the manager is not running, it launches the manager (overlay/dark
 // state is restored by the manager itself, no power toggle).
 var fs = require('fs');
+var cp = require('child_process');
 var APP = 'io.github.sarahahzub.webosatl';
 var RUN = '/media/developer/apps/usr/palm/applications/' + APP + '/run/';
 function relayEnabled() {
-	try {
-		var a = JSON.parse(fs.readFileSync(RUN + 'claude-relay.json', 'utf8'));
-		if (a.enabled && a.token) return true;
-	} catch (e) {}
-	try {
-		var b = JSON.parse(fs.readFileSync(RUN + 'own-remote.json', 'utf8'));
-		if (b.enabled && b.token) return true;
-	} catch (e) {}
-	return false;
+	// Permanent access (283): the jailed service may be unable to read the
+	// manager's run/*.json (282 watchdog never revived the manager live, and a
+	// failed read here silently disabled it). Revive unless the manager wrote
+	// an explicit watchdog-off flag (both relay and own remote disabled).
+	try { fs.statSync('/tmp/atl-watchdog-off'); return false; } catch (e) {}
+	try { fs.statSync(RUN + 'watchdog-off'); return false; } catch (e) {}
+	return true;
+}
+// Close/launch through luna-send-pub, not S.call: a jailed developer service
+// is denied applicationManager methods on the bus ("Denied method call", the
+// same reason the clean helper uses luna-send-pub for appInstallService).
+// 282 used S.call here, so close/launch likely never reached webOS.
+function lunaPub(uri, params, cb) {
+	cp.execFile('/usr/bin/luna-send-pub', ['-n', '1', '-w', '10000', uri, JSON.stringify(params)],
+		{ timeout: 20000 }, function (e, so, se) {
+			var out = String(so || '') + String(se || '');
+			if (/returnValue.: ?true/.test(out)) { cb({ payload: { returnValue: true, via: 'luna-send-pub', out: out.slice(0, 200) } }); return; }
+			callWhileActive(uri, params, function (r) {
+				var pl = r.payload || {}; pl.via = 'bus'; pl.pubOut = out.slice(0, 200);
+				cb({ payload: pl });
+			});
+		});
 }
 function heartbeatAge() {
 	var best = -1, paths = ['/tmp/atl-manager-alive', RUN + 'manager-alive'];
@@ -84,7 +98,7 @@ function hold(name) {
 	return function () { if (released) return; released = true; complete(); };
 }
 function alog(s) {
-	try { fs.appendFileSync(RUN + 'autostart.log', new Date().toISOString() + ' ' + s + '\n'); } catch (e) {}
+	try { fs.appendFileSync(RUN + 'autostart.log', new Date().toISOString() + ' ' + s + '\n'); } catch (e) { try { fs.appendFileSync('/tmp/atl-autostart.log', new Date().toISOString() + ' ' + s + '\n'); } catch (e2) {} }
 }
 var watchdogRunning = false;
 function autostart(cb) {
@@ -102,7 +116,7 @@ function autostart(cb) {
 	var age = heartbeatAge();
 	alog('heartbeat stale age=' + Math.round(age) + 's, closing zombie then launching manager');
 	var launch = function (tries) {
-		callWhileActive('luna://com.webos.applicationManager/launch', { id: APP }, function (r2) {
+		lunaPub('luna://com.webos.applicationManager/launch', { id: APP }, function (r2) {
 			alog('launch reply ' + JSON.stringify(r2.payload || {}));
 			setTimeout(function () {
 				if (managerAlive()) { alog('manager revived, heartbeat fresh'); finish(true, 'manager revived'); return; }
@@ -113,7 +127,7 @@ function autostart(cb) {
 		});
 	};
 	var closeThenLaunch = function (tries) {
-		callWhileActive('luna://com.webos.applicationManager/closeByAppId', { id: APP }, function (r1) {
+		lunaPub('luna://com.webos.applicationManager/dev/closeByAppId', { id: APP }, function (r1) {
 			alog('close zombie reply ' + JSON.stringify(r1.payload || {}));
 			setTimeout(function () { launch(tries); }, 3000);
 		});
