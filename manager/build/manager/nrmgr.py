@@ -454,6 +454,16 @@ _TV_KEYS={"up":("UP",103),"down":("DOWN",108),"left":("LEFT",105),"right":("RIGH
 def tv_remote(action,body=None):
     body=body or {}; net=tv_network()
     if action=="wol": return wol_send(net.get("mac",""),net.get("ip",""))
+    if action=="sleep_panel":
+        _mode=""
+        try: _mode=open(os.path.join(RUN,"screenoff-mode.txt")).read().strip()
+        except OSError: pass
+        if _mode=="clock":
+            os.makedirs(RUN,exist_ok=True); _publish(os.path.join(RUN,"clock.req"),"on",0o644)
+            return True,"Годинник-заставка на чорному екрані, менеджер живий. Будь-яка клавіша прибирає."
+    if action=="wake_panel":
+        try: os.remove(os.path.join(RUN,"clock.req"))
+        except OSError: pass
     if action in ("wake_panel","sleep_panel"):
         want_on=(action=="wake_panel"); meth="turnOnScreen" if want_on else "turnOffScreen"
         def power_state():
@@ -5389,7 +5399,17 @@ def tv_screenoff_loop():
         if not os.path.exists(req): continue
         try: os.remove(req)
         except OSError: continue
-        ok,msg=tv_remote("sleep_panel"); log("tv screenoff button",ok,msg[:200]); status(msg)
+        mode=""
+        try: mode=open(os.path.join(RUN,"screenoff-mode.txt")).read().strip()
+        except OSError: pass
+        if mode=="clock":
+            _publish(os.path.join(RUN,"clock.req"),"on",0o644)
+            ok,msg=True,"Годинник-заставка на чорному екрані. Будь-яка клавіша пульта прибирає."
+        else:
+            try: os.remove(os.path.join(RUN,"clock.req"))
+            except OSError: pass
+            ok,msg=tv_remote("sleep_panel")
+        log("tv screenoff button",ok,msg[:200]); status(msg)
 def tv_claude_loop():
     """nrui big button writes run/claude-connect.req on remote OK/click."""
     req=os.path.join(RUN,"claude-connect.req"); _relay_publish_tv()
@@ -5681,6 +5701,7 @@ def dismiss_install(fname):
 # ------------------------------------------------------------------ web
 CSS = """
 :root{--bg:#0b0f14;--card:#151b23;--card2:#1c2430;--line:#263142;--fg:#e8eaf0;--mut:#93a0b4;--acc:#3ddc84;--acc2:#2bb86b;--bad:#ff7a7a}
+html.light{--bg:#f2f5f9;--card:#ffffff;--card2:#e8eef5;--line:#c9d4e2;--fg:#14202e;--mut:#5a6b7d;--bad:#c0392b}html.light body{background:var(--bg)}
 *{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(circle at 50% -20%,#1b2633,var(--bg) 60%);color:var(--fg);min-height:100vh}
 .wrap{max-width:860px;margin:0 auto;padding:20px 16px 60px}
 header{display:flex;align-items:center;gap:14px;margin:6px 0 18px}header img{width:52px;height:52px;border-radius:14px}
@@ -5739,12 +5760,12 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 
 PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
-<header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
+<header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><button class=ghost onclick="toggleTheme()" id=themebtn>☀ Світла</button><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
 <div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=relay></div><div id=ownremote></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
 <div class=card><h2>Пульт і екран телевізора</h2>
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
 <div class=hint>Панель темна, але менеджер живий: «Увімкнути екран»: turnOnScreen ця прошивка може забороняти навіть спареному SSAP — тоді пробуються дозволені SSAP-шляхи (стан живлення, Power, запуск ATL), а якщо панель не перемкнулася, чесно скажу межу: фізичний пульт або Wake-on-LAN. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
-<button class=bigbtn onclick="tvRemote('sleep_panel')">Вимкнути екран — панель темна, менеджер живий</button><div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
+<button class=bigbtn onclick="tvRemote('sleep_panel')">Вимкнути екран — панель темна, менеджер живий</button><div class=btns><button class=ghost onclick="screenMode('black')">Справжній чорний (панель вимкнена)</button><button class=ghost onclick="screenMode('clock')">Рухомий годинник-заставка</button></div><div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
 <div style="text-align:center;margin:10px 0"><div id=tvwrap style="background:#000;border-radius:12px"><button id=tvclose onclick="tvFullOff()">✕ Закрити</button><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none"></div>
 <div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button onclick="tvFull()">На весь екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
 <div style="display:grid;grid-template-columns:repeat(3,72px);gap:8px;justify-content:center">
@@ -5978,6 +5999,13 @@ function ownRemoteCard(o){const e=$('ownremote');if(!e)return;window._ownLink=(o
  +'<div class=urlrow><input type=password id=ownpw placeholder="Мій пароль" autocomplete=new-password><button onclick="ownRemoteSet()">'+(o&&o.enabled?'Змінити пароль':'Увімкнути')+'</button></div><div class=msg id=ownmsg></div></div>'}
 async function ownRemoteSet(){const v=$('ownpw').value;const j=await api('/api/own-remote',JSON.stringify({password:v}));$('ownmsg').textContent=j.msg||'';refresh()}
 async function ownRemoteOff(){await api('/api/own-remote',JSON.stringify({off:true}));refresh()}
+function toggleTheme(){const l=document.documentElement.classList.toggle('light');
+ try{localStorage.setItem('atl-theme',l?'light':'dark')}catch(e){}
+ $('themebtn').textContent=l?'🌙 Темна':'☀ Світла';
+ fetch('/api/theme',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({theme:l?'light':'dark'})}).catch(()=>{})}
+try{if(localStorage.getItem('atl-theme')=='light'){document.documentElement.classList.add('light')}}catch(e){}
+async function screenMode(m){const j=await api('/api/screen-mode',JSON.stringify({mode:m}));
+ $('tvmsg').textContent=j.msg||'';$('tvmsg').className='msg '+(j.ok?'ok':'err')}
 async function tvRemote(a,extra){const m=$('tvmsg');try{const j=await (await fetch('/api/tv-remote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action:a},extra||{}))})).json();m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err')}catch(e){m.textContent='менеджер недоступний';m.className='msg err'}}
 function tvScreen(on){const img=$('tvscreen');if(tvTimer){clearInterval(tvTimer);tvTimer=null}if(!on){img.removeAttribute('src');return}
  const load=()=>{img.src='/api/tv-screen?t='+Date.now()};load();tvTimer=setInterval(load,700);
@@ -6245,6 +6273,15 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = relay_revoke()
             elif path.path == "/api/autolog-optin":
                 ok, msg = autolog_optin(body.get("accept") is True)
+            elif path.path == "/api/theme":
+                th="light" if body.get("theme")=="light" else "dark"
+                os.makedirs(RUN,exist_ok=True); _publish(os.path.join(RUN,"theme.txt"),th,0o644)
+                ok,msg=True,"Тема: "+("світла" if th=="light" else "темна")
+            elif path.path == "/api/screen-mode":
+                mode="clock" if body.get("mode")=="clock" else "black"
+                os.makedirs(RUN,exist_ok=True); _publish(os.path.join(RUN,"screenoff-mode.txt"),mode,0o644)
+                ok,msg=True,("Заставка: рухомий годинник на чорному. Вимкнення екрана покаже його; будь-яка клавіша прибирає."
+                             if mode=="clock" else "Справжній чорний: панель вимикається, годинника нема, менеджер живий.")
             elif path.path == "/api/own-remote":
                 ok, msg = own_remote_off() if body.get("off") else own_remote_set(body.get("password"))
             elif path.path == "/api/send-log":

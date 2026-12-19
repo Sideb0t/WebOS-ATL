@@ -18,6 +18,7 @@ static gint64 note_until; /* a refusal to open an app stays on the status line u
 #define NLIGHTS 6
 static GtkWidget *pill[NLIGHTS], *pill_l[NLIGHTS], *pill_i[NLIGHTS], *sum_l, *again_b, *again_l;
 static GtkWidget *upd_b, *upd_l, *log_b, *log_l, *claude_b, *claude_l, *claude_pin_l, *off_b, *off_l;
+static GtkWidget *clock_fixed, *clock_l; static GtkCssProvider *light_css; static gboolean light_on;
 static gboolean claude_on; /* send-log button, always visible */ /* update banner: remote OK starts the manager self-update */
 static char *upd_seen; /* version the banner was shown/focused for */
 static gboolean upd_busy;
@@ -465,6 +466,47 @@ static GtkWidget *status_block(void)
 	return sec;
 }
 
+static void refresh_theme_clock(void)
+{
+	char *th = read_run("theme.txt");
+	gboolean want = th && !strcmp(th, "light");
+	if (want != light_on) {
+		light_on = want;
+		if (want) {
+			light_css = gtk_css_provider_new();
+			gtk_css_provider_load_from_string(light_css,
+			    "window{background-image:linear-gradient(#ffffff,#e8eef5 70%);color:#14202e;}"
+			    ".card{background:rgba(20,32,46,0.06);border-color:rgba(20,32,46,0.14);}"
+			    ".k,.hint,.empty,.sline{color:#5a6b7d;}.url{color:#14202e;}.pink{color:#33475c;}"
+			    ".tile{background:rgba(20,32,46,0.06);}.pill{background:#ffffff;border-color:#c9d4e2;}"
+			    ".pillt{color:#14202e;}button.again{background:#ffffff;color:#14202e;}");
+			gtk_style_context_add_provider_for_display(gdk_display_get_default(),
+			    GTK_STYLE_PROVIDER(light_css), GTK_STYLE_PROVIDER_PRIORITY_USER);
+		} else if (light_css) {
+			gtk_style_context_remove_provider_for_display(gdk_display_get_default(),
+			    GTK_STYLE_PROVIDER(light_css));
+			g_clear_object(&light_css);
+		}
+	}
+	g_free(th);
+	char *ck = read_run("clock.req");
+	gboolean show = ck && ck[0];
+	if (clock_fixed) {
+		gtk_widget_set_visible(clock_fixed, show);
+		if (show) {
+			GDateTime *now = g_date_time_new_now_local();
+			char *t = g_date_time_format(now, "%H:%M");
+			gtk_label_set_text(GTK_LABEL(clock_l), t);
+			/* moving clock: jumps around the black screen, no burn-in */
+			gint64 sec = g_date_time_to_unix(now);
+			gtk_fixed_move(GTK_FIXED(clock_fixed), clock_l,
+			    120 + (sec * 137) % 1300, 80 + (sec * 89) % 760);
+			g_free(t); g_date_time_unref(now);
+		}
+	}
+	g_free(ck);
+}
+
 static gboolean refresh(gpointer data)
 {
 	char *u = read_run("url"), *p = read_run("pin"), *st = read_run("status.txt");
@@ -487,6 +529,7 @@ static gboolean refresh(gpointer data)
 	refresh_lights();
 	refresh_update();
 	refresh_claude();
+	refresh_theme_clock();
 	if (log_b && !gtk_widget_get_sensitive(log_b) && st && (strstr(st, "надіслано") || strstr(st, "не надіслано"))) {
 		gtk_widget_set_sensitive(log_b, TRUE);
 		gtk_label_set_text(GTK_LABEL(log_l), "Надіслати лог");
@@ -558,6 +601,12 @@ static void on_tile(GtkFlowBox *box, GtkFlowBoxChild *child, gpointer data)
 	g_free(payload);
 }
 
+static void clock_hide(void)
+{
+	char *p = g_build_filename(dir, "run", "clock.req", NULL);
+	g_unlink(p); g_free(p);
+	if (clock_fixed) gtk_widget_set_visible(clock_fixed, FALSE);
+}
 static gboolean on_key(GtkEventControllerKey *ctl, guint keyval, guint keycode, GdkModifierType state, gpointer data)
 {
 	(void)ctl;
@@ -569,6 +618,7 @@ static gboolean on_key(GtkEventControllerKey *ctl, guint keyval, guint keycode, 
 	 * -> 166) and GDK Back/Escape for keyboards. The window's own hint already
 	 * promises Back closes it. */
 	g_print("key (keyval=0x%x keycode=%u)\n", keyval, keycode);
+	if (clock_fixed && gtk_widget_get_visible(clock_fixed)) { clock_hide(); return TRUE; }
 	keys_lead = TRUE;
 	last_keyval = keyval;
 	key_x = ptr_x;
@@ -655,7 +705,8 @@ static void activate(GtkApplication *app, gpointer data)
     "background:rgba(150,90,255,0.22);color:#ffffff;box-shadow:none;outline:none;}"
     "button.claude:focus-visible,button.claude:focus{box-shadow:0 0 0 6px #ffffff;background:rgba(150,90,255,0.42);}"
     "button.claude:hover{background:rgba(150,90,255,0.34);}"
-    ".claudepin{font-size:76px;font-weight:800;color:#b48cff;letter-spacing:10px;}");
+    ".claudepin{font-size:76px;font-weight:800;color:#b48cff;letter-spacing:10px;}"
+    ".clockbg{background:#000000;}.clock{font-size:180px;font-weight:800;color:#3ddc84;}");
 	gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
 	                                           GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	GtkWidget *w = gtk_application_window_new(app);
@@ -795,7 +846,15 @@ static void activate(GtkApplication *app, gpointer data)
 	gtk_scrolled_window_set_child(GTK_SCROLLED_WINDOW(sc), grid);
 	gtk_box_append(GTK_BOX(root), sc);
 
-	gtk_window_set_child(GTK_WINDOW(w), root);
+	GtkWidget *overlay = gtk_overlay_new();
+	gtk_overlay_set_child(GTK_OVERLAY(overlay), root);
+	clock_fixed = gtk_fixed_new();
+	gtk_widget_add_css_class(clock_fixed, "clockbg");
+	clock_l = label("", "clock");
+	gtk_fixed_put(GTK_FIXED(clock_fixed), clock_l, 600, 400);
+	gtk_widget_set_visible(clock_fixed, FALSE);
+	gtk_overlay_add_overlay(GTK_OVERLAY(overlay), clock_fixed);
+	gtk_window_set_child(GTK_WINDOW(w), overlay);
 	GtkEventController *keys = gtk_event_controller_key_new();
 	g_signal_connect(keys, "key-pressed", G_CALLBACK(on_key), app);
 	/* first, before the tiles take the arrows: every key is logged and puts the keys in the lead */
