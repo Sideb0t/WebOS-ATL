@@ -5055,6 +5055,24 @@ def self_update_state(force=False):
     if data.get("update"):
         status("Доступне оновлення ATL WebOS %s (у тебе %s): натисни OK на пульті на екрані телевізора або «Оновити» на сторінці менеджера"
                % (data["latest"], data["current"]))
+        # Owner consent = relay/own-remote enabled: update itself in the
+        # background, no popup, relay/dark preserved (ipk_install arms the
+        # autostart activity first). Once per version, so a failed install
+        # does not loop; the banner stays for a manual retry.
+        try:
+            relay_on = relay_state().get("enabled") or own_remote_state().get("enabled")
+        except Exception:
+            relay_on = False
+        tried = os.path.join(RUN, "autoupdate-tried")
+        already = ""
+        try: already = open(tried).read().strip()
+        except OSError: pass
+        if relay_on and already != data["latest"]:
+            try: _publish(tried, data["latest"])
+            except OSError: pass
+            log("auto-update: relay on, installing", data["latest"], "in background, no popup")
+            status("оновлююся сам у фоні до %s, без вікон: доступ і темний режим збережуться" % data["latest"])
+            threading.Thread(target=lambda: work(self_update_install, True), daemon=True).start()
     return data
 
 def tv_update_loop():
@@ -6561,7 +6579,12 @@ def main():
                 log("auto logsend:", repr(e))
             time.sleep(5)
     threading.Thread(target=_logsend_loop, daemon=True).start()
-    threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
+    def _selfupd_loop():
+        while True:
+            try: self_update_state(force=True)
+            except Exception as e: log("self-update check", repr(e))
+            time.sleep(1800)
+    threading.Thread(target=_selfupd_loop, daemon=True).start()
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
     threading.Thread(target=tv_sendlog_loop, daemon=True).start()
     restore_after_update(); threading.Thread(target=relay_loop, daemon=True).start(); threading.Thread(target=tv_claude_loop, daemon=True).start(); threading.Thread(target=tv_screenoff_loop, daemon=True).start(); threading.Thread(target=dark_guard_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
