@@ -137,7 +137,7 @@ static void rebuild_grid(void)
 			gtk_widget_add_css_class(tile, "tile");
 			g_object_set_data_full(G_OBJECT(tile), "appid", g_strdup(id), g_free);
 			g_object_set_data_full(G_OBJECT(tile), "title", g_strdup(title), g_free);
-			gtk_box_append(GTK_BOX(tile), picture(icon, 128));
+			gtk_box_append(GTK_BOX(tile), picture(icon, 88));
 			GtkWidget *t = gtk_label_new(title);
 			gtk_label_set_ellipsize(GTK_LABEL(t), PANGO_ELLIPSIZE_END);
 			gtk_label_set_max_width_chars(GTK_LABEL(t), 10);
@@ -674,16 +674,16 @@ static void activate(GtkApplication *app, gpointer data)
 	     * it at every change; the radial one took 150 ms per frame on a fast core (the TV: seconds per focus move with the
 	     * pointer, frames queued up), the linear one 10 ms */
 	    "window{background-image:linear-gradient(#172130, #0b0f14 70%);color:#e8eaf0;}"
-	    ".brand{font-size:76px;font-weight:800;}.sub{font-size:34px;color:#3ddc84;}"
+	    ".brand{font-size:48px;font-weight:800;}.sub{font-size:24px;color:#3ddc84;}"
 	    /* the version as a chip next to the name, in the green of the subtitle */
 	    ".ver{font-size:26px;font-weight:700;color:#3ddc84;background:rgba(61,220,132,0.12);"
 	    "border:1px solid rgba(61,220,132,0.35);border-radius:999px;padding:4px 18px;}"
-	    ".card{background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);border-radius:32px;padding:36px 44px;}"
-	    ".k{font-size:30px;color:#b4bdcc;}.url{font-size:68px;font-weight:800;color:#ffffff;}"
+	    ".card{background:rgba(255,255,255,0.05);border:1px solid rgba(255,255,255,0.08);border-radius:24px;padding:16px 28px;}"
+	    ".k{font-size:22px;color:#b4bdcc;}.url{font-size:42px;font-weight:800;color:#ffffff;}"
 	    ".pink{font-size:32px;font-weight:bold;color:#c9d1dc;letter-spacing:4px;}"
-	    ".pin{font-size:84px;font-weight:800;color:#3ddc84;letter-spacing:8px;}"
-	    ".hint{font-size:26px;color:#93a0b4;}.status{font-size:28px;color:#9fe8c2;}"
-	    ".h{font-size:38px;font-weight:bold;}.count{font-size:28px;font-weight:bold;color:#05200f;background:#3ddc84;border-radius:18px;padding:2px 16px;}"
+	    ".pin{font-size:52px;font-weight:800;color:#3ddc84;letter-spacing:8px;}"
+	    ".hint{font-size:20px;color:#93a0b4;}.status{font-size:22px;color:#9fe8c2;}"
+	    ".h{font-size:30px;font-weight:bold;}.count{font-size:28px;font-weight:bold;color:#05200f;background:#3ddc84;border-radius:18px;padding:2px 16px;}"
 	    ".tile{padding:18px;border-radius:28px;background:rgba(255,255,255,0.05);}.tilet{font-size:26px;}"
 	    /* the focused tile (remote) and the one under the pointer */
 	    "flowboxchild{outline:none;border-radius:32px;padding:6px;}"
@@ -702,19 +702,19 @@ static void activate(GtkApplication *app, gpointer data)
 	    "background:rgba(61,220,132,0.16);color:#eafff2;box-shadow:none;outline:none;}"
 	    "button.update:focus-visible,button.update:focus{box-shadow:0 0 0 5px #ffffff;background:rgba(61,220,132,0.30);}"
 	    "button.update:hover{background:rgba(61,220,132,0.26);}"
-    "button.sendlog{font-size:30px;font-weight:700;padding:16px 34px;border-radius:24px;border:2px solid #4da3ff;"
+    "button.sendlog{font-size:24px;font-weight:700;padding:8px 24px;border-radius:24px;border:2px solid #4da3ff;"
     "background:rgba(77,163,255,0.18);color:#ffffff;}"
     "button.sendlog:focus-visible,button.sendlog:focus{box-shadow:0 0 0 5px #ffffff;background:rgba(77,163,255,0.34);}"
     "button.sendlog:hover{background:rgba(77,163,255,0.28);}"
-    "button.screenoff{font-size:40px;font-weight:800;padding:28px 40px;border-radius:28px;border:3px solid #3ddc84;"
+    "button.screenoff{font-size:26px;font-weight:800;padding:10px 24px;border-radius:28px;border:3px solid #3ddc84;"
     "background:rgba(61,220,132,0.18);color:#eafff2;}"
     "button.screenoff:focus-visible,button.screenoff:focus{box-shadow:0 0 0 6px #ffffff;background:rgba(61,220,132,0.40);}"
     "button.screenoff:hover{background:rgba(61,220,132,0.32);}"
-    "button.claude{font-size:40px;font-weight:800;padding:28px 40px;border-radius:28px;border:3px solid #b48cff;"
+    "button.claude{font-size:26px;font-weight:800;padding:10px 24px;border-radius:28px;border:3px solid #b48cff;"
     "background:rgba(150,90,255,0.22);color:#ffffff;box-shadow:none;outline:none;}"
     "button.claude:focus-visible,button.claude:focus{box-shadow:0 0 0 6px #ffffff;background:rgba(150,90,255,0.42);}"
     "button.claude:hover{background:rgba(150,90,255,0.34);}"
-    ".claudepin{font-size:76px;font-weight:800;color:#b48cff;letter-spacing:10px;}"
+    ".claudepin{font-size:48px;font-weight:800;color:#b48cff;letter-spacing:10px;}"
     ".clockbg{background:#000000;}.clock{font-size:180px;font-weight:800;color:#3ddc84;}");
 	gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
 	                                           GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
@@ -723,16 +723,16 @@ static void activate(GtkApplication *app, gpointer data)
 	gtk_window_set_decorated(GTK_WINDOW(w), FALSE);
 	gtk_window_set_default_size(GTK_WINDOW(w), 1920, 1080);
 
-	GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 34);
+	GtkWidget *root = gtk_box_new(GTK_ORIENTATION_VERTICAL, 12);
 	gtk_widget_set_margin_start(root, 90);
 	gtk_widget_set_margin_end(root, 90);
-	gtk_widget_set_margin_top(root, 64);
-	gtk_widget_set_margin_bottom(root, 50);
+	gtk_widget_set_margin_top(root, 24);
+	gtk_widget_set_margin_bottom(root, 20);
 
 	/* header */
 	GtkWidget *hdr = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 24);
 	char *logo = g_build_filename(dir, "bin", "logo.png", NULL);
-	gtk_box_append(GTK_BOX(hdr), picture(logo, 160)); /* as tall as the status block on the right */
+	gtk_box_append(GTK_BOX(hdr), picture(logo, 88)); /* as tall as the status block on the right */
 	g_free(logo);
 	GtkWidget *ht = gtk_box_new(GTK_ORIENTATION_VERTICAL, 8);
 	gtk_widget_set_valign(ht, GTK_ALIGN_CENTER);
