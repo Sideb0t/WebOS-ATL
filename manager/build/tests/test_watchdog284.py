@@ -8,6 +8,9 @@ the 283 self-update. The 1-minute repeat is now precise
 (precise + local start ~now+70s + interval + local) in all four arming
 places, plus a valid smart '5m' fallback activity per watchdog (same
 callback, which completes with restart:true for either activity).
+285 note: nrmgr no longer creates the activities itself (creator/parent
+mismatch); it wakes the owner services, which self-arm. The precise 1m +
+smart 5m schedules in the two services are unchanged.
 Synthetic: source assertions + actually running the schedule helpers.
 """
 import os, re, subprocess, sys, time
@@ -47,15 +50,18 @@ for name, src in (("manager svc", svc), ("clean svc", clean)):
 check("manager svc logs arm reply", "alog('arm activity '" in svc and "JSON.stringify(r.payload" in svc)
 check("clean svc logs arm reply", "log('create watchdog activity '" in clean and "wdLog('arm watchdog activity '" in clean)
 
-# nrmgr: precise helper + 2 precise + 2 fallback activities, full log
-check("nrmgr precise helper", "def _precise_schedule():" in nrmgr)
-check("nrmgr precise shape", '{"precise":True,"start":start,"interval":"1m","local":True}' in nrmgr)
-check("nrmgr start now+70 local", 'time.localtime(time.time()+70)' in nrmgr
-      and '"%Y-%m-%d %H:%M:%S"' in nrmgr)
-check("nrmgr two precise activities", nrmgr.count('"schedule":_precise_schedule()') == 2)
-check("nrmgr two 5m fallbacks", nrmgr.count('"schedule":{"interval":"5m"}') == 2)
-check("nrmgr fallback names", ".service.autostart5" in nrmgr and "webosatl-manager-watchdog5" in nrmgr)
-check("nrmgr logs create reply", 'log("watchdog activity create"' in nrmgr)
+# nrmgr: 285 supersedes the 284 nrmgr arming. The manager no longer creates
+# the services' activities itself through luna-send-pub (creator/parent
+# mismatch: the activity belonged to the luna-send-pub caller, not to the
+# owner service, so the tick could never be delivered). It only wakes the
+# owner services via arm/watchdog; each service self-arms (checked above)
+# with the precise 1m + smart 5m schedules, which stay intact.
+check("nrmgr creates no activities", "activitymanager/create" not in nrmgr)
+check("nrmgr no precise helper left", "_precise_schedule" not in nrmgr)
+check("nrmgr wakes manager service arm", ".service/arm" in nrmgr)
+check("nrmgr wakes clean watchdog", ".clean.service/watchdog" in nrmgr)
+check("nrmgr logs wake replies", 'log("autostart service arm wake"' in nrmgr
+      and 'log("clean watchdog wake"' in nrmgr)
 
 # run the JS helper for real: start must parse and be ~70s ahead, local format
 for name, src in (("manager svc", svc), ("clean svc", clean)):
@@ -64,19 +70,9 @@ for name, src in (("manager svc", svc), ("clean svc", clean)):
                          capture_output=True, text=True)
     import json
     s = json.loads(out.stdout) if out.returncode == 0 else {}
-    t = time.mktime(time.strptime(s.get("start", ""), "%Y-%m-%d %H:%M:%S")) if s else 0
+    tt = time.mktime(time.strptime(s.get("start", ""), "%Y-%m-%d %H:%M:%S")) if s else 0
     check(name + ": JS schedule runs, start ~now+70s",
           s.get("precise") is True and s.get("interval") == "1m" and s.get("local") is True
-          and 55 < t - time.time() < 85)
-
-# run the Python helper for real (extracted, nrmgr import has side effects)
-m = re.search(r"def _precise_schedule\(\):.*?\n(?=\ndef )", nrmgr, re.S)
-ns = {"time": time}
-exec(m.group(0), ns)
-s = ns["_precise_schedule"]()
-t = time.mktime(time.strptime(s["start"], "%Y-%m-%d %H:%M:%S"))
-check("nrmgr: py schedule runs, start ~now+70s",
-      s["precise"] is True and s["interval"] == "1m" and s["local"] is True
-      and 55 < t - time.time() < 85)
+          and 55 < tt - time.time() < 85)
 
 sys.exit(1 if fails else 0)

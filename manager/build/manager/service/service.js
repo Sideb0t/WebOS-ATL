@@ -84,10 +84,14 @@ function lunaPub(uri, params, cb) {
 function heartbeatAge() {
 	var best = -1, paths = ['/tmp/atl-manager-alive', RUN + 'manager-alive'];
 	for (var i = 0; i < paths.length; i++) {
-		try { var t = parseInt(fs.readFileSync(paths[i], 'utf8'), 10); if (t > 0) { var age = Date.now() / 1000 - t; if (best < 0 || age < best) best = age; } } catch (e) {}
+		try { var t = parseInt(fs.readFileSync(paths[i], 'utf8'), 10); if (t > 0) { var age = Date.now() / 1000 - t; if (age < 0) age = 0; if (best < 0 || age < best) best = age; } } catch (e) {}
 	}
 	return best;
 }
+// 285: a heartbeat timestamp in the future (TV clock jumped back, e.g. NTP
+// correction after boot) counts as alive (age clamped to 0 above), not dead:
+// before, managerAlive() required age >= 0, so a future heartbeat read as
+// stale and the watchdog closed a healthy manager.
 function managerAlive() { var age = heartbeatAge(); return age >= 0 && age < 90; }
 // webos-service ends this process 5 s after its last activity; a watchdog pass
 // (close zombie, launch, verify heartbeat) takes longer, so hold an activity.
@@ -141,7 +145,15 @@ S.register('autostart', function (m) {
 	var act = (m.payload && m.payload.$activity) || {};
 	if (act.activityId)
 		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId, restart: true }, function () {});
-	autostart(function (ok, msg) { m.respond({ returnValue: ok, msg: msg }); });
+	// 285: respond immediately, then do the close/launch/verify work under a
+	// hold. Before, m.respond waited for the whole pass (close + launch +
+	// 20 s verify + retry): Activity Manager saw an unanswered callback for
+	// ~a minute and could treat the activity/service as stuck, and answering
+	// is what ends the request's own activity, so the hold must be taken
+	// before responding. The result goes to autostart.log instead.
+	var done = hold('atl-autostart-callback');
+	m.respond({ returnValue: true, msg: 'watchdog pass started' });
+	autostart(function (ok, msg) { alog('watchdog pass result ok=' + ok + ' ' + msg); done(); });
 });
 // 284 root cause: a bare {interval:'1m'} is a *smart* interval, and smart
 // intervals are only allowed in multiples of days, 1/3/6/12h and 5/10/15m
@@ -160,18 +172,22 @@ function preciseSchedule() {
 	return { precise: true, start: start, interval: '1m', local: true };
 }
 function armAutostart() {
+	// 285: type foreground, not background. A background activity may be
+	// deferred/coalesced by Activity Manager (it is meant for work that can
+	// wait), so the 1m watchdog tick could simply not run; foreground+persist
+	// is what the clean helper's uninstall activity already used successfully.
 	var acts = [
 		{
 			name: ID + '.autostart',
 			description: 'ATL WebOS manager autostart after update',
-			type: { background: true, persist: true },
+			type: { foreground: true, persist: true },
 			schedule: preciseSchedule(),
 			callback: { method: 'luna://' + ID + '/autostart', params: {} }
 		},
 		{
 			name: ID + '.autostart5',
 			description: 'ATL WebOS manager autostart after update (5m fallback)',
-			type: { background: true, persist: true },
+			type: { foreground: true, persist: true },
 			schedule: { interval: '5m' },
 			callback: { method: 'luna://' + ID + '/autostart', params: {} }
 		}

@@ -832,63 +832,25 @@ def tv_apps():
         except Exception as e: log("tv_apps luna failed",repr(e))
     return sorted(seen.values(),key=lambda a:a["title"].lower())
 
-def _precise_schedule():
-    """284: a bare {"interval":"1m"} is a *smart* interval, and smart
-    intervals are only allowed in multiples of days, 1/3/6/12h and 5/10/15m
-    (Activity Manager Schedule data type) - '1m' smart is invalid, so the
-    watchdog activity was most likely rejected / never fired and the manager
-    was not revived after the 283 self-update. A 1-minute repeat must be
-    precise: precise:true + local start (TV local time, now+~70s) + interval."""
-    start=time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(time.time()+70))
-    return {"precise":True,"start":start,"interval":"1m","local":True}
-
 def arm_autostart():
-    """Arm the repeating autostart activity directly, not only via the service:
-    after an update the old service process may still run old code, so the
-    manager (new code) creates/replaces the activity itself on every start and
-    before its own update. Callback wakes the service, which launches us.
-    Each watchdog gets a precise 1m activity plus a valid smart 5m fallback
-    (same callback, which completes with restart:true for either), so revival
-    still happens at least every 5 minutes if LG rejects the precise form."""
-    acts=[
-        # manager service autostart
-        {"name":MANAGER_ID+".service.autostart",
-         "description":"ATL WebOS manager autostart after update",
-         "type":{"background":True,"persist":True},
-         "schedule":_precise_schedule(),
-         "callback":{"method":"luna://"+MANAGER_ID+".service/autostart","params":{}}},
-        {"name":MANAGER_ID+".service.autostart5",
-         "description":"ATL WebOS manager autostart after update (5m fallback)",
-         "type":{"background":True,"persist":True},
-         "schedule":{"interval":"5m"},
-         "callback":{"method":"luna://"+MANAGER_ID+".service/autostart","params":{}}},
-        # Second, independent watchdog in the clean helper (separate service
-        # and activity): one lost service/activity cannot strand access.
-        {"name":"webosatl-manager-watchdog",
-         "description":"ATL WebOS manager watchdog (second, independent)",
-         "type":{"background":True,"persist":True},
-         "schedule":_precise_schedule(),
-         "callback":{"method":"luna://"+MANAGER_ID+".clean.service/watchdog","params":{}}},
-        {"name":"webosatl-manager-watchdog5",
-         "description":"ATL WebOS manager watchdog (second, independent, 5m fallback)",
-         "type":{"background":True,"persist":True},
-         "schedule":{"interval":"5m"},
-         "callback":{"method":"luna://"+MANAGER_ID+".clean.service/watchdog","params":{}}},
-    ]
-    for act in acts:
-        try:
-            r=lunapub("luna://com.palm.activitymanager/create",
-                      {"activity":act,"start":True,"replace":True},wait_ms=8000,timeout=15)
-            log("watchdog activity create",act["name"],json.dumps(act["schedule"]),str(r)[:500])
-        except Exception as e: log("watchdog activity create failed",act["name"],repr(e)[:200])
-    try:
-        r=lunapub("luna://%s.service/arm"%MANAGER_ID,{},wait_ms=15000,timeout=20)
-        log("autostart service arm",str(r)[:200])
-    except Exception as e: log("autostart service arm failed",repr(e)[:200])
+    """Wake the two watchdog services; each owner service creates its own
+    Activity Manager activities itself.
+
+    285 root cause: the manager used to create both services' activities
+    itself through luna-send-pub. An activity's creator/parent is then the
+    luna-send-pub caller, not the service named in the callback, so Activity
+    Manager could reject it, attribute it to a short-lived parent, or never
+    deliver it to the owner service - the watchdog tick simply did not run
+    and the manager was not revived after a self-update. Now the manager only
+    wakes the owner services via their arm/watchdog methods (which also
+    starts the new code after an update); each service self-arms on start
+    and on its arm call: a precise 1m activity plus a valid smart 5m
+    fallback (284 schedules, kept), foreground+persist (285)."""
     # 283 permanent access: watchdog services revive the manager unless an
     # explicit off flag exists (their jail may not read run/*.json, which
     # silently disabled the 282 watchdog). Flag only when both relay and
-    # own remote are off; wake the separate clean-helper watchdog too.
+    # own remote are off. Written before waking anyone, so a wake can never
+    # revive against a stale flag.
     try:
         on=bool(relay_state()["enabled"] or own_remote_state()["enabled"])
         for fp in (os.path.join(RUN,"watchdog-off"),"/tmp/atl-watchdog-off"):
@@ -898,9 +860,18 @@ def arm_autostart():
             except OSError: pass
         log("watchdog permanent access", "on" if on else "off (relay+remote disabled)")
     except Exception as e: log("watchdog flag failed",repr(e)[:200])
+    # Wake the manager's own service: its arm handler (and its start) creates
+    # its autostart activities as their owner.
+    try:
+        r=lunapub("luna://%s.service/arm"%MANAGER_ID,{},wait_ms=15000,timeout=20)
+        log("autostart service arm wake",str(r)[:500])
+    except Exception as e: log("autostart service arm wake failed",repr(e)[:200])
+    # Wake the second, independent watchdog in the clean helper: starting it
+    # makes it create its own watchdog activities as their owner, and the
+    # watchdog pass itself is a no-op while our heartbeat is fresh.
     try:
         r=lunapub("luna://%s.clean.service/watchdog"%MANAGER_ID,{},wait_ms=8000,timeout=15)
-        log("clean watchdog wake",str(r)[:200])
+        log("clean watchdog wake",str(r)[:500])
     except Exception as e: log("clean watchdog wake failed",repr(e)[:200])
 
 def dev_stop(appid):
@@ -1796,9 +1767,12 @@ def refresh_stale_caches():
     manager does that work instead, one app at a time while it is open and idle, the way an install does (start
     code from the baseline profile, the runtime's jars shared). Apps that are running are left for later."""
     try:
-        up = [a["id"] for a in installed() if not helper_moved(a["id"]) and upgrade_launcher_stamp(a["id"])]
+        # 285: every installed app, USB-moved ones included (only their
+        # internal bin/run.sh is rewritten; app data is preserved), so a
+        # launcher without the current version marker is regenerated whole.
+        up = [a["id"] for a in installed() if upgrade_launcher_stamp(a["id"])]
         if up:
-            log("launchers updated (boot image size check, decoder capabilities, general settings):", " ".join(up))
+            log("launchers updated (version marker / boot image size check, decoder capabilities, general settings):", " ".join(up))
     except Exception as e:  # noqa: BLE001 - never stops the cache refresh
         log("launchers:", repr(e))
     time.sleep(20)  # delay heavy work, never the launcher privacy update
@@ -3085,9 +3059,23 @@ INPUT_RUN = (
 )
 
 
+# 285: every launcher carries a version marker. upgrade_launcher_stamp
+# regenerates the launcher whole from the current RUN_SH whenever the marker
+# is missing or different - for every app, not only pre-machine-id ones.
+# Before, whole blocks added to RUN_SH after an app was installed (the
+# prefs-snapshot/session block of 283 among them) never reached that app's
+# launcher unless it also happened to be pre-0.2.248, so e.g. HD VideoBox
+# kept forgetting its session on a launcher without the snapshot block.
+# Bump this marker whenever RUN_SH changes in a way installed apps need.
+LAUNCHER_MARKER = b"# atl-launcher-version: 285"
+
+
 def upgrade_launcher_stamp(appid):
-    """replace the old size check (STAMP_RUN_OLD) and add the decoder capability file (CAPS_RUN) in the app's
-    launcher; True if it was rewritten"""
+    """Regenerate the app's launcher whole from RUN_SH when its version marker
+    differs (285, every app); otherwise apply the piecemeal replacements
+    (old size check, decoder capabilities, general settings, input). Only
+    bin/run.sh is rewritten (atomically, via _publish): app data under run/
+    is preserved. True if it was rewritten"""
     p, data = _launcher(appid)
     if not p:
         return False
@@ -3102,19 +3090,24 @@ def upgrade_launcher_stamp(appid):
     for old, changed in INPUT_RUN:
         if old in new and changed not in new and changed.decode() in RUN_SH:
             new = new.replace(old, changed, 1)
-    # Upgrade both the legacy launcher and the first private launcher,
-    # which refused to start after the developer-mode boot permission reset.
+    # 285: a missing/different version marker regenerates the launcher whole
+    # from the current RUN_SH, for every app - crucially including launchers
+    # that have machine-id but predate a later block such as the 283
+    # prefs-snapshot/session block: piecemeal replacements cannot add whole
+    # blocks. The older special cases stay as extra triggers (legacy and
+    # first-private launchers, and pre-machine-id ones made before 0.2.248,
+    # which never got the machine-id/locale/launch-bridge blocks - HD
+    # AlfaBox on 0.2.263, log No36). The M= guard keeps a foreign script in
+    # bin/run.sh untouched.
     legacy = (b'fixperm() { for t in home data;' in new and
               b'HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data"' in new)
     first_private = b'private_state() (' in new and b' = "$(id -u):700" ] || exit 1' in new
-    # A launcher made before the machine-id/locale/launch-bridge blocks (0.2.248) never got them:
-    # piecemeal replacements above cannot add whole blocks, so HD AlfaBox on 0.2.263 still started
-    # without ATL_MACHINE_ID_FILE and the portal failed on the missing machine-id (log No36).
-    # Regenerate such a launcher whole from the current RUN_SH, like the legacy ones.
     pre_machine_id = b'ATL_MACHINE_ID_FILE' not in new
-    if ((legacy or first_private or pre_machine_id) and b'@MANAGER@' not in new and
+    if ((LAUNCHER_MARKER not in new or legacy or first_private or pre_machine_id)
+            and b'@MANAGER@' not in new and
             b'M=$(dirname "$D")/' + MANAGER_ID.encode() + b'\n' in new):
         new = RUN_SH.replace("@MANAGER@", MANAGER_ID).encode()
+        log("launcher regenerated whole (version marker mismatch, app data preserved):", appid)
     if new == data:
         return False
     try:
@@ -3183,6 +3176,7 @@ def app_id_for(pkg):
 
 
 RUN_SH = r"""#!/bin/sh
+# atl-launcher-version: 285
 # bin/run.sh of a ATL WebOS no-root app (made by the manager io.github.sarahahzub.webosatl): starts the manager's shared ATL runtime
 # with this app's APK. Data and logs are in this app's run/ folder. bin/run is atlvdec (the hardware video helper):
 # started by SAM it execs this script; started here with a socket path it is the helper. LG's media pipeline only
@@ -3477,11 +3471,48 @@ rm -f "$R/launch.req" "$R/install.req"
 # Session persistence (HD VideoBox forgot its session after close): a prefs
 # snapshot is kept in run/prefs-snapshot while the app runs (watcher below)
 # and on exit; restore any missing/empty prefs file from it before start.
+# 285: snapshot and restore are atomic and validated. Before, a plain cp -f
+# could copy a prefs file while the app was rewriting it (or be killed
+# mid-copy), leaving a truncated snapshot that then overwrote the good one -
+# and the session was lost anyway. Now: copy to a tmp file in the same
+# folder, validate the XML (SharedPreferences <map>...</map>, non-empty),
+# then mv over the target; an invalid/truncated file never replaces the
+# previous snapshot, and every file + byte size is logged. Scope is
+# shared_prefs only; databases/WebView storage are not snapshotted (known
+# remaining gap, not in this pass).
+xml_ok() {
+	[ -s "$1" ] || return 1
+	head -c 512 "$1" 2>/dev/null | grep -q '<map' || return 1
+	tail -c 64 "$1" 2>/dev/null | grep -q '</map>' || return 1
+	return 0
+}
+snap_prefs() {
+	mkdir -p "$R/prefs-snapshot" 2>/dev/null
+	for pf in "$P"/data/app.apk_/shared_prefs/*.xml; do
+		[ -f "$pf" ] || continue
+		bn=$(basename "$pf"); dst="$R/prefs-snapshot/$bn"; tmp="$dst.tmp.$$"
+		if xml_ok "$pf" && cp -f "$pf" "$tmp" 2>/dev/null && xml_ok "$tmp" && mv -f "$tmp" "$dst" 2>/dev/null; then
+			o "shared_prefs snapshot ($1): $bn $(stat -c %s "$dst" 2>/dev/null) bytes"
+		else
+			rm -f "$tmp" 2>/dev/null
+			o "shared_prefs snapshot ($1) skipped $bn: invalid/truncated XML or copy failed, previous snapshot kept"
+		fi
+	done
+	sync 2>/dev/null
+}
 mkdir -p "$R/prefs-snapshot" "$P/data/app.apk_/shared_prefs" 2>/dev/null
 for sf in "$R"/prefs-snapshot/*.xml; do
 	[ -f "$sf" ] || continue
 	df="$P/data/app.apk_/shared_prefs/$(basename "$sf")"
-	if [ ! -s "$df" ]; then cp -f "$sf" "$df" 2>/dev/null && o "shared_prefs restored from snapshot: $(basename "$sf") (session kept)"; fi
+	if [ ! -s "$df" ]; then
+		tmp="$df.tmp.$$"
+		if xml_ok "$sf" && cp -f "$sf" "$tmp" 2>/dev/null && xml_ok "$tmp" && mv -f "$tmp" "$df" 2>/dev/null; then
+			o "shared_prefs restored from snapshot: $(basename "$sf") $(stat -c %s "$df" 2>/dev/null) bytes (session kept)"
+		else
+			rm -f "$tmp" 2>/dev/null
+			o "shared_prefs restore skipped $(basename "$sf"): snapshot invalid/truncated XML, not restored"
+		fi
+	fi
 done
 for pf in "$P"/data/app.apk_/shared_prefs/*.xml "$P"/data/shared_prefs/*.xml; do
 	[ -f "$pf" ] || continue
@@ -3521,7 +3552,7 @@ blog() { o "launch bridge: $*"; mkdir -p "$M/run" 2>/dev/null; echo "$(date '+%F
 blog "watcher started pid=$$ atl=$ATL req=$R/launch.req"
 ( SELF=$(sed -n 's/^PKG=//p' "$D/apk.conf" | head -1); PRE=${ID%"$SELF"}; SNAP=0
   while kill -0 $ATL 2>/dev/null; do
-	SNAP=$((SNAP+1)); if [ $((SNAP % 30)) -eq 0 ]; then mkdir -p "$R/prefs-snapshot" 2>/dev/null; cp -f "$P"/data/app.apk_/shared_prefs/*.xml "$R/prefs-snapshot/" 2>/dev/null; sync 2>/dev/null; fi
+	SNAP=$((SNAP+1)); if [ $((SNAP % 30)) -eq 0 ]; then snap_prefs running; fi
 	if [ -f "$R/install.req" ]; then
 		mkdir -p /tmp/atlnr 2>/dev/null
 		mv -f "$R/install.req" "/tmp/atlnr/install-$ID.req" 2>/dev/null
@@ -3588,7 +3619,7 @@ done; }
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
 vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
-stop() { kill $WATCH 2>/dev/null; o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; i=0; while kill -0 $ATL 2>/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $ATL 2>/dev/null; mkdir -p "$R/prefs-snapshot" 2>/dev/null; cp -f "$P"/data/app.apk_/shared_prefs/*.xml "$R/prefs-snapshot/" 2>/dev/null; sync 2>/dev/null; o "shared_prefs snapshot saved on close (session kept)"; kill $SHIM 2>/dev/null; vstop; exit 0; }
+stop() { kill $WATCH 2>/dev/null; o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; i=0; while kill -0 $ATL 2>/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $ATL 2>/dev/null; snap_prefs close; o "shared_prefs snapshot saved on close (session kept)"; kill $SHIM 2>/dev/null; vstop; exit 0; }
 trap 'stop TERM' TERM
 trap 'stop INT' INT
 trap 'stop HUP' HUP
@@ -3616,6 +3647,10 @@ if [ -n "${BADEND:-}" ]; then
 fi
 kill $TRIM 2>/dev/null; kill $WATCH 2>/dev/null
 vstop
+# 285: final atomic prefs snapshot on normal exit too (before, only the
+# 30 s watcher and the trap stop() saved one, so a clean close could lose
+# up to 30 s of session state). Runs before the autotry/GPU restarts below.
+snap_prefs exit
 # ATL closed the app itself because the TV was about to run out of memory (ATLMemoryGuard): webOS would have restarted
 # the whole TV. Say so, the app just disappeared otherwise
 if tail -n 200 "$R/app.log" 2>/dev/null | grep -a -q "ATLMemory: closing the app"; then
@@ -6620,8 +6655,9 @@ def main():
             except Exception: pass
             try: _publish("/tmp/atl-manager-alive",str(int(time.time())),0o644)
             except Exception: pass
-            # Re-arm both watchdog activities every 5 min, not only at start:
-            # an activity lost/replaced by an update heals itself while we live.
+            # Wake both watchdog services every 5 min, not only at start:
+            # each owner re-creates its own activities, so an activity
+            # lost/replaced by an update heals itself while we live (285).
             if time.time()-_rearm[0]>300:
                 _rearm[0]=time.time()
                 threading.Thread(target=arm_autostart, daemon=True).start()
@@ -6630,7 +6666,7 @@ def main():
                 log("manager folder is gone (uninstalled) — stopping")
                 os._exit(0)
     threading.Thread(target=_watch_self, daemon=True).start()
-    threading.Thread(target=arm_autostart, daemon=True).start()  # autostart activity from new code, every start
+    threading.Thread(target=arm_autostart, daemon=True).start()  # wake watchdog services (new code self-arms), every start
     write_installed_registry()  # external-player discovery for the apps
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
