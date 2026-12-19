@@ -1,0 +1,32 @@
+From: Vitalii fixes <sidebot@local>
+Date: Sat, 19 Dec 2026 09:30:00 +0100
+Subject: [PATCH] tv32: trailer VIEW resolves only to a YouTube peer
+
+zz95136 let a youtube watch/youtu.be VIEW fall through to peer
+resolution, but resolvePeer returns the first VIEW+https handler, which
+need not be YouTube Pro: HD VideoBox episode click still showed
+"trailer not found". A trailer intent now only matches packages whose
+name contains youtube; no such peer logs and stays in the app.
+
+---
+ src/api-impl/android/atl/ATLExternalLaunch.java | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+--- a/src/api-impl/android/atl/ATLExternalLaunch.java
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -195,9 +195,17 @@ public final class ATLExternalLaunch {
+ 	private static String[] resolvePeer(Intent intent, String self) {
+ 		String scheme = intent.getData() == null ? null : intent.getData().getScheme();
++		String low = intent.getData() == null ? "" : intent.getData().toString().toLowerCase();
++		boolean trailer = low.contains("youtube.com/watch") || low.contains("youtu.be/")
++		    || low.contains("youtube.com/embed/") || low.startsWith("vnd.youtube:");
+ 		for (PackageParser.Package p : ATLLoadedAppManager.getInstalledPackages()) {
+ 			if (p.packageName.equals(self) || ATLLoadedApp.play_services.contains(p.packageName))
+ 				continue;
++			/* trailer: only a YouTube app can play it; first VIEW handler is wrong */
++			if (trailer && !p.packageName.toLowerCase().contains("youtube"))
++				continue;
+ 			if (!ATLLoadedAppManager.isPackageVisibleToCaller(p.packageName))
+ 				continue;
+ 			for (PackageParser.Activity activity : p.activities) {
