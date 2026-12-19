@@ -1,0 +1,142 @@
+From 4cd0b26ca64ebef82d06e0abde812015faaca35e Mon Sep 17 00:00:00 2001
+From: Vitalii <vitalii@localhost>
+Date: Sat, 19 Dec 2026 15:10:21 +0100
+Subject: [PATCH] tv32: /dev/zero memfd fallback in the webOS jail (HD AlfaBox
+ rc=255)
+
+HD AlfaBox (io.github.sarahahzub.webosatl.app.comhdvideoboxalfa) exits rc=255: the packer's
+native method opens /dev/zero and mmap(MAP_PRIVATE) of the fd fails - the webOS dev-mode app
+jail has no /dev/zero (LG's jail_app.conf copies only urandom, null, console, fb0, ...;
+/dev/zero is in the Realtek "if $rtk" branch only, this TV is LX O22N) - and the packer then
+calls exit(-1).
+
+The app's minSdk is 21 and ATL reports SDK_INT 21, so the Android 5-7 path is taken: a dex
+ByteBuffer backed by open("/dev/zero", O_RDWR) + mmap. Emulate /dev/zero when the real open
+fails: a memfd "dev-zero" grown to a large sparse size (ftruncate, 1 GiB down to 64 MiB), and
+bionic_mmap / bionic_mmap64 (glibc build) turn a mapping of that memfd into an anonymous
+mapping so any size maps as zero pages. A real /dev/zero is still opened on TVs that have one.
+---
+ libc/libc-open-overrides.c | 95 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 95 insertions(+)
+
+diff --git a/libc/libc-open-overrides.c b/libc/libc-open-overrides.c
+index 4004050..f1fc86c 100644
+--- a/libc/libc-open-overrides.c
++++ b/libc/libc-open-overrides.c
+@@ -1,4 +1,5 @@
+ #include <assert.h>
++#include <errno.h>
+ #include <fcntl.h>
+ #include <stdarg.h>
+ #include <stdbool.h>
+@@ -58,6 +59,54 @@ int bionic_open(char *path, int oflag, ...)
+ 		return ashmem_fd;
+ 	}
+ 
++	/* dev-zero 90101 (HD AlfaBox, 2026-12-19, rc=255): the webOS dev-mode app jail has no /dev/zero. LG's
++	 * jail_app.conf copies only urandom, null, console, fb0, ...; /dev/zero is only in the Realtek
++	 * "if $rtk == true" branch, and this TV is LX O22N (webOS 8.4). Android 5-7 protected-APK loaders (the
++	 * runtime reports the app's minSdk 21 as SDK_INT) make the dex ByteBuffer with
++	 * open("/dev/zero", O_RDWR) + mmap(MAP_PRIVATE, fd): the open fails, mmap(fd=-1, MAP_PRIVATE) returns
++	 * MAP_FAILED and the packer calls exit(-1) (rc=255, no Java exception). A memfd named "dev-zero" reads
++	 * zeros and mmap(MAP_PRIVATE) of it gives zero pages; it starts empty, so grow it to a large sparse
++	 * size, and bionic_mmap() below maps it anonymously (no size to outgrow). A real /dev/zero (rtk TVs)
++	 * is used as before. */
++	if (!strcmp(path, "/dev/zero")) {
++		int real_fd;
++		if (OPEN_NEEDS_MODE(oflag)) {
++			va_list arg;
++			va_start(arg, oflag);
++			mode = va_arg(arg, int);
++			va_end(arg);
++			real_fd = open(path, oflag, mode);
++		} else {
++			real_fd = open(path, oflag);
++		}
++		if (real_fd >= 0) {
++			if (free_path)
++				free(path);
++			return real_fd;
++		}
++		int saved_errno = errno;
++		int zero_fd = syscall(SYS_memfd_create, "dev-zero", 0);
++		if (zero_fd >= 0) {
++			static const long long sizes[] = {
++				0x40000000LL, 0x20000000LL, 0x10000000LL, 0x08000000LL, 0x04000000LL
++			};
++			long long grown = 0;
++			for (unsigned i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
++				if (ftruncate(zero_fd, (off_t)sizes[i]) == 0) {
++					grown = sizes[i];
++					break;
++				}
++			}
++			fprintf(stderr, "ATL dev-zero: /dev/zero -> memfd %d (%lld bytes; open failed: %s)\n",
++				zero_fd, grown, strerror(saved_errno));
++		} else {
++			errno = saved_errno;
++		}
++		if (free_path)
++			free(path);
++		return zero_fd;
++	}
++
+ 	// Hide TracerPid from /proc/self/status for hideous apps that check for debugger.
+ 	// Note, since /proc/self/status doesn't get updated anymore, this may break some stuff.
+ 	// XXX: Turn this ON/OFF with env var maybe?
+@@ -117,6 +166,52 @@ FILE *bionic_fopen(char *path, const char *restrict mode)
+ 	return file;
+ }
+ 
++#ifdef __GLIBC__
++/* dev-zero 90101: an app's mmap() resolves here through the linker's bionic_ prefix lookup (on glibc the
++ * musl bionic_mmap of libc-musl.c is not built). A mapping of the memfd bionic_open() returns for /dev/zero
++ * becomes an anonymous mapping: /dev/zero reads as zeros, anonymous memory is zero pages too, and there is
++ * no file size to outgrow. Every other mapping goes to the host mmap() unchanged. */
++static bool fd_is_fake_zero(int fd)
++{
++	char link[32], target[128];
++	snprintf(link, sizeof(link), "/proc/self/fd/%d", fd);
++	ssize_t n = readlink(link, target, sizeof(target) - 1);
++	if (n <= 0)
++		return false;
++	target[n] = '\0';
++	return strstr(target, "memfd:dev-zero") != NULL;
++}
++
++#ifndef __LP64__
++typedef uint32_t bionic_off32_t;
++void *bionic_mmap(void *address, size_t length, int protect, int flags, int filedes, bionic_off32_t offset)
++{
++	if (filedes >= 0 && !(flags & MAP_ANONYMOUS) && fd_is_fake_zero(filedes))
++		return mmap(address, length, protect, flags | MAP_ANONYMOUS, -1, 0);
++	return mmap(address, length, protect, flags, filedes, (off_t)offset);
++}
++
++void *bionic_mmap64(void *address, size_t length, int protect, int flags, int filedes, long long offset)
++{
++	if (filedes >= 0 && !(flags & MAP_ANONYMOUS) && fd_is_fake_zero(filedes))
++		return mmap(address, length, protect, flags | MAP_ANONYMOUS, -1, 0);
++	return mmap(address, length, protect, flags, filedes, (off_t)offset);
++}
++#else
++void *bionic_mmap(void *address, size_t length, int protect, int flags, int filedes, off_t offset)
++{
++	if (filedes >= 0 && !(flags & MAP_ANONYMOUS) && fd_is_fake_zero(filedes))
++		return mmap(address, length, protect, flags | MAP_ANONYMOUS, -1, 0);
++	return mmap(address, length, protect, flags, filedes, offset);
++}
++
++void *bionic_mmap64(void *address, size_t length, int protect, int flags, int filedes, off_t offset)
++{
++	return bionic_mmap(address, length, protect, flags, filedes, offset);
++}
++#endif
++#endif
++
+ /* ashmem UAPI (linux/ashmem.h): the ioctl magic is 0x77 (__ASHMEMIOC), NOT
+  * 'a'. 99882/99883 used 'a' and therefore never matched a real Chromium
+  * request: Puffin's libpuffin.so issues 0x41007701 = _IOW(0x77,1,256) for
+-- 
+2.47.3
+
