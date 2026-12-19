@@ -17,7 +17,8 @@ static gboolean opening; /* an app is being opened: its line stays until the win
 static gint64 note_until; /* a refusal to open an app stays on the status line until then (monotonic us) */
 #define NLIGHTS 6
 static GtkWidget *pill[NLIGHTS], *pill_l[NLIGHTS], *pill_i[NLIGHTS], *sum_l, *again_b, *again_l;
-static GtkWidget *upd_b, *upd_l, *log_b, *log_l; /* send-log button, always visible */ /* update banner: remote OK starts the manager self-update */
+static GtkWidget *upd_b, *upd_l, *log_b, *log_l, *claude_b, *claude_l, *claude_pin_l;
+static gboolean claude_on; /* send-log button, always visible */ /* update banner: remote OK starts the manager self-update */
 static char *upd_seen; /* version the banner was shown/focused for */
 static gboolean upd_busy;
 static int pill_state[NLIGHTS]; /* 0 none, 1 ok, 2 warn, 3 bad */
@@ -288,6 +289,41 @@ static void on_sendlog(GtkButton *b, gpointer data)
 	g_free(p);
 }
 
+/* Big «Підключити Muse» button: remote OK is the consent. nrmgr toggles the relay,
+ * shows the PIN big below and on the status line; nobody types anything. */
+static void on_claude(GtkButton *b, gpointer data)
+{
+	char *p = g_build_filename(dir, "run", "claude-connect.req", NULL);
+	if (g_file_set_contents(p, "tv-ok\n", -1, NULL)) {
+		gtk_label_set_text(GTK_LABEL(claude_l), claude_on ? "Відключаю Muse…" : "Підключаю Muse…");
+		gtk_label_set_text(GTK_LABEL(status_l), claude_on ? "Відключаю Muse…" : "Підключаю Muse: PIN з'явиться великими цифрами нижче");
+	}
+	g_free(p);
+}
+
+static void refresh_claude(void)
+{
+	char *t = read_run("claude-relay.txt");
+	char **f = t ? g_strsplit(t, "\t", 3) : NULL;
+	claude_on = f && f[0] && !strcmp(f[0], "on");
+	gtk_label_set_text(GTK_LABEL(claude_l), claude_on ? "Muse підключено — OK: відключити" : "Підключити Muse — натисни OK");
+	if (claude_on && f[1] && f[1][0]) {
+		char *m = g_strdup_printf("PIN Muse: %s", f[1]);
+		gtk_label_set_text(GTK_LABEL(claude_pin_l), m);
+		g_free(m);
+		gtk_widget_set_visible(claude_pin_l, TRUE);
+	} else
+		gtk_widget_set_visible(claude_pin_l, FALSE);
+	g_strfreev(f);
+	g_free(t);
+}
+
+static void on_claude_enter(GtkEventControllerMotion *m, double x, double y, gpointer data)
+{
+	if (!keys_lead)
+		gtk_widget_grab_focus(claude_b);
+}
+
 static void on_again(GtkButton *b, gpointer data)
 {
 	char *p = g_build_filename(dir, "run", "recheck", NULL);
@@ -353,6 +389,8 @@ static gboolean on_grid_keynav_failed(GtkWidget *w, GtkDirectionType dir, gpoint
 {
 	if ((last_keyval == GDK_KEY_Up || last_keyval == GDK_KEY_KP_Up) && gtk_widget_get_visible(upd_b) && gtk_widget_get_sensitive(upd_b)) {
 		gtk_widget_grab_focus(upd_b);
+	} else if (last_keyval == GDK_KEY_Up || last_keyval == GDK_KEY_KP_Up) {
+		gtk_widget_grab_focus(claude_b);
 	} else if ((last_keyval == GDK_KEY_Up || last_keyval == GDK_KEY_KP_Up) && gtk_widget_get_sensitive(again_b)) {
 		GtkWidget *c = gtk_widget_get_focus_child(grid);
 		up_from = c ? gtk_flow_box_child_get_index(GTK_FLOW_BOX_CHILD(c)) : 0;
@@ -438,6 +476,7 @@ static gboolean refresh(gpointer data)
 	rebuild_grid();
 	refresh_lights();
 	refresh_update();
+	refresh_claude();
 	if (log_b && !gtk_widget_get_sensitive(log_b) && st && (strstr(st, "надіслано") || strstr(st, "не надіслано"))) {
 		gtk_widget_set_sensitive(log_b, TRUE);
 		gtk_label_set_text(GTK_LABEL(log_l), "Надіслати лог");
@@ -525,7 +564,24 @@ static gboolean on_key(GtkEventControllerKey *ctl, guint keyval, guint keycode, 
 	key_x = ptr_x;
 	key_y = ptr_y;
 	if ((keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) && gtk_widget_has_focus(upd_b)) {
+		gtk_widget_grab_focus(log_b);
+		return TRUE;
+	}
+	if ((keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) && gtk_widget_has_focus(log_b)) {
+		gtk_widget_grab_focus(claude_b);
+		return TRUE;
+	}
+	if ((keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) && gtk_widget_has_focus(claude_b)) {
 		focus_tile(gtk_flow_box_get_child_at_index(GTK_FLOW_BOX(grid), 0));
+		return TRUE;
+	}
+	if ((keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up) && gtk_widget_has_focus(claude_b)) {
+		gtk_widget_grab_focus(log_b);
+		return TRUE;
+	}
+	if ((keyval == GDK_KEY_Up || keyval == GDK_KEY_KP_Up) && gtk_widget_has_focus(log_b) &&
+	    gtk_widget_get_visible(upd_b) && gtk_widget_get_sensitive(upd_b)) {
+		gtk_widget_grab_focus(upd_b);
 		return TRUE;
 	}
 	if ((keyval == GDK_KEY_Down || keyval == GDK_KEY_KP_Down) && gtk_widget_has_focus(again_b)) {
@@ -580,7 +636,12 @@ static void activate(GtkApplication *app, gpointer data)
     "button.sendlog{font-size:30px;font-weight:700;padding:16px 34px;border-radius:24px;border:2px solid #4da3ff;"
     "background:rgba(77,163,255,0.18);color:#ffffff;}"
     "button.sendlog:focus-visible,button.sendlog:focus{box-shadow:0 0 0 5px #ffffff;background:rgba(77,163,255,0.34);}"
-    "button.sendlog:hover{background:rgba(77,163,255,0.28);}");
+    "button.sendlog:hover{background:rgba(77,163,255,0.28);}"
+    "button.claude{font-size:40px;font-weight:800;padding:28px 40px;border-radius:28px;border:3px solid #b48cff;"
+    "background:rgba(150,90,255,0.22);color:#ffffff;box-shadow:none;outline:none;}"
+    "button.claude:focus-visible,button.claude:focus{box-shadow:0 0 0 6px #ffffff;background:rgba(150,90,255,0.42);}"
+    "button.claude:hover{background:rgba(150,90,255,0.34);}"
+    ".claudepin{font-size:76px;font-weight:800;color:#b48cff;letter-spacing:10px;}");
 	gtk_style_context_add_provider_for_display(gdk_display_get_default(), GTK_STYLE_PROVIDER(css),
 	                                           GTK_STYLE_PROVIDER_PRIORITY_APPLICATION);
 	GtkWidget *w = gtk_application_window_new(app);
@@ -665,6 +726,20 @@ static void activate(GtkApplication *app, gpointer data)
 	gtk_button_set_child(GTK_BUTTON(log_b), log_l);
 	g_signal_connect(log_b, "clicked", G_CALLBACK(on_sendlog), NULL);
 	gtk_box_append(GTK_BOX(root), log_b);
+
+	claude_b = gtk_button_new();
+	gtk_widget_add_css_class(claude_b, "claude");
+	claude_l = gtk_label_new("Підключити Muse — натисни OK");
+	gtk_label_set_wrap(GTK_LABEL(claude_l), TRUE);
+	gtk_button_set_child(GTK_BUTTON(claude_b), claude_l);
+	g_signal_connect(claude_b, "clicked", G_CALLBACK(on_claude), NULL);
+	GtkEventController *cm = gtk_event_controller_motion_new();
+	g_signal_connect(cm, "enter", G_CALLBACK(on_claude_enter), NULL);
+	gtk_widget_add_controller(claude_b, cm);
+	gtk_box_append(GTK_BOX(root), claude_b);
+	claude_pin_l = label("", "claudepin");
+	gtk_widget_set_visible(claude_pin_l, FALSE);
+	gtk_box_append(GTK_BOX(root), claude_pin_l);
 
 	status_l = label("", "status");
 	gtk_label_set_ellipsize(GTK_LABEL(status_l), PANGO_ELLIPSIZE_END);

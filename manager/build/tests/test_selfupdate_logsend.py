@@ -152,11 +152,10 @@ check("normal close sends per-app", nrmgr.auto_logsend_once(sender=lambda i: sen
 check("normal close once", nrmgr.auto_logsend_once(sender=lambda i: sent2.append(i))==0)
 
 
-# Muse relay: PIN consent, HMAC only, replay/stale/unauth rejected, revoke kills token
+# Muse relay: TV OK consent (PIN big, no typing), HMAC only, replay/stale/unauth rejected
 import hmac as _hm, hashlib as _hl
-pin=nrmgr.relay_pin()
-check("relay wrong pin", not nrmgr.relay_enable("000000")[0] or pin=="000000")
-ok,msg=nrmgr.relay_enable(pin); tok=json.loads(msg)["token"]
+ok,msg=nrmgr.relay_enable_tv(); tok=json.loads(msg)["token"]; pin=json.loads(msg)["pin"]
+check("relay pin big no typing", len(pin)==6 and pin.isdigit())
 check("relay enabled token", ok and len(tok)==64 and nrmgr.relay_state()["enabled"])
 env={"cmd":"status","args":{},"ts":int(__import__("time").time()),"nonce":"n1"}
 env["sig"]=_hm.new(tok.encode(),nrmgr._relay_canon(env),_hl.sha256).hexdigest()
