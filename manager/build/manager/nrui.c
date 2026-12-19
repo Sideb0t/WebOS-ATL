@@ -9,6 +9,7 @@
  * Usage: nrui <manager app folder> */
 #include <gtk/gtk.h>
 #include <string.h>
+#include <unistd.h>
 
 static const char *dir;
 static GtkWidget *url_l, *pin_l, *status_l, *grid, *empty_l, *count_l, *qr_p;
@@ -604,7 +605,7 @@ static void on_tile(GtkFlowBox *box, GtkFlowBoxChild *child, gpointer data)
 static void clock_hide(void)
 {
 	char *p = g_build_filename(dir, "run", "clock.req", NULL);
-	g_unlink(p); g_free(p);
+	unlink(p); g_free(p);
 	if (clock_fixed) gtk_widget_set_visible(clock_fixed, FALSE);
 }
 static gboolean on_key(GtkEventControllerKey *ctl, guint keyval, guint keycode, GdkModifierType state, gpointer data)
