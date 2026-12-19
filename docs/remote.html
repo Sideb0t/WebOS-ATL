@@ -18,7 +18,7 @@ button{background:#22c55e;color:#05200f;border:0;border-radius:14px;padding:16px
 <div class="grid"><span></span><button onclick="key('up')">▲</button><span></span>
 <button onclick="key('left')">◀</button><button onclick="key('ok')">OK</button><button onclick="key('right')">▶</button>
 <span></span><button onclick="key('down')">▼</button><span></span></div>
-<div><button class="ghost" onclick="key('back')">Назад</button><button class="ghost" onclick="key('home')">Home</button>
+<div><button onclick="key('wol')">Увімкнути ТВ (Wake-on-LAN)</button><p>Повністю вимкнений ТВ через інтернет не розбудити: Wake-on-LAN працює тільки з тієї самої домашньої мережі, або роутер має підтримувати WoL з інтернету. Увімкни в LG: Wake on LAN / Mobile TV On.</p></div><div><button class="ghost" onclick="key('back')">Назад</button><button class="ghost" onclick="key('home')">Home</button>
 <button class="ghost" onclick="key('menu')">Menu</button><button class="ghost" onclick="key('voldown')">Гучн −</button>
 <button class="ghost" onclick="key('mute')">Mute</button><button class="ghost" onclick="key('volup')">Гучн +</button></div>
 <div id="apps"></div><p id="msg"></p></div>
@@ -68,8 +68,9 @@ function full(){const w=document.getElementById("wrap");shot();
 function fullOff(){document.getElementById("wrap").classList.remove("full");
  if(document.fullscreenElement)document.exitFullscreen()}
 let down=null;const img=document.getElementById("scr");
-const pos=e=>{const r=img.getBoundingClientRect();return{x:Math.max(0,Math.min(1,(e.clientX-r.left)/r.width)),
- y:Math.max(0,Math.min(1,(e.clientY-r.top)/r.height))}};
+const pos=e=>{const r=img.getBoundingClientRect();const ar=(img.naturalWidth||1920)/(img.naturalHeight||1080);
+ const w=Math.min(r.width,r.height*ar),h=w/ar,ox=r.left+(r.width-w)/2,oy=r.top+(r.height-h)/2;
+ return{x:Math.max(0,Math.min(1,(e.clientX-ox)/w)),y:Math.max(0,Math.min(1,(e.clientY-oy)/h))}};
 img.addEventListener("pointerdown",e=>down=pos(e));
 img.addEventListener("pointerup",async e=>{if(!down)return;const p=pos(e);
  const d=Math.hypot(p.x-down.x,p.y-down.y);

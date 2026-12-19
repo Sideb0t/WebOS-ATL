@@ -5449,9 +5449,10 @@ def relay_exec(env):
         if dark_mode(): return tv_remote("wake_panel")
         return tv_remote("swipe" if "x2" in args else "tap",args)
     if cmd=="key":
-        if dark_mode() and str(args.get("key","")) not in ("wake_panel","power"):
-            return tv_remote("wake_panel")
-        return tv_remote(str(args.get("key","")),args)
+        k=str(args.get("key",""))
+        if dark_mode() and k not in ("wake_panel","power","wol"):
+            tv_remote("wake_panel")
+        return tv_remote(k,args)
     if cmd=="screenshot":
         data,err=tv_screen()
         if not data: return False,err
@@ -6071,7 +6072,7 @@ function tvFull(){const w=$('tvwrap');tvScreen(true);const fb=()=>{w.classList.a
  try{const r=w.requestFullscreen?w.requestFullscreen():null;if(r&&r.catch)r.catch(fb);else if(!w.requestFullscreen)fb();
  setTimeout(()=>{if(!document.fullscreenElement&&!w.classList.contains('tvfull'))fb()},400)}catch(e){fb()}}
 (function(){const img=document.getElementById('tvscreen');if(!img)return;
- const pos=e=>{const r=img.getBoundingClientRect();const t=e.touches?e.touches[0]:e;return{x:Math.max(0,Math.min(1,(t.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(t.clientY-r.top)/r.height))}};
+ const pos=e=>{const r=img.getBoundingClientRect();const t=e.touches?e.touches[0]:e;const ar=(img.naturalWidth||1920)/(img.naturalHeight||1080);const w=Math.min(r.width,r.height*ar),h=w/ar,ox=r.left+(r.width-w)/2,oy=r.top+(r.height-h)/2;return{x:Math.max(0,Math.min(1,(t.clientX-ox)/w)),y:Math.max(0,Math.min(1,(t.clientY-oy)/h))}};
  img.addEventListener('pointerdown',e=>{tvTouch=pos(e)});img.addEventListener('pointerup',e=>{if(!tvTouch)return;const p=pos(e);const d=Math.hypot(p.x-tvTouch.x,p.y-tvTouch.y);
   if(d<0.02)tvRemote('tap',p);else tvRemote('swipe',{x:tvTouch.x,y:tvTouch.y,x2:p.x,y2:p.y});tvTouch=null})})();
 function diagCard(d){if(!d||!d.lights)return '<div class=empty>Loading...</div>';
