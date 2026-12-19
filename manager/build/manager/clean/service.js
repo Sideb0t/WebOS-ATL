@@ -339,11 +339,12 @@ function cleanupPass(st, done) {
 // running (launch on it is a no-op), launch, verify heartbeat.
 var MGR_RUN = APPS_DIR + '/' + MANAGER + '/run/';
 function wdRelayEnabled() {
-	var files = ['claude-relay.json', 'own-remote.json'];
-	for (var i = 0; i < files.length; i++) {
-		try { var a = JSON.parse(fs.readFileSync(MGR_RUN + files[i], 'utf8')); if (a.enabled && a.token) return true; } catch (e) {}
-	}
-	return false;
+	// 283: same as the manager service - a jailed read of the manager's
+	// relay json can fail and silently disable revival (282 live failure).
+	// Revive unless an explicit watchdog-off flag exists.
+	try { fs.statSync('/tmp/atl-watchdog-off'); return false; } catch (e) {}
+	try { fs.statSync(MGR_RUN + 'watchdog-off'); return false; } catch (e) {}
+	return true;
 }
 function wdHeartbeatFresh() {
 	var paths = ['/tmp/atl-manager-alive', MGR_RUN + 'manager-alive'];
@@ -361,11 +362,11 @@ function watchdog(cb) {
 	var done = hold('atl-clean-watchdog');
 	var finish = function (ok) { wdRunning = false; done(); if (cb) cb(ok); };
 	wdLog('heartbeat stale, closing zombie then launching manager');
-	callWhileActive('luna://com.webos.applicationManager/closeByAppId', { id: MANAGER }, function (r1) {
-		wdLog('close zombie reply ' + JSON.stringify(r1.payload || {}));
+	lunaPub('luna://com.webos.applicationManager/dev/closeByAppId', { id: MANAGER }, 10000, function (e1, out1) {
+		wdLog('close zombie reply ' + String(out1 || '').replace(/\s+/g, ' ').slice(0, 300));
 		setTimeout(function () {
-			callWhileActive('luna://com.webos.applicationManager/launch', { id: MANAGER }, function (r2) {
-				wdLog('launch reply ' + JSON.stringify(r2.payload || {}));
+			lunaPub('luna://com.webos.applicationManager/launch', { id: MANAGER }, 10000, function (e2, out2) {
+				wdLog('launch reply ' + String(out2 || '').replace(/\s+/g, ' ').slice(0, 300));
 				setTimeout(function () {
 					var ok = wdHeartbeatFresh();
 					wdLog(ok ? 'manager revived' : 'manager did not revive');
@@ -386,6 +387,11 @@ function armWatchdog(cb) {
 		}
 	}, function (r) { log('create watchdog activity ' + JSON.stringify(r.payload)); if (cb) cb(r.payload); });
 }
+// Separate light background service: arm our own activity and check every
+// minute while this process lives, without waiting for the manager to arm us.
+armWatchdog(null);
+var _wd1 = setTimeout(function () { watchdog(null); }, 15000); if (_wd1.unref) _wd1.unref();
+var _wd2 = setInterval(function () { watchdog(null); }, 60000); if (_wd2.unref) _wd2.unref();
 S.register('watchdog', function (m) {
 	var act = (m.payload && m.payload.$activity) || {};
 	if (act.activityId)

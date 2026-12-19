@@ -863,6 +863,23 @@ def arm_autostart():
         r=lunapub("luna://%s.service/arm"%MANAGER_ID,{},wait_ms=15000,timeout=20)
         log("autostart service arm",str(r)[:200])
     except Exception as e: log("autostart service arm failed",repr(e)[:200])
+    # 283 permanent access: watchdog services revive the manager unless an
+    # explicit off flag exists (their jail may not read run/*.json, which
+    # silently disabled the 282 watchdog). Flag only when both relay and
+    # own remote are off; wake the separate clean-helper watchdog too.
+    try:
+        on=bool(relay_state()["enabled"] or own_remote_state()["enabled"])
+        for fp in (os.path.join(RUN,"watchdog-off"),"/tmp/atl-watchdog-off"):
+            try:
+                if on: os.unlink(fp)
+                else: _publish(fp,"off",0o644)
+            except OSError: pass
+        log("watchdog permanent access", "on" if on else "off (relay+remote disabled)")
+    except Exception as e: log("watchdog flag failed",repr(e)[:200])
+    try:
+        r=lunapub("luna://%s.clean.service/watchdog"%MANAGER_ID,{},wait_ms=8000,timeout=15)
+        log("clean watchdog wake",str(r)[:200])
+    except Exception as e: log("clean watchdog wake failed",repr(e)[:200])
 
 def dev_stop(appid):
     if not appid.startswith(PREFIX) or "/" in appid:
@@ -3435,6 +3452,15 @@ rm -f "$R/launch.req" "$R/install.req"
 # file unreadable, so session/search state is lost and search can hang on a broken prefs read.
 # Real prefs live under data/app.apk_/shared_prefs (not data/shared_prefs); repair every typed
 # element there and in the old location, with unique recovered names, keep a .bak, log it.
+# Session persistence (HD VideoBox forgot its session after close): a prefs
+# snapshot is kept in run/prefs-snapshot while the app runs (watcher below)
+# and on exit; restore any missing/empty prefs file from it before start.
+mkdir -p "$R/prefs-snapshot" "$P/data/app.apk_/shared_prefs" 2>/dev/null
+for sf in "$R"/prefs-snapshot/*.xml; do
+	[ -f "$sf" ] || continue
+	df="$P/data/app.apk_/shared_prefs/$(basename "$sf")"
+	if [ ! -s "$df" ]; then cp -f "$sf" "$df" 2>/dev/null && o "shared_prefs restored from snapshot: $(basename "$sf") (session kept)"; fi
+done
 for pf in "$P"/data/app.apk_/shared_prefs/*.xml "$P"/data/shared_prefs/*.xml; do
 	[ -f "$pf" ] || continue
 	if grep -qE '<(long|int|float|boolean|string|set) (value=|>)' "$pf" 2>/dev/null; then
@@ -3471,8 +3497,9 @@ o "ATL pid $ATL (kernel $(uname -r))"
 # (unaligned tcache chunk, OkHttp Dispatch thread) - no per-thread cache, no shutdown abort.
 blog() { o "launch bridge: $*"; mkdir -p "$M/run" 2>/dev/null; echo "$(date '+%F %T' 2>/dev/null) $ID $*" >> "$M/run/launch-bridge.log" 2>/dev/null; }
 blog "watcher started pid=$$ atl=$ATL req=$R/launch.req"
-( SELF=$(sed -n 's/^PKG=//p' "$D/apk.conf" | head -1); PRE=${ID%"$SELF"}
+( SELF=$(sed -n 's/^PKG=//p' "$D/apk.conf" | head -1); PRE=${ID%"$SELF"}; SNAP=0
   while kill -0 $ATL 2>/dev/null; do
+	SNAP=$((SNAP+1)); if [ $((SNAP % 30)) -eq 0 ]; then mkdir -p "$R/prefs-snapshot" 2>/dev/null; cp -f "$P"/data/app.apk_/shared_prefs/*.xml "$R/prefs-snapshot/" 2>/dev/null; sync 2>/dev/null; fi
 	if [ -f "$R/install.req" ]; then
 		mkdir -p /tmp/atlnr 2>/dev/null
 		mv -f "$R/install.req" "/tmp/atlnr/install-$ID.req" 2>/dev/null
@@ -3539,7 +3566,7 @@ done; }
 TRIM=$!
 # the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
 vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
-stop() { kill $WATCH 2>/dev/null; o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; sleep 1; kill -9 $ATL 2>/dev/null; kill $SHIM 2>/dev/null; vstop; exit 0; }
+stop() { kill $WATCH 2>/dev/null; o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; i=0; while kill -0 $ATL 2>/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $ATL 2>/dev/null; mkdir -p "$R/prefs-snapshot" 2>/dev/null; cp -f "$P"/data/app.apk_/shared_prefs/*.xml "$R/prefs-snapshot/" 2>/dev/null; sync 2>/dev/null; o "shared_prefs snapshot saved on close (session kept)"; kill $SHIM 2>/dev/null; vstop; exit 0; }
 trap 'stop TERM' TERM
 trap 'stop INT' INT
 trap 'stop HUP' HUP
