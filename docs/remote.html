@@ -61,7 +61,7 @@ async function shot(){say("Беру екран…");try{const r=await cmd("scree
  let u=j.screenshot_b64_url;if(u.includes("dpaste.com")&&!u.endsWith("/raw"))u=u.replace(/\/?$/,"/raw");
  const b64=(await (await fetch(u)).text()).trim();
  document.getElementById("scr").src="data:image/jpeg;base64,"+b64;say("Екран оновлено")}catch(e){say("Екран: "+e.message)}}
-function full(){const w=document.getElementById("wrap");shot();
+function full(){history.pushState({full:1},"");const w=document.getElementById("wrap");shot();
  try{const r=w.requestFullscreen?w.requestFullscreen():null;
   if(r&&r.catch)r.catch(()=>w.classList.add("full"));else if(!w.requestFullscreen)w.classList.add("full");
   setTimeout(()=>{if(!document.fullscreenElement)w.classList.add("full")},400)}catch(e){w.classList.add("full")}}
@@ -76,4 +76,5 @@ img.addEventListener("pointerup",async e=>{if(!down)return;const p=pos(e);
  const d=Math.hypot(p.x-down.x,p.y-down.y);
  try{if(d<0.02)await cmd("tap",p);else await cmd("tap",{x:down.x,y:down.y,x2:p.x,y2:p.y})}catch(err){say(err.message)}
  down=null;setTimeout(shot,1200)});
+window.addEventListener("popstate",()=>fullOff());
 </script></body></html>
