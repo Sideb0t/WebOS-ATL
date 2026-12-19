@@ -151,5 +151,23 @@ open(os.path.join(nrmgr.APPS, appid, "run", "runs.log"), "a").write(
 check("normal close sends per-app", nrmgr.auto_logsend_once(sender=lambda i: sent2.append(i) or (True,json.dumps({"number":8})))==1 and sent2==[appid])
 check("normal close once", nrmgr.auto_logsend_once(sender=lambda i: sent2.append(i))==0)
 
+
+# Muse relay: PIN consent, HMAC only, replay/stale/unauth rejected, revoke kills token
+import hmac as _hm, hashlib as _hl
+pin=nrmgr.relay_pin()
+check("relay wrong pin", not nrmgr.relay_enable("000000")[0] or pin=="000000")
+ok,msg=nrmgr.relay_enable(pin); tok=json.loads(msg)["token"]
+check("relay enabled token", ok and len(tok)==64 and nrmgr.relay_state()["enabled"])
+env={"cmd":"status","args":{},"ts":int(__import__("time").time()),"nonce":"n1"}
+env["sig"]=_hm.new(tok.encode(),nrmgr._relay_canon(env),_hl.sha256).hexdigest()
+check("relay hmac ok", nrmgr.relay_verify(env,tok,[])[0])
+check("relay replay rejected", not nrmgr.relay_verify(env,tok,["n1"])[0])
+bad=dict(env,nonce="n2",sig="0"*64)
+check("relay unauth rejected", not nrmgr.relay_verify(bad,tok,[])[0])
+check("relay shell not allowed", not nrmgr.relay_verify(dict(env,cmd="shell",nonce="n3"),tok,[])[0])
+nrmgr.relay_revoke()
+check("relay revoked", not nrmgr.relay_state()["enabled"])
+check("page relay card", "relayCard" in page and "Відкликати керування Muse" in page)
+
 print("FAILURES", fails) if fails else print("ALL OK")
 sys.exit(1 if fails else 0)
