@@ -67,28 +67,58 @@ function relayEnabled() {
 	} catch (e) {}
 	return false;
 }
-function managerAlive() {
-	var paths = ['/tmp/atl-manager-alive', RUN + 'manager-alive'];
+function heartbeatAge() {
+	var best = -1, paths = ['/tmp/atl-manager-alive', RUN + 'manager-alive'];
 	for (var i = 0; i < paths.length; i++) {
-		try { var t = parseInt(fs.readFileSync(paths[i], 'utf8'), 10); if (t > 0 && (Date.now() / 1000 - t) < 90) return true; } catch (e) {}
+		try { var t = parseInt(fs.readFileSync(paths[i], 'utf8'), 10); if (t > 0) { var age = Date.now() / 1000 - t; if (best < 0 || age < best) best = age; } } catch (e) {}
 	}
-	return false;
+	return best;
+}
+function managerAlive() { var age = heartbeatAge(); return age >= 0 && age < 90; }
+// webos-service ends this process 5 s after its last activity; a watchdog pass
+// (close zombie, launch, verify heartbeat) takes longer, so hold an activity.
+function hold(name) {
+	var a = null, released = false;
+	function complete() { try { if (a) S.activityManager.complete(a); } catch (e) {} }
+	try { S.activityManager.create(name, function (x) { a = x; if (released) complete(); }); } catch (e) {}
+	return function () { if (released) return; released = true; complete(); };
 }
 function alog(s) {
 	try { fs.appendFileSync(RUN + 'autostart.log', new Date().toISOString() + ' ' + s + '\n'); } catch (e) {}
 }
+var watchdogRunning = false;
 function autostart(cb) {
 	if (!relayEnabled()) { if (cb) cb(false, 'relay off'); return; }
 	if (managerAlive()) { if (cb) cb(true, 'manager alive in background (heartbeat)'); return; }
-	// Heartbeat is the only liveness proof: webOS keeps listing the manager app as
-	// "running" after its process died in the background (2026-12-19, 0.2.276:
-	// VideoBox foreground, relay silent, autostart never relaunched). Launching
-	// an already-running manager is harmless; a stale heartbeat means dead.
-	alog('heartbeat stale, launching manager');
-	callWhileActive('luna://com.webos.applicationManager/launch', { id: APP }, function (r2) {
-		alog('launch reply ' + JSON.stringify(r2.payload || {}));
-		if (cb) cb(!!(r2.payload && r2.payload.returnValue), 'launch ' + JSON.stringify(r2.payload || {}));
-	});
+	if (watchdogRunning) { if (cb) cb(true, 'watchdog pass already running'); return; }
+	watchdogRunning = true;
+	var done = hold('atl-watchdog');
+	var finish = function (ok, msg) { watchdogRunning = false; done(); if (cb) cb(ok, msg); };
+	// Permanent access, root cause 2026-12-19 (0.2.276-281): webOS keeps listing
+	// the manager as "running" after its process died behind another app, and
+	// applicationManager/launch on that zombie is a no-op bring-to-front: the
+	// relay stayed dead until a manual launch. So: close the zombie first,
+	// then launch, then verify the heartbeat actually revives; retry once.
+	var age = heartbeatAge();
+	alog('heartbeat stale age=' + Math.round(age) + 's, closing zombie then launching manager');
+	var launch = function (tries) {
+		callWhileActive('luna://com.webos.applicationManager/launch', { id: APP }, function (r2) {
+			alog('launch reply ' + JSON.stringify(r2.payload || {}));
+			setTimeout(function () {
+				if (managerAlive()) { alog('manager revived, heartbeat fresh'); finish(true, 'manager revived'); return; }
+				if (tries > 0) { alog('heartbeat still stale after launch, retrying close+launch'); closeThenLaunch(tries - 1); return; }
+				alog('manager did not revive after close+launch retries');
+				finish(false, 'manager did not revive');
+			}, 20000);
+		});
+	};
+	var closeThenLaunch = function (tries) {
+		callWhileActive('luna://com.webos.applicationManager/closeByAppId', { id: APP }, function (r1) {
+			alog('close zombie reply ' + JSON.stringify(r1.payload || {}));
+			setTimeout(function () { launch(tries); }, 3000);
+		});
+	};
+	closeThenLaunch(1);
 }
 S.register('autostart', function (m) {
 	// A scheduled activity that is never completed never fires again (the clean
@@ -113,7 +143,7 @@ function armAutostart() {
 }
 // arm on service start and on every manager arm call
 armAutostart();
-setTimeout(function () { autostart(null); }, 15000);
+var _t1 = setTimeout(function () { autostart(null); }, 15000); if (_t1.unref) _t1.unref();
 // Belt and braces while this service process lives: check every minute too, so a
 // lost activity does not strand the relay until a manual launch.
-setInterval(function () { autostart(null); }, 60000);
+var _t2 = setInterval(function () { autostart(null); }, 60000); if (_t2.unref) _t2.unref();

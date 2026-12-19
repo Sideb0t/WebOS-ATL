@@ -329,6 +329,70 @@ function cleanupPass(st, done) {
 	armRetry(next);
 }
 
+
+// ---- Second, independent manager watchdog (permanent access) ----
+// The manager's own service watchdog and this helper are separate service
+// processes with separate persistent activities: if one service/activity is
+// lost in an update, the other still revives the manager (and with it the
+// relay) within a minute, no manual launch. Same rule as the main watchdog:
+// fresh heartbeat = alive; stale = close the zombie webOS still lists as
+// running (launch on it is a no-op), launch, verify heartbeat.
+var MGR_RUN = APPS_DIR + '/' + MANAGER + '/run/';
+function wdRelayEnabled() {
+	var files = ['claude-relay.json', 'own-remote.json'];
+	for (var i = 0; i < files.length; i++) {
+		try { var a = JSON.parse(fs.readFileSync(MGR_RUN + files[i], 'utf8')); if (a.enabled && a.token) return true; } catch (e) {}
+	}
+	return false;
+}
+function wdHeartbeatFresh() {
+	var paths = ['/tmp/atl-manager-alive', MGR_RUN + 'manager-alive'];
+	for (var i = 0; i < paths.length; i++) {
+		try { var t = parseInt(fs.readFileSync(paths[i], 'utf8'), 10); if (t > 0 && (Date.now() / 1000 - t) < 90) return true; } catch (e) {}
+	}
+	return false;
+}
+function wdLog(s) { try { fs.appendFileSync(MGR_RUN + 'autostart.log', new Date().toISOString() + ' clean-watchdog ' + s + '\n'); } catch (e) {} }
+var wdRunning = false;
+function watchdog(cb) {
+	if (!wdRelayEnabled() || wdHeartbeatFresh()) { if (cb) cb(true); return; }
+	if (wdRunning) { if (cb) cb(true); return; }
+	wdRunning = true;
+	var done = hold('atl-clean-watchdog');
+	var finish = function (ok) { wdRunning = false; done(); if (cb) cb(ok); };
+	wdLog('heartbeat stale, closing zombie then launching manager');
+	callWhileActive('luna://com.webos.applicationManager/closeByAppId', { id: MANAGER }, function (r1) {
+		wdLog('close zombie reply ' + JSON.stringify(r1.payload || {}));
+		setTimeout(function () {
+			callWhileActive('luna://com.webos.applicationManager/launch', { id: MANAGER }, function (r2) {
+				wdLog('launch reply ' + JSON.stringify(r2.payload || {}));
+				setTimeout(function () {
+					var ok = wdHeartbeatFresh();
+					wdLog(ok ? 'manager revived' : 'manager did not revive');
+					finish(ok);
+				}, 20000);
+			});
+		}, 3000);
+	});
+}
+function armWatchdog(cb) {
+	callWhileActive('luna://com.palm.activitymanager/create', {
+		start: true, replace: true,
+		activity: {
+			name: 'webosatl-manager-watchdog', description: 'ATL WebOS manager watchdog (second, independent)',
+			type: { background: true, persist: true },
+			schedule: { interval: '1m' },
+			callback: { method: 'luna://' + ID + '/watchdog', params: {} }
+		}
+	}, function (r) { log('create watchdog activity ' + JSON.stringify(r.payload)); if (cb) cb(r.payload); });
+}
+S.register('watchdog', function (m) {
+	var act = (m.payload && m.payload.$activity) || {};
+	if (act.activityId)
+		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId, restart: true }, function () {});
+	watchdog(function (ok) { m.respond({ returnValue: ok }); });
+});
+
 S.register('arm', function (m) {
 	var p0 = m.payload || {};
 	var apps = (Array.isArray(p0.apps) ? p0.apps : []).filter(function (a) { return typeof a === 'string' && a.indexOf(PREFIX) === 0; });
@@ -340,6 +404,7 @@ S.register('arm', function (m) {
 			m.respond({ returnValue: false, errorText: 'the manager marker is not there (' + (p.errorCode || 'empty') + '): not armed' });
 			return;
 		}
+		armWatchdog(null);
 		saveState({ apps: apps, usb: !!p0.usb, since: 0 }, function (kind, put) {
 			arm(function (act) { m.respond({ returnValue: !!(act && act.returnValue && put && put.returnValue), apps: apps.length, usb: !!p0.usb, kind: kind, put: put, activity: act }); });
 		});
