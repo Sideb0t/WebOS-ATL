@@ -1450,8 +1450,11 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
   ssize_t n = readlink("/proc/self/exe", exe, sizeof exe - 1);
   exe[n > 0 ? n : 0] = 0;
   snprintf(a_sub, sizeof a_sub, "--browser-subprocess-path=%s", exe);
-  // WebAppMgr's switches (TV /proc/<WebAppMgr>/cmdline), the subset a single web view needs
-  const char* sw[] = {a_ud, a_sub, "--no-sandbox", "--no-zygote", "--in-process-gpu", "--ozone-platform=wayland",
+  // WebAppMgr's switches (TV /proc/<WebAppMgr>/cmdline), the subset a single web view needs.
+  // Do not force --ozone-platform=wayland: LG builds libcbe.so with its own compiled-in Ozone platform (webOS sets
+  // ozone_auto_platforms=false). Without the switch Chromium uses the first compiled-in platform; forcing wayland
+  // aborts with "Invalid ozone platform: wayland" (SIGABRT 134, issue #27). ATLCBE_OZONE=<name> is a test override.
+  const char* sw[] = {a_ud, a_sub, "--no-sandbox", "--no-zygote", "--in-process-gpu",
                       "--disable-extensions", "--noerrdialogs", "--enable-gpu-rasterization",
                       "--disable-oop-rasterization", "--num-raster-threads=1", "--force-gpu-mem-available-mb=250",
                       "--ignore-gpu-blacklist", "--enable-threaded-compositing", "--enable-neva-ime",
@@ -1459,6 +1462,15 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
                       "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV"};
   for (const char* s : sw)
     args[na++] = s;
+  static char a_oz[128];
+  const char* ozone = getenv("ATLCBE_OZONE");
+  if (ozone && *ozone) {
+    snprintf(a_oz, sizeof a_oz, "--ozone-platform=%s", ozone);
+    args[na++] = a_oz;
+    logf("ozone platform: %s (ATLCBE_OZONE)", ozone);
+  } else {
+    logf("ozone platform: engine default");
+  }
   static char a_nl[640];
   if (netlog_start()) {  // server redirects to app links (see netlog_line)
     snprintf(a_nl, sizeof a_nl, "--log-net-log=%s", g_netlog_path);
@@ -1471,7 +1483,7 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
     logf("verbose: Chromium logs at info level");
   }
   args[na] = nullptr;
-  setenv("EGL_PLATFORM", "wayland", 1);
+  setenv("EGL_PLATFORM", "wayland", 1);  // EGL backend, not Chromium's Ozone platform
   setenv("XDG_RUNTIME_DIR", "/tmp/xdg", 0);
   int rc;
   if (E.wom_ctor && E.wom_run) {
