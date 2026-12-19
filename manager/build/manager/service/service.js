@@ -46,3 +46,51 @@ S.register('arm', function (m) {
 		});
 	});
 });
+
+// Autostart after update/boot: the manager app is killed by its own IPK update and
+// webOS does not relaunch it, so the relay died until a manual launch. This service
+// registers a repeating Activity Manager activity; every tick, if relay/own-remote
+// is enabled and the manager is not running, it launches the manager (overlay/dark
+// state is restored by the manager itself, no power toggle).
+var fs = require('fs');
+var APP = 'io.github.sarahahzub.webosatl';
+var RUN = '/media/developer/apps/usr/palm/applications/' + APP + '/run/';
+function relayEnabled() {
+	try {
+		var a = JSON.parse(fs.readFileSync(RUN + 'claude-relay.json', 'utf8'));
+		if (a.enabled && a.token) return true;
+	} catch (e) {}
+	try {
+		var b = JSON.parse(fs.readFileSync(RUN + 'own-remote.json', 'utf8'));
+		if (b.enabled && b.token) return true;
+	} catch (e) {}
+	return false;
+}
+function autostart(cb) {
+	if (!relayEnabled()) { if (cb) cb(false, 'relay off'); return; }
+	callWhileActive('luna://com.webos.applicationManager/running', {}, function (r) {
+		var apps = (r.payload && (r.payload.running || r.payload.apps)) || [];
+		for (var i = 0; i < apps.length; i++) {
+			if (apps[i].id === APP || apps[i].appId === APP) { if (cb) cb(true, 'already running'); return; }
+		}
+		callWhileActive('luna://com.webos.applicationManager/launch', { id: APP }, function (r2) {
+			if (cb) cb(!!(r2.payload && r2.payload.returnValue), 'launch ' + JSON.stringify(r2.payload || {}));
+		});
+	});
+}
+S.register('autostart', function (m) {
+	autostart(function (ok, msg) { m.respond({ returnValue: ok, msg: msg }); });
+});
+function armAutostart() {
+	var act = {
+		name: ID + '.autostart',
+		description: 'ATL WebOS manager autostart after update',
+		type: { foreground: true, persist: true },
+		schedule: { interval: '00:02:00' },
+		callback: { method: 'luna://' + ID + '/autostart', params: {} }
+	};
+	callWhileActive('luna://com.palm.activitymanager/create', { activity: act, start: true, replace: true }, function () {});
+}
+// arm on service start and on every manager arm call
+armAutostart();
+setTimeout(function () { autostart(null); }, 15000);
