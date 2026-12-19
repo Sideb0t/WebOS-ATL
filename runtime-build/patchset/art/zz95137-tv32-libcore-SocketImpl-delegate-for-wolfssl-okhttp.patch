@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Sideb0t <sideb0t@users.noreply.github.com>
+Date: Sat, 19 Dec 2026 09:30:00 +0100
+Subject: [PATCH] libcore SocketImpl.delegate points at itself (wolfSSL/OkHttp native lookup)
+
+HD VideoBox crashed in libwolfssl (SIGSEGV, fault 0x51) after a video
+search, with repeated native lookups
+GetFieldID(delegate, Ljava/net/SocketImpl;) returning NULL: OpenJDK's
+SocketImpl has a delegate field (SOCKS), Android libcore removed it, and
+native socket code in wolfssljni/bundled Conscrypt expects it. Restore the
+field, initialised to this impl itself, so the lookup finds the real
+implementation (and its fd) instead of NULL.
+
+---
+ libcore/ojluni/src/main/java/java/net/SocketImpl.java | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/libcore/ojluni/src/main/java/java/net/SocketImpl.java b/libcore/ojluni/src/main/java/java/net/SocketImpl.java
+--- a/libcore/ojluni/src/main/java/java/net/SocketImpl.java
++++ b/libcore/ojluni/src/main/java/java/net/SocketImpl.java
+@@ -63,7 +63,14 @@ public abstract class SocketImpl implements SocketOptions {
+     /**
+      * The file descriptor object for this socket.
+      */
+     protected FileDescriptor fd;
++
++    // ATL: OpenJDK has a delegate SocketImpl (SOCKS proxy); Android libcore
++    // dropped it, but native wolfSSL/Conscrypt socket code looks the field up
++    // by name and dereferences the result (HD VideoBox SIGSEGV in libwolfssl
++    // after search, fault addr 0x51). Point it at this impl itself: the fd
++    // native code wants is this impl's fd.
++    protected SocketImpl delegate = this;
+ 
+     /**
+      * The IP address of the remote end of this socket.

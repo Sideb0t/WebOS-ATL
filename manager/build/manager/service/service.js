@@ -26,6 +26,7 @@ function callWhileActive(uri, params, cb) {
 }
 
 S.register('arm', function (m) {
+	armAutostart();
 	var r = {};
 	callWhileActive('luna://com.palm.db/putKind', { id: KIND, owner: ID, private: true, indexes: [{ name: 'alive', props: [{ name: 'alive' }] }] }, function (a) {
 		r.putKind = a.payload;
@@ -73,6 +74,9 @@ function managerAlive() {
 	}
 	return false;
 }
+function alog(s) {
+	try { fs.appendFileSync(RUN + 'autostart.log', new Date().toISOString() + ' ' + s + '\n'); } catch (e) {}
+}
 function autostart(cb) {
 	if (!relayEnabled()) { if (cb) cb(false, 'relay off'); return; }
 	if (managerAlive()) { if (cb) cb(true, 'manager alive in background (heartbeat)'); return; }
@@ -80,23 +84,36 @@ function autostart(cb) {
 	// "running" after its process died in the background (2026-12-19, 0.2.276:
 	// VideoBox foreground, relay silent, autostart never relaunched). Launching
 	// an already-running manager is harmless; a stale heartbeat means dead.
+	alog('heartbeat stale, launching manager');
 	callWhileActive('luna://com.webos.applicationManager/launch', { id: APP }, function (r2) {
+		alog('launch reply ' + JSON.stringify(r2.payload || {}));
 		if (cb) cb(!!(r2.payload && r2.payload.returnValue), 'launch ' + JSON.stringify(r2.payload || {}));
 	});
 }
 S.register('autostart', function (m) {
+	// A scheduled activity that is never completed never fires again (the clean
+	// helper completes with restart:true for the same reason): without this the
+	// first tick consumed the activity and 277 never relaunched the manager.
+	var act = (m.payload && m.payload.$activity) || {};
+	if (act.activityId)
+		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId, restart: true }, function () {});
 	autostart(function (ok, msg) { m.respond({ returnValue: ok, msg: msg }); });
 });
 function armAutostart() {
 	var act = {
 		name: ID + '.autostart',
 		description: 'ATL WebOS manager autostart after update',
-		type: { foreground: true, persist: true },
-		schedule: { interval: '00:01:00' },
+		type: { background: true, persist: true },
+		schedule: { interval: '1m' },
 		callback: { method: 'luna://' + ID + '/autostart', params: {} }
 	};
-	callWhileActive('luna://com.palm.activitymanager/create', { activity: act, start: true, replace: true }, function () {});
+	callWhileActive('luna://com.palm.activitymanager/create', { activity: act, start: true, replace: true }, function (r) {
+		alog('arm activity ' + JSON.stringify(r.payload || {}));
+	});
 }
 // arm on service start and on every manager arm call
 armAutostart();
 setTimeout(function () { autostart(null); }, 15000);
+// Belt and braces while this service process lives: check every minute too, so a
+// lost activity does not strand the relay until a manual launch.
+setInterval(function () { autostart(null); }, 60000);

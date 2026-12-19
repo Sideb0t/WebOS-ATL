@@ -775,7 +775,9 @@ def dev_log(appid, name, tail=200):
 
 
 def dev_launch(appid, params=None):
-    if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
+    if "/" in appid or not re.match(r"^[A-Za-z0-9_.-]+$",appid or ""):
+        return False, "unknown app"
+    if appid.startswith(PREFIX) and not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     # SSAP launcher brings the app to the foreground; Luna launch can start it hidden.
     try:
@@ -805,6 +807,50 @@ def foreground_app():
         except Exception as e: log("foreground failed",uri,repr(e))
     return {}
 
+def tv_apps():
+    """All TV apps (not only ATL): SSAP launch points / app list, Luna fallback."""
+    seen={}
+    for uri in ("ssap://com.webos.applicationManager/listLaunchPoints",
+                "ssap://com.webos.applicationManager/listApps",
+                "ssap://system.launcher/getAppList"):
+        try:
+            pl=ssap_request(uri,timeout=6)
+            items=pl.get("launchPoints") or pl.get("apps") or pl.get("appList") or []
+            for a in items:
+                aid=a.get("id") or a.get("appId") or ""
+                if aid and aid not in seen:
+                    seen[aid]={"title":a.get("title") or aid,"id":aid}
+            if seen: log("tv_apps",uri,len(seen)); break
+        except Exception as e: log("tv_apps failed",uri,repr(e))
+    if not seen:
+        try:
+            r=lunapub("luna://com.webos.applicationManager/listApps",{},wait_ms=5000)
+            for a in (r.get("apps") or []):
+                aid=a.get("id") or ""
+                if aid: seen[aid]={"title":a.get("title") or aid,"id":aid}
+            log("tv_apps luna",len(seen))
+        except Exception as e: log("tv_apps luna failed",repr(e))
+    return sorted(seen.values(),key=lambda a:a["title"].lower())
+
+def arm_autostart():
+    """Arm the repeating autostart activity directly, not only via the service:
+    after an update the old service process may still run old code, so the
+    manager (new code) creates/replaces the activity itself on every start and
+    before its own update. Callback wakes the service, which launches us."""
+    act={"name":MANAGER_ID+".service.autostart",
+         "description":"ATL WebOS manager autostart after update",
+         "type":{"background":True,"persist":True},
+         "schedule":{"interval":"1m"},
+         "callback":{"method":"luna://"+MANAGER_ID+".service/autostart","params":{}}}
+    try:
+        r=lunapub("luna://com.palm.activitymanager/create",
+                  {"activity":act,"start":True,"replace":True},wait_ms=8000,timeout=15)
+        log("autostart activity create (manager)",str(r)[:300])
+    except Exception as e: log("autostart activity create failed",repr(e)[:200])
+    try:
+        r=lunapub("luna://%s.service/arm"%MANAGER_ID,{},wait_ms=15000,timeout=20)
+        log("autostart service arm",str(r)[:200])
+    except Exception as e: log("autostart service arm failed",repr(e)[:200])
 
 def dev_stop(appid):
     if not appid.startswith(PREFIX) or "/" in appid:
@@ -4686,7 +4732,7 @@ def ipk_install(sha256):
     if appid == MANAGER_ID:
         # own update kills the manager and webOS does not relaunch it: arm the
         # service autostart activity first so the relay returns by itself
-        try: lunapub("luna://%s.service/arm" % MANAGER_ID, {}, wait_ms=15000, timeout=20)
+        try: arm_autostart()
         except Exception as e: log("autostart arm before self-update failed", repr(e)[:160])
     status("встановлюю IPK %s %s" % (meta["title"], ver))
     fin = lambda t: re.search(r'"state"\s*:\s*"(installed|install failed|failed|.*fail.*)"', t) or '"errorText"' in t
@@ -5438,7 +5484,7 @@ def _resolve_app(ref):
     return ref
 def relay_exec(env):
     cmd,args=env["cmd"],env.get("args") or {}
-    if cmd=="status": return True,json.dumps({"version":manager_version(),"foreground":foreground_app(),"apps":[{"title":a["title"],"id":a["id"],"pkg":a.get("pkg") or ""} for a in installed()]},ensure_ascii=False)
+    if cmd=="status": return True,json.dumps({"version":manager_version(),"foreground":foreground_app(),"apps":[{"title":a["title"],"id":a["id"],"pkg":a.get("pkg") or ""} for a in installed()],"tv_apps":tv_apps()},ensure_ascii=False)
     if cmd=="log": return send_log(_resolve_app(args.get("id","all")))
     if cmd=="launch":
         if dark_mode() and not args.get("force"):
@@ -5656,12 +5702,13 @@ def _web_update_install(url, package):
         return from_url(final)
     html = body.decode("utf-8", "replace")
     if "Just a moment" in html or "challenges.cloudflare.com" in html or "_cf_chl" in html:
-        log("web update: Cloudflare challenge on", final, "- manager cannot fetch, TV browser")
-        out = lunapub("luna://com.webos.applicationManager/launch",
-                      {"id": "com.webos.app.browser", "params": {"target": url}}, timeout=15)
-        log("web update: CF browser launch reply:", out[:200])
-        status("оновлення: сайт захищений перевіркою, відкрив сторінку в браузері телевізора — скачай APK там, потім встанови з менеджера")
-        return True, "сайт оновлення під Cloudflare-перевіркою: відкрив у браузері телевізора, автоматично скачати не можна"
+        # Do NOT auto-open the TV browser here: on this TV it hangs on a grey
+        # screen (white D logo, no content, 2026-12-19) and strands the user.
+        # Stay in the manager with an honest status; a direct .apk link pasted
+        # into the manager installs preserving data.
+        log("web update: Cloudflare challenge on", final, "- manager cannot fetch, staying in manager")
+        status("оновлення YouTube: сайт під Cloudflare-перевіркою, автоматично скачати не можна. Встав пряме .apk посилання у менеджер — встановлю зі збереженням даних")
+        return False, "сайт оновлення під Cloudflare-перевіркою: автоматично скачати не можна, потрібне пряме .apk посилання у менеджер"
     links = []
     for m in re.finditer(r'href\s*=\s*["\']([^"\']+)["\']', html, re.I):
         u = urllib.parse.urljoin(final, m.group(1).replace("&amp;", "&"))
@@ -6494,6 +6541,7 @@ def main():
                 log("manager folder is gone (uninstalled) — stopping")
                 os._exit(0)
     threading.Thread(target=_watch_self, daemon=True).start()
+    threading.Thread(target=arm_autostart, daemon=True).start()  # autostart activity from new code, every start
     write_installed_registry()  # external-player discovery for the apps
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
