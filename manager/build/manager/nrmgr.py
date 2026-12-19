@@ -3418,15 +3418,19 @@ fi
 # the peer app through /tmp/atlnr (shared, sticky) and starts it with Luna. A request left for this app
 # by a peer becomes ATL_START_INTENT for this start. Discovery data: $M/run/installed-apps.json.
 rm -f "$R/launch.req" "$R/install.req"
-# SharedPreferences repair (HD VideoBox log ATL-6AF9C9: XmlPullParserException "Map value without
-# name attribute: long"): a <long value=...> element without name= makes the whole prefs file
-# unreadable. Give such elements a recovered name once, keep a .bak, log it.
-for pf in "$P"/data/shared_prefs/*.xml; do
+# SharedPreferences repair (HD VideoBox logs ATL-6AF9C9/ATL-F6B55B: XmlPullParserException
+# "Map value without name attribute: long/int"): an element without name= makes the whole prefs
+# file unreadable, so session/search state is lost and search can hang on a broken prefs read.
+# Real prefs live under data/app.apk_/shared_prefs (not data/shared_prefs); repair every typed
+# element there and in the old location, with unique recovered names, keep a .bak, log it.
+for pf in "$P"/data/app.apk_/shared_prefs/*.xml "$P"/data/shared_prefs/*.xml; do
 	[ -f "$pf" ] || continue
-	if grep -q '<long value=' "$pf" 2>/dev/null; then
+	if grep -qE '<(long|int|float|boolean|string|set) (value=|>)' "$pf" 2>/dev/null; then
 		cp -f "$pf" "$pf.bak-long" 2>/dev/null
-		sed -i 's/<long value=/<long name="atl_recovered_long" value=/g' "$pf" 2>/dev/null
-		o "shared_prefs repaired: $pf had <long> without name (backup $pf.bak-long)"
+		for t in long int float boolean string set; do
+			sed -i "s/<$t value=/<$t name=\"atl_recovered_$t\" value=/g; s/<$t>/<$t name=\"atl_recovered_$t\">/g" "$pf" 2>/dev/null
+		done
+		o "shared_prefs repaired: $pf had typed element without name (backup $pf.bak-long)"
 	fi
 done
 # stable machine-id for apps/portals that refuse to start without one (HD AlfaBox log:

@@ -14,7 +14,7 @@ report = read("manager/build/manager/report.py")
 patch = read("runtime-build/patchset/atl/zz95133-tv32-launch-bridge-logging-pm-features-libraries.patch")
 
 check("tcache guard", "glibc.malloc.tcache_count=0" in nrmgr)
-check("prefs long repair", "atl_recovered_long" in nrmgr and ".bak-long" in nrmgr)
+check("prefs long repair", "atl_recovered_$t" in nrmgr and ".bak-long" in nrmgr and "data/app.apk_/shared_prefs" in nrmgr)
 check("bridge watcher log", "launch-bridge.log" in nrmgr and "watcher started" in nrmgr)
 check("bridge request seen", "request seen" in nrmgr)
 check("watcher stderr kept", '>> "$R/watcher.log"' in nrmgr)
