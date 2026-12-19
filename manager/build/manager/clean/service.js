@@ -69,7 +69,7 @@ function armRetry(cb) {
 		start: true, replace: true,
 		activity: {
 			name: RETRY_NAME, description: 'ATL WebOS: finish removing what the uninstall cleanup could not remove yet',
-			type: { background: true, persist: true },
+			type: { foreground: true, persist: true },
 			schedule: { interval: '1h' },
 			callback: { method: 'luna://' + ID + '/retry', params: {} }
 		}
@@ -349,7 +349,8 @@ function wdRelayEnabled() {
 function wdHeartbeatFresh() {
 	var paths = ['/tmp/atl-manager-alive', MGR_RUN + 'manager-alive'];
 	for (var i = 0; i < paths.length; i++) {
-		try { var t = parseInt(fs.readFileSync(paths[i], 'utf8'), 10); if (t > 0 && (Date.now() / 1000 - t) < 90) return true; } catch (e) {}
+		// 285: a future timestamp (clock jumped back) is alive, not dead
+		try { var t = parseInt(fs.readFileSync(paths[i], 'utf8'), 10); var age = Date.now() / 1000 - t; if (t > 0 && (age < 0 || age < 90)) return true; } catch (e) {}
 	}
 	return false;
 }
@@ -389,16 +390,19 @@ function preciseSchedule() {
 	return { precise: true, start: start, interval: '1m', local: true };
 }
 function armWatchdog(cb) {
+	// 285: type foreground, not background (same as arm() above, which is the
+	// proven one): a background activity may be deferred/coalesced by
+	// Activity Manager, so the 1m watchdog tick could simply not run.
 	var acts = [
 		{
 			name: 'webosatl-manager-watchdog', description: 'ATL WebOS manager watchdog (second, independent)',
-			type: { background: true, persist: true },
+			type: { foreground: true, persist: true },
 			schedule: preciseSchedule(),
 			callback: { method: 'luna://' + ID + '/watchdog', params: {} }
 		},
 		{
 			name: 'webosatl-manager-watchdog5', description: 'ATL WebOS manager watchdog (second, independent, 5m fallback)',
-			type: { background: true, persist: true },
+			type: { foreground: true, persist: true },
 			schedule: { interval: '5m' },
 			callback: { method: 'luna://' + ID + '/watchdog', params: {} }
 		}
@@ -424,7 +428,13 @@ S.register('watchdog', function (m) {
 	var act = (m.payload && m.payload.$activity) || {};
 	if (act.activityId)
 		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId, restart: true }, function () {});
-	watchdog(function (ok) { m.respond({ returnValue: ok }); });
+	// 285: respond immediately, work under a hold, result to autostart.log.
+	// Before, m.respond waited for close+launch+20 s verify, so Activity
+	// Manager saw an unanswered callback for ~a minute; answering ends the
+	// request's own activity, so the hold is taken before responding.
+	var done = hold('atl-clean-watchdog-callback');
+	m.respond({ returnValue: true, msg: 'watchdog pass started' });
+	watchdog(function (ok) { wdLog('watchdog pass result ok=' + ok); done(); });
 });
 
 S.register('arm', function (m) {
