@@ -5506,7 +5506,15 @@ def relay_exec(env):
         cid=str(args.get("catalog") or ""); url=str(args.get("url") or "")
         if cid: return catalog_install(cid)
         if url.startswith("https://") and (".apk" in url or ".ipk" in url):
-            return ipk_from_url(url) if ".ipk" in url else _web_update_install(url,str(args.get("package") or ""))
+            if ".ipk" in url:
+                ok,msg=ipk_from_url(url)
+                # Relay token = owner consent: own manager update from our release
+                # installs itself, no confirm popup, relay/dark preserved.
+                meta=staged_ipk() or {}
+                if ok and meta.get("id")==MANAGER_ID and "github.com/Sideb0t/WebOS-ATL/releases/download/" in url:
+                    return ipk_install(meta.get("sha256") or "")
+                return ok,msg
+            return _web_update_install(url,str(args.get("package") or ""))
         return False,"install: catalog id or https .apk/.ipk only"
     return False,"cmd not allowed"
 OWN_REMOTE_LINK="https://sideb0t.github.io/WebOS-ATL/remote.html"
