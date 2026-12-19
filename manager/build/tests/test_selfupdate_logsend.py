@@ -127,5 +127,29 @@ nrmgr._save_log_history(rec)
 check("history by number", any(h["number"]==3 and len(h["urls"])==6 for h in nrmgr.log_history()))
 check("page all part links", "частина '+(i+1)" in page)
 
+
+# one-time opt-in: first update asks only, accept -> auto sends number only, decline never asks
+sent=[]
+def fake_sender(appid): sent.append(appid); return True, json.dumps({"number":7})
+nrmgr._optin_save({"asked":False,"pending":"","last_version":"0.2.1"})
+nrmgr.set_general(logsend="off")
+check("optin pending no send", nrmgr.auto_logsend_once(fake_sender)==0 and not sent and nrmgr.autolog_state()["pending"])
+ok,msg=nrmgr.autolog_optin(True)
+check("optin accept enables", ok and nrmgr.autolog_state()["enabled"] and nrmgr.autolog_state()["asked"])
+nrmgr._optin_save({"asked":True,"pending":"","last_version":"0.2.1"})
+check("auto after update sends", nrmgr.auto_logsend_once(fake_sender)==1 and sent==["all"])
+check("auto update once", nrmgr.auto_logsend_once(fake_sender)==0)
+nrmgr.autolog_optin(False); nrmgr._optin_save({"asked":True,"pending":"","last_version":"0.2.1"})
+check("decline no send no ask", nrmgr.auto_logsend_once(fake_sender)==0 and not nrmgr.autolog_state()["pending"])
+check("page optin banner", "autologCard" in page and "/api/autolog-optin" in page)
+
+
+# normal close: baseline first, next close sends per-app immediately
+sent2=[]; nrmgr.set_general(logsend='on')
+open(os.path.join(nrmgr.APPS, appid, "run", "runs.log"), "a").write(
+    json.dumps({"ev":"start","t":200,"up":20})+"\n"+json.dumps({"ev":"end","t":210,"up":30,"how":"closed","rc":0})+"\n")
+check("normal close sends per-app", nrmgr.auto_logsend_once(sender=lambda i: sent2.append(i) or (True,json.dumps({"number":8})))==1 and sent2==[appid])
+check("normal close once", nrmgr.auto_logsend_once(sender=lambda i: sent2.append(i))==0)
+
 print("FAILURES", fails) if fails else print("ALL OK")
 sys.exit(1 if fails else 0)
