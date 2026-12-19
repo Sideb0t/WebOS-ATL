@@ -5526,6 +5526,22 @@ def own_remote_off():
     os.makedirs(RUN,exist_ok=True)
     _publish(_own_path(),json.dumps({"enabled":False,"token":"","seen":[]}),0o600)
     return True,"Власний пульт вимкнено."
+def restore_after_update():
+    """Update/restart preserves relay access + dark panel, auto-reconnect, no popup.
+    Tokens live in run/ (app data, preserved by self-update); never rotate here."""
+    try:
+        _relay_publish_tv()
+        st=relay_state(); own=own_remote_state()
+        log("restore after update: relay",st["enabled"],"own remote",own["enabled"],"dark",dark_mode())
+        if dark_mode():
+            mode=open(os.path.join(RUN,"dark-mode.txt")).read().strip()
+            if mode=="clock":
+                _publish(os.path.join(RUN,"clock.req"),"on",0o644)
+            else:
+                # re-darken quietly, no toast/popup
+                threading.Thread(target=lambda:(time.sleep(3),tv_remote("sleep_panel")),daemon=True).start()
+    except Exception as e:
+        log("restore after update failed",repr(e)[:200])
 def relay_loop():
     since="all"
     while True:
@@ -6505,7 +6521,7 @@ def main():
     threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
     threading.Thread(target=tv_sendlog_loop, daemon=True).start()
-    threading.Thread(target=relay_loop, daemon=True).start(); threading.Thread(target=tv_claude_loop, daemon=True).start(); threading.Thread(target=tv_screenoff_loop, daemon=True).start(); threading.Thread(target=dark_guard_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
+    restore_after_update(); threading.Thread(target=relay_loop, daemon=True).start(); threading.Thread(target=tv_claude_loop, daemon=True).start(); threading.Thread(target=tv_screenoff_loop, daemon=True).start(); threading.Thread(target=dark_guard_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     threading.Thread(target=pending_installs_watch, daemon=True).start()  # YouTube/web update visible: toast+status
