@@ -42,6 +42,11 @@ all of them.
 - Talks to LG's compositor directly. Its window joins the surface group xdgshim makes the ATL window own (layer
   "webview", on top) and is shown once the ATL window is on screen (`ATLCBE_SHOWN`). BACK goes to the app's
   `onBackPressed`, as on Android.
+- Ozone: no `--ozone-platform` switch is passed by default. LG builds `libcbe.so` with its own compiled-in Ozone
+  platform (webOS builds set `ozone_auto_platforms=false`); Chromium then uses the first compiled-in platform.
+  Forcing `wayland` aborts on TV engines with `Invalid ozone platform: wayland` (issue #27). For testing, set
+  `ATLCBE_OZONE=<name>` to pass `--ozone-platform=<name>`. `EGL_PLATFORM=wayland` and `XDG_RUNTIME_DIR` are the
+  graphics/compositor environment and stay set.
 - Control from ATL (`android.webkit.CbeEngine`) over TCP loopback, port in `<data>/control.port`. Commands: `load`,
   `js`, `addscript`, `show`, `hide`, `focus`, `unfocus`, `back`, `reload`, `ua`, `bg`, `ret`, `quit`. Events:
   `ready`, `started`, `finished`, `failed`, `title`, `progress`, `history`, `call` (JavaScript bridge), `close`,
