@@ -832,33 +832,55 @@ def tv_apps():
         except Exception as e: log("tv_apps luna failed",repr(e))
     return sorted(seen.values(),key=lambda a:a["title"].lower())
 
+def _precise_schedule():
+    """284: a bare {"interval":"1m"} is a *smart* interval, and smart
+    intervals are only allowed in multiples of days, 1/3/6/12h and 5/10/15m
+    (Activity Manager Schedule data type) - '1m' smart is invalid, so the
+    watchdog activity was most likely rejected / never fired and the manager
+    was not revived after the 283 self-update. A 1-minute repeat must be
+    precise: precise:true + local start (TV local time, now+~70s) + interval."""
+    start=time.strftime("%Y-%m-%d %H:%M:%S",time.localtime(time.time()+70))
+    return {"precise":True,"start":start,"interval":"1m","local":True}
+
 def arm_autostart():
     """Arm the repeating autostart activity directly, not only via the service:
     after an update the old service process may still run old code, so the
     manager (new code) creates/replaces the activity itself on every start and
-    before its own update. Callback wakes the service, which launches us."""
-    act={"name":MANAGER_ID+".service.autostart",
+    before its own update. Callback wakes the service, which launches us.
+    Each watchdog gets a precise 1m activity plus a valid smart 5m fallback
+    (same callback, which completes with restart:true for either), so revival
+    still happens at least every 5 minutes if LG rejects the precise form."""
+    acts=[
+        # manager service autostart
+        {"name":MANAGER_ID+".service.autostart",
          "description":"ATL WebOS manager autostart after update",
          "type":{"background":True,"persist":True},
-         "schedule":{"interval":"1m"},
-         "callback":{"method":"luna://"+MANAGER_ID+".service/autostart","params":{}}}
-    try:
-        r=lunapub("luna://com.palm.activitymanager/create",
-                  {"activity":act,"start":True,"replace":True},wait_ms=8000,timeout=15)
-        log("autostart activity create (manager)",str(r)[:300])
-    except Exception as e: log("autostart activity create failed",repr(e)[:200])
-    # Second, independent watchdog in the clean helper (separate service and
-    # activity): one lost service/activity in an update cannot strand access.
-    act2={"name":"webosatl-manager-watchdog",
-          "description":"ATL WebOS manager watchdog (second, independent)",
-          "type":{"background":True,"persist":True},
-          "schedule":{"interval":"1m"},
-          "callback":{"method":"luna://"+MANAGER_ID+".clean.service/watchdog","params":{}}}
-    try:
-        r=lunapub("luna://com.palm.activitymanager/create",
-                  {"activity":act2,"start":True,"replace":True},wait_ms=8000,timeout=15)
-        log("watchdog activity create (clean helper)",str(r)[:300])
-    except Exception as e: log("watchdog activity create failed",repr(e)[:200])
+         "schedule":_precise_schedule(),
+         "callback":{"method":"luna://"+MANAGER_ID+".service/autostart","params":{}}},
+        {"name":MANAGER_ID+".service.autostart5",
+         "description":"ATL WebOS manager autostart after update (5m fallback)",
+         "type":{"background":True,"persist":True},
+         "schedule":{"interval":"5m"},
+         "callback":{"method":"luna://"+MANAGER_ID+".service/autostart","params":{}}},
+        # Second, independent watchdog in the clean helper (separate service
+        # and activity): one lost service/activity cannot strand access.
+        {"name":"webosatl-manager-watchdog",
+         "description":"ATL WebOS manager watchdog (second, independent)",
+         "type":{"background":True,"persist":True},
+         "schedule":_precise_schedule(),
+         "callback":{"method":"luna://"+MANAGER_ID+".clean.service/watchdog","params":{}}},
+        {"name":"webosatl-manager-watchdog5",
+         "description":"ATL WebOS manager watchdog (second, independent, 5m fallback)",
+         "type":{"background":True,"persist":True},
+         "schedule":{"interval":"5m"},
+         "callback":{"method":"luna://"+MANAGER_ID+".clean.service/watchdog","params":{}}},
+    ]
+    for act in acts:
+        try:
+            r=lunapub("luna://com.palm.activitymanager/create",
+                      {"activity":act,"start":True,"replace":True},wait_ms=8000,timeout=15)
+            log("watchdog activity create",act["name"],json.dumps(act["schedule"]),str(r)[:500])
+        except Exception as e: log("watchdog activity create failed",act["name"],repr(e)[:200])
     try:
         r=lunapub("luna://%s.service/arm"%MANAGER_ID,{},wait_ms=15000,timeout=20)
         log("autostart service arm",str(r)[:200])

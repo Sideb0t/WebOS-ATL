@@ -376,16 +376,44 @@ function watchdog(cb) {
 		}, 3000);
 	});
 }
+// 284: bare {interval:'1m'} is an invalid *smart* interval (smart allows
+// only days, 1/3/6/12h, 5/10/15m), so the activity likely never fired.
+// 1-minute repeat must be precise (precise + local start + interval);
+// plus a valid smart '5m' fallback activity, same callback (it completes
+// with restart:true for either), in case LG rejects the precise form.
+function preciseSchedule() {
+	var d = new Date(Date.now() + 70000);
+	function p(n) { return (n < 10 ? '0' : '') + n; }
+	var start = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+		p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+	return { precise: true, start: start, interval: '1m', local: true };
+}
 function armWatchdog(cb) {
-	callWhileActive('luna://com.palm.activitymanager/create', {
-		start: true, replace: true,
-		activity: {
+	var acts = [
+		{
 			name: 'webosatl-manager-watchdog', description: 'ATL WebOS manager watchdog (second, independent)',
 			type: { background: true, persist: true },
-			schedule: { interval: '1m' },
+			schedule: preciseSchedule(),
+			callback: { method: 'luna://' + ID + '/watchdog', params: {} }
+		},
+		{
+			name: 'webosatl-manager-watchdog5', description: 'ATL WebOS manager watchdog (second, independent, 5m fallback)',
+			type: { background: true, persist: true },
+			schedule: { interval: '5m' },
 			callback: { method: 'luna://' + ID + '/watchdog', params: {} }
 		}
-	}, function (r) { log('create watchdog activity ' + JSON.stringify(r.payload)); if (cb) cb(r.payload); });
+	];
+	var first = true;
+	acts.forEach(function (act) {
+		var isFirst = first; first = false;
+		callWhileActive('luna://com.palm.activitymanager/create', {
+			start: true, replace: true, activity: act
+		}, function (r) {
+			log('create watchdog activity ' + act.name + ' ' + JSON.stringify(act.schedule) + ' ' + JSON.stringify(r.payload));
+			wdLog('arm watchdog activity ' + act.name + ' ' + JSON.stringify(act.schedule) + ' ' + JSON.stringify(r.payload || {}));
+			if (isFirst && cb) cb(r.payload);
+		});
+	});
 }
 // Separate light background service: arm our own activity and check every
 // minute while this process lives, without waiting for the manager to arm us.

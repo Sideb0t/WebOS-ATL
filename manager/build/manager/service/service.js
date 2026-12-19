@@ -143,16 +143,43 @@ S.register('autostart', function (m) {
 		S.call('luna://com.palm.activitymanager/complete', { activityId: act.activityId, restart: true }, function () {});
 	autostart(function (ok, msg) { m.respond({ returnValue: ok, msg: msg }); });
 });
+// 284 root cause: a bare {interval:'1m'} is a *smart* interval, and smart
+// intervals are only allowed in multiples of days, 1/3/6/12h and 5/10/15m
+// (Activity Manager Schedule data type). '1m' smart is invalid, so the
+// activity was most likely rejected / never fired and the watchdog never
+// revived the manager after the 283 self-update. A 1-minute repeat must be
+// precise: precise:true + a local start time + interval. Belt and braces:
+// also arm a valid smart '5m' activity (same callback, which completes with
+// restart:true for either activity) so revival still happens at least every
+// 5 minutes if LG rejects the precise form.
+function preciseSchedule() {
+	var d = new Date(Date.now() + 70000);
+	function p(n) { return (n < 10 ? '0' : '') + n; }
+	var start = d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' +
+		p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+	return { precise: true, start: start, interval: '1m', local: true };
+}
 function armAutostart() {
-	var act = {
-		name: ID + '.autostart',
-		description: 'ATL WebOS manager autostart after update',
-		type: { background: true, persist: true },
-		schedule: { interval: '1m' },
-		callback: { method: 'luna://' + ID + '/autostart', params: {} }
-	};
-	callWhileActive('luna://com.palm.activitymanager/create', { activity: act, start: true, replace: true }, function (r) {
-		alog('arm activity ' + JSON.stringify(r.payload || {}));
+	var acts = [
+		{
+			name: ID + '.autostart',
+			description: 'ATL WebOS manager autostart after update',
+			type: { background: true, persist: true },
+			schedule: preciseSchedule(),
+			callback: { method: 'luna://' + ID + '/autostart', params: {} }
+		},
+		{
+			name: ID + '.autostart5',
+			description: 'ATL WebOS manager autostart after update (5m fallback)',
+			type: { background: true, persist: true },
+			schedule: { interval: '5m' },
+			callback: { method: 'luna://' + ID + '/autostart', params: {} }
+		}
+	];
+	acts.forEach(function (act) {
+		callWhileActive('luna://com.palm.activitymanager/create', { activity: act, start: true, replace: true }, function (r) {
+			alog('arm activity ' + act.name + ' ' + JSON.stringify(act.schedule) + ' ' + JSON.stringify(r.payload || {}));
+		});
 	});
 }
 // arm on service start and on every manager arm call
