@@ -451,6 +451,34 @@ def _atl_fifo_key(code):
     return sent
 
 _TV_KEYS={"up":("UP",103),"down":("DOWN",108),"left":("LEFT",105),"right":("RIGHT",106),"ok":("ENTER",28),"back":("BACK",412),"home":("HOME",102),"menu":("MENU",139),"exit":("EXIT",174),"info":("INFO",358),"power":("POWER",116),"volup":("VOLUMEUP",115),"voldown":("VOLUMEDOWN",114),"mute":("MUTE",113)}
+def dark_mode():
+    try: return open(os.path.join(RUN,"dark-mode.txt")).read().strip() in ("black","clock")
+    except OSError: return False
+def set_dark(mode):
+    os.makedirs(RUN,exist_ok=True)
+    if mode: _publish(os.path.join(RUN,"dark-mode.txt"),mode,0o644)
+    else:
+        try: os.remove(os.path.join(RUN,"dark-mode.txt"))
+        except OSError: pass
+def dark_guard_loop():
+    """Dark panel stays dark: apps popping to foreground must not wake it.
+    Black: re-darken if panel came on. Clock: keep clock overlay present."""
+    while True:
+        time.sleep(5)
+        try:
+            if not dark_mode(): continue
+            mode=open(os.path.join(RUN,"dark-mode.txt")).read().strip()
+            if mode=="clock":
+                if not os.path.exists(os.path.join(RUN,"clock.req")):
+                    _publish(os.path.join(RUN,"clock.req"),"on",0o644)
+                continue
+            # black: if foreground is an ATL app, it woke the panel: darken again
+            fg=foreground_app().get("appId") or ""
+            if fg.startswith(PREFIX):
+                log("dark guard: app foreground in dark mode, re-darken",fg)
+                tv_remote("sleep_panel")
+        except Exception as e:
+            log("dark guard failed",repr(e)[:160])
 def tv_remote(action,body=None):
     body=body or {}; net=tv_network()
     if action=="wol": return wol_send(net.get("mac",""),net.get("ip",""))
@@ -458,10 +486,12 @@ def tv_remote(action,body=None):
         _mode=""
         try: _mode=open(os.path.join(RUN,"screenoff-mode.txt")).read().strip()
         except OSError: pass
+        set_dark(_mode or "black")
         if _mode=="clock":
             os.makedirs(RUN,exist_ok=True); _publish(os.path.join(RUN,"clock.req"),"on",0o644)
             return True,"Годинник-заставка на чорному екрані, менеджер живий. Будь-яка клавіша прибирає."
     if action=="wake_panel":
+        set_dark("")
         try: os.remove(os.path.join(RUN,"clock.req"))
         except OSError: pass
     if action in ("wake_panel","sleep_panel"):
@@ -5413,6 +5443,7 @@ def tv_screenoff_loop():
         mode=""
         try: mode=open(os.path.join(RUN,"screenoff-mode.txt")).read().strip()
         except OSError: pass
+        set_dark(mode or "black")
         if mode=="clock":
             _publish(os.path.join(RUN,"clock.req"),"on",0o644)
             ok,msg=True,"Годинник-заставка на чорному екрані. Будь-яка клавіша пульта прибирає."
@@ -5454,10 +5485,18 @@ def relay_exec(env):
     cmd,args=env["cmd"],env.get("args") or {}
     if cmd=="status": return True,json.dumps({"version":manager_version(),"foreground":foreground_app(),"apps":[{"title":a["title"],"id":a["id"],"pkg":a.get("pkg") or ""} for a in installed()]},ensure_ascii=False)
     if cmd=="log": return send_log(_resolve_app(args.get("id","all")))
-    if cmd=="launch": return dev_launch(_resolve_app(args.get("id","")))
+    if cmd=="launch":
+        if dark_mode() and not args.get("force"):
+            return False,"Темний режим: застосунок не запускаю і екран не буджу. Спочатку «Увімкнути екран»."
+        return dev_launch(_resolve_app(args.get("id","")))
     if cmd=="stop": return dev_stop(_resolve_app(args.get("id","")))
-    if cmd=="tap": return tv_remote("swipe" if "x2" in args else "tap",args)
-    if cmd=="key": return tv_remote(str(args.get("key","")),args)
+    if cmd=="tap":
+        if dark_mode(): return False,"Темний режим: тап екран не будить."
+        return tv_remote("swipe" if "x2" in args else "tap",args)
+    if cmd=="key":
+        if dark_mode() and str(args.get("key","")) not in ("wake_panel","power"):
+            return False,"Темний режим: клавіша екран не будить. Спочатку «Увімкнути екран»."
+        return tv_remote(str(args.get("key","")),args)
     if cmd=="screenshot":
         data,err=tv_screen()
         if not data: return False,err
@@ -6466,7 +6505,7 @@ def main():
     threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
     threading.Thread(target=tv_sendlog_loop, daemon=True).start()
-    threading.Thread(target=relay_loop, daemon=True).start(); threading.Thread(target=tv_claude_loop, daemon=True).start(); threading.Thread(target=tv_screenoff_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
+    threading.Thread(target=relay_loop, daemon=True).start(); threading.Thread(target=tv_claude_loop, daemon=True).start(); threading.Thread(target=tv_screenoff_loop, daemon=True).start(); threading.Thread(target=dark_guard_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     threading.Thread(target=pending_installs_watch, daemon=True).start()  # YouTube/web update visible: toast+status
