@@ -6485,7 +6485,9 @@ def main():
     # of holding :8792 and serving deleted files.
     def _watch_self():
         while True:
-            time.sleep(15)
+            try: _publish(os.path.join(RUN,"manager-alive"),str(int(time.time())),0o644)
+            except Exception: pass
+            time.sleep(10)
             if not os.path.isdir(D):
                 log("manager folder is gone (uninstalled) — stopping")
                 os._exit(0)
