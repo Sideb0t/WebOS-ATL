@@ -53,8 +53,9 @@ async function login(){const lm=document.getElementById("lmsg");lm.textContent="
  try{const r=await cmd("status");if(!r.ok)throw new Error(r.msg||"ТВ відмовив");
   document.getElementById("login").hidden=true;document.getElementById("main").hidden=false;
   const st=JSON.parse(r.msg);
-  document.getElementById("apps").innerHTML=st.apps.map(a=>'<button class="ghost" onclick="launch(\''+a.id+'\')">'+a.title+'</button>').join("");
-  say("Підключено, версія "+st.version);shot()}catch(e){lm.textContent=e.message}}
+  const esc=t=>String(t).replace(/&/g,"&amp;").replace(/</g,"&lt;");
+  document.getElementById("apps").innerHTML="<h3>ATL</h3>"+st.apps.map(a=>'<button class="ghost" onclick="launch(\''+a.id+'\')">'+esc(a.title)+'</button>').join("")+"<h3>Всі додатки телевізора</h3>"+(st.tv_apps||[]).map(a=>'<button class="ghost" onclick="launch(\''+a.id+'\')">'+esc(a.title)+'</button>').join("");
+  say("Підключено, версія "+st.version);shot();setInterval(()=>{if(!document.getElementById("main").hidden)shot()},20000)}catch(e){lm.textContent=e.message}}
 async function launch(id){say("Запускаю…");try{const r=await cmd("launch",{id});say(r.msg);setTimeout(shot,4000)}catch(e){say(e.message)}}
 async function key(k){say('Клавіша '+k+'…');try{const r=await cmd("key",{key:k});say(r.msg);setTimeout(shot,1500)}catch(e){say(e.message)}}
 async function shot(){say("Беру екран…");try{const r=await cmd("screenshot");const j=JSON.parse(r.msg);
