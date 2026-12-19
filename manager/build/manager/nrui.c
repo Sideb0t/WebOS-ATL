@@ -289,14 +289,14 @@ static void on_sendlog(GtkButton *b, gpointer data)
 	g_free(p);
 }
 
-/* Big «Підключити Muse» button: remote OK is the consent. nrmgr toggles the relay,
+/* Big «Підключити помічника» button: remote OK is the consent. nrmgr toggles the relay,
  * shows the PIN big below and on the status line; nobody types anything. */
 static void on_claude(GtkButton *b, gpointer data)
 {
 	char *p = g_build_filename(dir, "run", "claude-connect.req", NULL);
 	if (g_file_set_contents(p, "tv-ok\n", -1, NULL)) {
-		gtk_label_set_text(GTK_LABEL(claude_l), claude_on ? "Відключаю Muse…" : "Підключаю Muse…");
-		gtk_label_set_text(GTK_LABEL(status_l), claude_on ? "Відключаю Muse…" : "Підключаю Muse: PIN з'явиться великими цифрами нижче");
+		gtk_label_set_text(GTK_LABEL(claude_l), claude_on ? "Відключаю помічника…" : "Підключаю помічника…");
+		gtk_label_set_text(GTK_LABEL(status_l), claude_on ? "Відключаю помічника…" : "Підключаю помічника: PIN з'явиться великими цифрами нижче");
 	}
 	g_free(p);
 }
@@ -306,9 +306,9 @@ static void refresh_claude(void)
 	char *t = read_run("claude-relay.txt");
 	char **f = t ? g_strsplit(t, "\t", 3) : NULL;
 	claude_on = f && f[0] && !strcmp(f[0], "on");
-	gtk_label_set_text(GTK_LABEL(claude_l), claude_on ? "Muse підключено — OK: відключити" : "Підключити Muse — натисни OK");
+	gtk_label_set_text(GTK_LABEL(claude_l), claude_on ? "Помічника підключено — OK: відключити" : "Підключити помічника — натисни OK");
 	if (claude_on && f[1] && f[1][0]) {
-		char *m = g_strdup_printf("PIN Muse: %s", f[1]);
+		char *m = g_strdup_printf("PIN помічника: %s", f[1]);
 		gtk_label_set_text(GTK_LABEL(claude_pin_l), m);
 		g_free(m);
 		gtk_widget_set_visible(claude_pin_l, TRUE);
@@ -729,7 +729,7 @@ static void activate(GtkApplication *app, gpointer data)
 
 	claude_b = gtk_button_new();
 	gtk_widget_add_css_class(claude_b, "claude");
-	claude_l = gtk_label_new("Підключити Muse — натисни OK");
+	claude_l = gtk_label_new("Підключити помічника — натисни OK");
 	gtk_label_set_wrap(GTK_LABEL(claude_l), TRUE);
 	gtk_button_set_child(GTK_BUTTON(claude_b), claude_l);
 	g_signal_connect(claude_b, "clicked", G_CALLBACK(on_claude), NULL);

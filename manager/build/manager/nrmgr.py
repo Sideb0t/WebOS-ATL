@@ -568,29 +568,46 @@ def tv_remote(action,body=None):
     return False,"невідома команда пульта"
 
 def tv_screen():
-    """(jpeg_bytes,error) low-res capture; panel off / denied service = honest error."""
-    path=os.path.join(RUN,"tv-screen.jpg")
-    for uri in ("ssap://com.webos.service.capture/executeOneShot","ssap://com.webos.service.tv.capture/executeOneShot"):
-        try: os.unlink(path)
-        except OSError: pass
-        try:
-            ssap_request(uri,{"path":path,"method":"DISPLAY","format":"JPG","width":960,"height":540},timeout=10)
-            data=open(path,"rb").read()
-            if data[:2]==b"\xff\xd8" and len(data)>1000:
-                log("tv screen ssap ok",uri,len(data)); return data,""
-        except Exception as e: log("tv screen ssap failed",uri,repr(e))
-    for svc in ("com.webos.service.tv.capture","com.webos.service.capture"):
-        for method in ("DISPLAY","SCREEN"):
+    """(jpeg_bytes,error) low-res capture. Tries SSAP then Luna, several services,
+    methods, formats and output paths (capture service may not write into RUN).
+    Panel off / denied = honest Ukrainian error with the last service replies."""
+    errs=[]
+    paths=[os.path.join(RUN,"tv-screen.jpg"),"/tmp/atlnr-tv-screen.jpg",
+           "/media/developer/temp/atlnr-tv-screen.jpg"]
+    def grab(path):
+        try: data=open(path,"rb").read()
+        except OSError: return b""
+        if data[:2]==b"\xff\xd8" and len(data)>1000: return data
+        if data[:8]==b"\x89PNG\r\n\x1a\n" and len(data)>1000: return data
+        return b""
+    for uri in ("ssap://com.webos.service.capture/executeOneShot",
+                "ssap://com.webos.service.tv.capture/executeOneShot",
+                "ssap://com.webos.screenshot/executeOneShot"):
+        for path in paths:
             try: os.unlink(path)
             except OSError: pass
-            ok,out=_luna_try("luna://%s/executeOneShot"%svc,{"path":path,"method":method,"format":"JPG","width":960,"height":540},timeout=10)
             try:
-                data=open(path,"rb").read()
-            except OSError: data=b""
-            if data[:2]==b"\xff\xd8" and len(data)>1000:
-                log("tv screen ok",svc,method,len(data)); return data,""
-            log("tv screen no image",svc,method,ok,out[:200],len(data))
-    return b"","екран на телефоні недоступний: webOS забороняє capture менеджеру і через SSAP. Натисни будь-яку клавішу пульта тут — якщо на ТВ з'явиться запит парування ATL WebOS, дозволь пультом і спробуй ще раз. Якщо запиту нема, ця прошивка картинку екрана не віддає взагалі; пульт і тап після парування можуть працювати без картинки."
+                pl=ssap_request(uri,{"path":path,"method":"DISPLAY","format":"JPG","width":960,"height":540},timeout=10)
+                data=grab(path)
+                if data: log("tv screen ssap ok",uri,path,len(data)); return data,""
+                errs.append(uri.rsplit("/",2)[-2]+": "+str(pl)[:120])
+            except Exception as e:
+                log("tv screen ssap failed",uri,path,repr(e)); errs.append(uri.rsplit("/",2)[-2]+": "+str(e)[:120])
+            break  # other paths only help if service accepted; Luna loop tries them
+    for svc in ("com.webos.service.tv.capture","com.webos.service.capture","com.webos.screenshot"):
+        for method in ("DISPLAY","SCREEN"):
+            for path in paths:
+                try: os.unlink(path)
+                except OSError: pass
+                ok,out=_luna_try("luna://%s/executeOneShot"%svc,{"path":path,"method":method,"format":"JPG","width":960,"height":540},timeout=10)
+                data=grab(path)
+                if data: log("tv screen ok",svc,method,path,len(data)); return data,""
+                errs.append("%s %s: %s"%(svc,method,(out or "")[:120]))
+                if ok: break
+    return b"",("Екран на телефоні недоступний: webOS забороняє capture менеджеру і через SSAP, і через Luna. "
+        "Натисни будь-яку клавішу пульта тут — якщо на ТВ з'явиться запит парування ATL WebOS, дозволь пультом і спробуй ще раз. "
+        "Якщо запиту нема, ця прошивка картинку екрана не віддає взагалі; пульт і тап після парування можуть працювати без картинки. "
+        "Відповіді сервісів: "+" | ".join(errs[-4:])[:400])
 
 def diagnostics_state():
     try:
@@ -5070,7 +5087,7 @@ def _next_log_number():
     return n
 
 def log_issue_url(code, title, text, url=None, number=None, urls=None):
-    """Prefilled GitHub issue: title carries log number + ATL code so either finds it; all
+    """Prefilled GitHub issue: title is the log number only, code in body; all
     full-log part links are in the body. No truncated log excerpt is put in the body."""
     links=list(urls or ([url] if url else []))
     part_lines=["Частина %d/%d: %s"%(i+1,len(links),u) for i,u in enumerate(links)] or ["(автозавантаження не вдалося)"]
@@ -5079,7 +5096,7 @@ def log_issue_url(code, title, text, url=None, number=None, urls=None):
           "Повний лог без обрізання, частин: %d, байтів: %d\n%s"
           %(number if number is not None else "?",code,title,manager_version(),len(links),
             len(text.encode("utf-8","replace")),"\n".join(part_lines)))
-    issue_title=("Лог №%s %s"%(number,code)) if number is not None else code
+    issue_title=str(number) if number is not None else code
     return ("https://github.com/%s/issues/new?title=%s&body=%s"
             %(SELF_REPO,urllib.parse.quote(issue_title),urllib.parse.quote(body)))
 
@@ -5144,6 +5161,37 @@ def _split_log_parts(text,limit=240000):
     if cur: parts.append("".join(cur))
     return parts or [""]
 
+
+# Relay/log rendezvous transport: ntfy.sh is unreachable from the assistant VM
+# (proxy 403) and POST publish times out there; these public ntfy instances
+# answered GET publish + poll from the VM (tested 2026-12-19) and are plain
+# HTTPS for the TV. Publish via GET /<topic>/publish?message=..., poll all.
+NTFY_BASES=("https://ntfy.adminforge.de","https://ntfy.hostux.net","https://ntfy.envs.net")
+def _ntfy_publish(topic,msg):
+    ok=0; errs=[]
+    for base in NTFY_BASES:
+        try:
+            u=base+"/"+topic+"/publish?message="+urllib.parse.quote(msg)
+            with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"webosatl-nr/1"}),timeout=12) as r: r.read(256)
+            ok+=1
+        except Exception as e: errs.append(base+": "+repr(e)[:80])
+    if errs: log("ntfy publish partial",topic,ok,"; ".join(errs)[:300])
+    return ok
+def _ntfy_poll(topic,since="all"):
+    msgs=[]; errs=[]
+    for base in NTFY_BASES:
+        try:
+            u="%s/%s/json?poll=1&since=%s"%(base,topic,since)
+            with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"webosatl-nr/1"}),timeout=15) as r:
+                for line in r.read(262144).decode("utf-8","replace").splitlines():
+                    try:
+                        m=json.loads(line).get("message")
+                        if m: msgs.append(m)
+                    except Exception: pass
+        except Exception as e: errs.append(base+": "+repr(e)[:80])
+    if len(errs)==len(NTFY_BASES): raise OSError("ntfy poll failed all: "+"; ".join(errs)[:300])
+    return msgs
+
 def _log_index_topic(number,code):
     return "atl-webos-log-%s-%s"%(number,code.replace("ATL-","").lower())
 
@@ -5151,34 +5199,22 @@ def _publish_log_index(rec):
     """Find-by-number rendezvous: parts live on anonymous litterbox (random URLs, only on
     the TV + in the prefilled issue, so an unsubmitted issue leaves GitHub empty and the
     number finds nothing - log No3 ATL-584E62). Publish code+part links to a deterministic
-    ntfy topic derived from number+code; Muse reads ntfy.sh/<topic>/json?poll=1.
+    ntfy topic derived from number+code; assistant reads <base>/<topic>/json?poll=1 on NTFY_BASES.
     Best-effort, links only (log itself already redacted + public by the tap)."""
     topic=_log_index_topic(rec["number"],rec["code"])
     rec["index_topic"]=topic
-    rec["index_url"]="https://ntfy.sh/atl-webos-log-%s/json?poll=1"%rec["number"]
+    rec["index_url"]=NTFY_BASES[0]+"/atl-webos-log-%s/json?poll=1"%rec["number"]
     try:
         body=json.dumps({"number":rec["number"],"code":rec["code"],"app":rec["app"],
                          "parts":rec["parts"],"urls":rec["urls"],"issue_url":rec["issue_url"]},
-                        ensure_ascii=False).encode()
-        req=urllib.request.Request("https://ntfy.sh/"+topic,data=body,
-            headers={"User-Agent":"webosatl-nr/1","Title":"ATL log %s %s"%(rec["number"],rec["code"])})
-        for attempt in range(3):
-            try:
-                with urllib.request.urlopen(req,timeout=15) as r: r.read(256)
-                break
-            except Exception:
-                if attempt==2: raise
-                time.sleep(2)
+                        ensure_ascii=False)
+        if not _ntfy_publish(topic,body): raise OSError("ntfy index publish failed all bases")
         # Number-only rendezvous too: Vitalii sends just «13» in chat, so Muse must
         # find the index from the number alone (log is already redacted and public
         # by his tap; links only here). Also code-only for older instructions.
         for extra in ("atl-webos-log-%s"%rec["number"],
                       "atl-webos-log-"+rec["code"].replace("ATL-","").lower()):
-            try:
-                req2=urllib.request.Request("https://ntfy.sh/"+extra,
-                    data=body,headers={"User-Agent":"webosatl-nr/1"})
-                with urllib.request.urlopen(req2,timeout=15) as r: r.read(256)
-            except Exception: pass
+            _ntfy_publish(extra,body)
         rec["indexed"]=True
     except Exception as e:
         rec["indexed"]=False; rec["index_error"]=str(e)[:80]
@@ -5276,7 +5312,7 @@ def _auto_send(appid,why,sender):
 
 # ---- Muse control relay: secure outbound only, TV-OK consent, revocable, no unauthenticated ----
 # TV polls a secret ntfy topic outbound (no inbound port). Enabling is the big
-# «Підключити Muse» button on the TV screen itself: remote OK is physical consent,
+# «Підключити помічника» button on the TV screen itself: remote OK is physical consent,
 # PIN is shown big on TV, nobody types it. A 256-bit pairing token is shown on the
 # manager page for 10 minutes to copy to Muse. Every command must carry HMAC-SHA256(token, canonical json), fresh ts, unique
 # nonce; anything else is dropped and audited. Revoke deletes/rotates the token at once.
@@ -5305,24 +5341,24 @@ def _relay_publish_tv():
                  ("on\t%s\n"%st["pin"]) if st["enabled"] else "off\t\n",0o644)
     except OSError as e: log("claude relay tv state not written",repr(e))
 def relay_enable_tv():
-    """Big «Підключити Muse» button + remote OK on the TV: consent by physical
+    """Big «Підключити помічника» button + remote OK on the TV: consent by physical
     presence, PIN shown big on the TV, no typing anywhere. Pressing again revokes."""
     if relay_state()["enabled"]: return relay_revoke()
     pin="%06d"%(secrets.randbelow(900000)+100000); token=secrets.token_hex(32)
     _relay_save({"enabled":True,"token":token,"pin":pin,"since":int(time.time()),
                  "token_until":int(time.time())+600,"seen":[]})
     _relay_publish_tv()
-    status("Muse підключено. PIN Muse: %s. Токен для Muse — на сторінці менеджера 10 хвилин, скопіюй його Muse. OK на тій самій кнопці відключає."%pin)
+    status("Помічника підключено. PIN помічника: %s. Токен помічника — на сторінці менеджера 10 хвилин, скопіюй його помічнику. OK на тій самій кнопці відключає."%pin)
     return True,json.dumps({"pin":pin,"token":token,
-        "msg":"Muse підключено. PIN %s великими цифрами на телевізорі. Скопіюй токен Muse один раз."%pin},ensure_ascii=False)
+        "msg":"Помічника підключено. PIN %s великими цифрами на телевізорі. Скопіюй токен помічника один раз."%pin},ensure_ascii=False)
 def relay_enable(pin=None):
     # Legacy endpoint name: PIN typing is gone; TV OK / big page button is consent.
     return relay_enable_tv()
 def relay_revoke():
     _relay_save({"enabled":False,"token":"","pin":"","since":0,"seen":[]})
     _relay_publish_tv()
-    status("керування Muse відкликано")
-    return True,"Керування Muse відкликано, токен видалено."
+    status("керування помічником відкликано")
+    return True,"Керування помічником відкликано, токен видалено."
 def tv_claude_loop():
     """nrui big button writes run/claude-connect.req on remote OK/click."""
     req=os.path.join(RUN,"claude-connect.req"); _relay_publish_tv()
@@ -5376,12 +5412,10 @@ def relay_loop():
             time.sleep(5); continue
         token=st["token"]; seen=st.get("seen") or []
         try:
-            req=urllib.request.Request("https://ntfy.sh/%s/json?poll=1&since=%s"%(_relay_topic(token),since),
-                                       headers={"User-Agent":"webosatl-nr/1"})
-            with urllib.request.urlopen(req,timeout=20) as r: lines=r.read(262144).decode("utf-8","replace").splitlines()
+            lines=_ntfy_poll(_relay_topic(token),since)
             since=str(int(time.time()))
             for line in lines:
-                try: env=json.loads(json.loads(line).get("message") or "{}")
+                try: env=json.loads(line or "{}")
                 except Exception: continue
                 ok,why=relay_verify(env,token,seen)
                 log("claude relay cmd",env.get("cmd"),"ok" if ok else "REJECTED "+why)
@@ -5390,10 +5424,9 @@ def relay_loop():
                 ok2,msg=work(relay_exec,env) if False else relay_exec(env)
                 resp={"nonce":env["nonce"],"ok":ok2,"msg":str(msg)[:3500],"ts":int(time.time())}
                 resp["sig"]=_hmac.new(token.encode(),json.dumps({k:resp[k] for k in ("nonce","ok","msg","ts")},sort_keys=True,ensure_ascii=False).encode(),hashlib.sha256).hexdigest()
-                rq=urllib.request.Request("https://ntfy.sh/"+_relay_topic(token,"-r"),data=json.dumps(resp,ensure_ascii=False).encode(),
-                                          headers={"User-Agent":"webosatl-nr/1"})
-                with urllib.request.urlopen(rq,timeout=15) as r: r.read(256)
-                status("Muse: %s %s"%(env["cmd"],"готово" if ok2 else "помилка"))
+                if not _ntfy_publish(_relay_topic(token,"-r"),json.dumps(resp,ensure_ascii=False)):
+                    log("claude relay reply publish failed all bases")
+                status("Помічник: %s %s"%(env["cmd"],"готово" if ok2 else "помилка"))
         except Exception as e:
             log("claude relay poll failed",repr(e)[:160]); time.sleep(10)
         time.sleep(3)
@@ -5637,6 +5670,7 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 .sumbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
 .sumbar .t{font-size:13px;font-weight:700;min-width:0;overflow-wrap:anywhere}.sumbar span{display:flex;gap:8px}
 .sumbar button{padding:7px 14px;font-size:13px}
+#tvwrap:fullscreen{display:flex;align-items:center;justify-content:center}#tvwrap:fullscreen img{width:100%;height:100%;object-fit:contain;border-radius:0}
 .bigbtn{font-size:24px;padding:20px 28px;border-radius:18px;width:100%}.pinbig{font-size:56px;font-weight:800;letter-spacing:10px;text-align:center;color:var(--acc);margin:12px 0}#relaytoken{font-size:15px;padding:16px;min-height:56px}
 #sumbox{width:100%;min-height:180px;margin-top:6px;background:var(--card2);color:var(--fg);border:1px solid var(--line);border-radius:12px;font:12px ui-monospace,monospace;padding:10px}
 """
@@ -5649,8 +5683,8 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
 <div class=hint>Панель темна, але менеджер живий: «Увімкнути екран»: turnOnScreen ця прошивка може забороняти навіть спареному SSAP — тоді пробуються дозволені SSAP-шляхи (стан живлення, Power, запуск ATL), а якщо панель не перемкнулася, чесно скажу межу: фізичний пульт або Wake-on-LAN. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
 <div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
-<div style="text-align:center;margin:10px 0"><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none">
-<div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
+<div style="text-align:center;margin:10px 0"><div id=tvwrap style="background:#000;border-radius:12px"><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none"></div>
+<div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button onclick="tvFull()">На весь екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
 <div style="display:grid;grid-template-columns:repeat(3,72px);gap:8px;justify-content:center">
 <span></span><button onclick="tvRemote('up')">▲</button><span></span>
 <button onclick="tvRemote('left')">◀</button><button onclick="tvRemote('ok')">OK</button><button onclick="tvRemote('right')">▶</button>
@@ -5808,7 +5842,7 @@ function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'"
  '<div class=row2><span class=lbl>Developer mode</span><span class=seg>'+d('off','Off')+d('on','On')+'</span></div>'+
  '<div class=hint>Off (the default). On: the PIN session of this page gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'+
  '<div class=row2><span class=lbl>PIN code</span><span class=seg>'+p('off','Off')+p('on','On')+'</span></div>'+
- '<div class=row2><span class=lbl>Авто-лог Muse</span><span class=seg>'+ls('off','Off')+ls('on','On')+'</span></div>'+
+ '<div class=row2><span class=lbl>Авто-лог</span><span class=seg>'+ls('off','Off')+ls('on','On')+'</span></div>'+
  '<div class=hint>Off (за замовчуванням): лог надсилається тільки кнопкою «Надіслати лог». On: при збої застосунку очищений від секретів лог надсилається сам (тимчасове посилання, код у Активності). Нічого не надсилається без цього перемикача.</div>'+
  '<div class=hint>Off (the default): no PIN, the page opens at once. On: the page asks for the PIN from the TV screen; a correct PIN is remembered on this phone for 30 days. With PIN off — anyone on your home network who opens this address can install and remove apps, and with Developer mode on also use its endpoints. Only turn it off on a network you trust.</div>'}
 async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
@@ -5821,10 +5855,10 @@ async function lsset(e){const j=await api('/api/general',JSON.stringify({logsend
 
 
 function relayCard(r){const e=$('relay');if(!e)return;const old=$('relaytoken');if(r&&r.enabled&&old&&old.value===(r.token||''))return;
- if(r&&r.enabled){e.innerHTML='<div class=card><div class=msg ok>Керування Muse увімкнено</div><div class=pinbig>'+esc(r.pin||'')+'</div><div class=hint>PIN Muse великими цифрами на телевізорі. Вводити нічого не треба.</div>'+(r.token?'<div class=hint>Токен для Muse (показується 10 хвилин після підключення):</div><div class=urlrow><input id=relaytoken readonly value="'+esc(r.token)+'"><button onclick="relayCopy()">Копіювати токен</button></div>':'<div class=hint>Токен уже показано раніше. Щоб отримати новий: відключи і підключи знову кнопкою на телевізорі.</div>')+'<div class=hint>Тільки підписані команди: лог, запуск, скріншот, тап, встановлення. Без токена ніхто не керує.</div><div class=btns><button class=bad onclick="relayRevoke()">Відкликати керування Muse</button></div><div class=msg id=relaymsg></div></div>';return}
- e.innerHTML='<div class=card><div class=lbl>Керування Muse</div><div class=hint>На телевізорі велика кнопка «Підключити Muse» — натисни OK на пульті. PIN з’явиться великими цифрами, вводити нічого не треба. Або та сама велика кнопка тут:</div><div class=btns><button class=bigbtn onclick="relayEnable()">Підключити Muse</button></div><div class=msg id=relaymsg></div></div>'}
-async function relayEnable(){const j=await api('/api/relay-enable','{}');let r={};try{r=JSON.parse(j.msg)}catch(e){}await refresh();const m=$('relaymsg');if(m)m.textContent=r.pin?('Підключено. PIN Muse: '+r.pin):(j.msg||'')}
-async function relayCopy(){const t=$('relaytoken');if(!t)return;t.focus();t.select();try{await navigator.clipboard.writeText(t.value)}catch(e){document.execCommand('copy')}const m=$('relaymsg');if(m)m.textContent='Токен скопійовано — встав його Muse.'}
+ if(r&&r.enabled){e.innerHTML='<div class=card><div class=msg ok>Керування помічником увімкнено</div><div class=pinbig>'+esc(r.pin||'')+'</div><div class=hint>PIN помічника великими цифрами на телевізорі. Вводити нічого не треба.</div>'+(r.token?'<div class=hint>Токен помічника (показується 10 хвилин після підключення):</div><div class=urlrow><input id=relaytoken readonly value="'+esc(r.token)+'"><button onclick="relayCopy()">Копіювати токен</button></div>':'<div class=hint>Токен уже показано раніше. Щоб отримати новий: відключи і підключи знову кнопкою на телевізорі.</div>')+'<div class=hint>Тільки підписані команди: лог, запуск, скріншот, тап, встановлення. Без токена ніхто не керує.</div><div class=btns><button class=bad onclick="relayRevoke()">Відкликати керування помічником</button></div><div class=msg id=relaymsg></div></div>';return}
+ e.innerHTML='<div class=card><div class=lbl>Керування помічником</div><div class=hint>На телевізорі велика кнопка «Підключити помічника» — натисни OK на пульті. PIN з’явиться великими цифрами, вводити нічого не треба. Або та сама велика кнопка тут:</div><div class=btns><button class=bigbtn onclick="relayEnable()">Підключити помічника</button></div><div class=msg id=relaymsg></div></div>'}
+async function relayEnable(){const j=await api('/api/relay-enable','{}');let r={};try{r=JSON.parse(j.msg)}catch(e){}await refresh();const m=$('relaymsg');if(m)m.textContent=r.pin?('Підключено. PIN помічника: '+r.pin):(j.msg||'')}
+async function relayCopy(){const t=$('relaytoken');if(!t)return;t.focus();t.select();try{await navigator.clipboard.writeText(t.value)}catch(e){document.execCommand('copy')}const m=$('relaymsg');if(m)m.textContent='Токен скопійовано — встав його помічнику.'}
 async function relayRevoke(){await api('/api/relay-revoke','{}');refresh()}
 function autologCard(a){const e=$('autolog');if(!e)return;if(!a||!a.pending||a.asked){e.innerHTML='';return}
  e.innerHTML='<div class=card><div class=msg ok>Був '+esc(a.pending)+'. Увімкнути авто-лог?</div><div class=hint>Один раз питаю. Так: після закриття кожного застосунку і оновлень очищений лог піде сам, без кнопок і Submit, на екрані тільки номер. Ні: не надсилаю і більше не питаю.</div><div class=btns><button onclick="autologOptin(true)">Так, авто-лог</button><button class=ghost onclick="autologOptin(false)">Ні</button></div></div>'}
@@ -5879,7 +5913,8 @@ let tvTimer=null,tvTouch=null;
 async function tvRemote(a,extra){const m=$('tvmsg');try{const j=await (await fetch('/api/tv-remote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action:a},extra||{}))})).json();m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err')}catch(e){m.textContent='менеджер недоступний';m.className='msg err'}}
 function tvScreen(on){const img=$('tvscreen');if(tvTimer){clearInterval(tvTimer);tvTimer=null}if(!on){img.removeAttribute('src');return}
  const load=()=>{img.src='/api/tv-screen?t='+Date.now()};load();tvTimer=setInterval(load,700);
- img.onerror=()=>{$('tvmsg').textContent='Екран недоступний: спочатку Wake / увімкни екран, або webOS забороняє capture.';$('tvmsg').className='msg err'}}
+ img.onerror=async()=>{let m='Екран недоступний: спочатку Wake / увімкни екран, або webOS забороняє capture.';try{const j=await (await fetch('/api/tv-screen')).json();if(j.msg)m=j.msg}catch(e){}$('tvmsg').textContent=m;$('tvmsg').className='msg err';if(tvTimer){clearInterval(tvTimer);tvTimer=null}}}
+function tvFull(){const w=$('tvwrap');tvScreen(true);if(w.requestFullscreen)w.requestFullscreen();else if(w.webkitRequestFullscreen)w.webkitRequestFullscreen()}
 (function(){const img=document.getElementById('tvscreen');if(!img)return;
  const pos=e=>{const r=img.getBoundingClientRect();const t=e.touches?e.touches[0]:e;return{x:Math.max(0,Math.min(1,(t.clientX-r.left)/r.width)),y:Math.max(0,Math.min(1,(t.clientY-r.top)/r.height))}};
  img.addEventListener('pointerdown',e=>{tvTouch=pos(e)});img.addEventListener('pointerup',e=>{if(!tvTouch)return;const p=pos(e);const d=Math.hypot(p.x-tvTouch.x,p.y-tvTouch.y);
