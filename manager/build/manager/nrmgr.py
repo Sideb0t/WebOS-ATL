@@ -6068,7 +6068,7 @@ function tvScreen(on){const img=$('tvscreen');if(tvTimer){clearInterval(tvTimer)
  const load=()=>{img.src='/api/tv-screen?t='+Date.now()};load();tvTimer=setInterval(load,700);
  img.onerror=async()=>{let m='Екран недоступний: спочатку Wake / увімкни екран, або webOS забороняє capture.';try{const j=await (await fetch('/api/tv-screen')).json();if(j.msg)m=j.msg}catch(e){}$('tvmsg').textContent=m;$('tvmsg').className='msg err';if(tvTimer){clearInterval(tvTimer);tvTimer=null}}}
 function tvFullOff(){const w=$('tvwrap');w.classList.remove('tvfull');document.body.style.overflow='';if(document.fullscreenElement)document.exitFullscreen()}
-function tvFull(){const w=$('tvwrap');tvScreen(true);const fb=()=>{w.classList.add('tvfull');document.body.style.overflow='hidden';window.scrollTo(0,0)};
+function tvFull(){history.pushState({tvfull:1},'');const w=$('tvwrap');tvScreen(true);const fb=()=>{w.classList.add('tvfull');document.body.style.overflow='hidden';window.scrollTo(0,0)};
  try{const r=w.requestFullscreen?w.requestFullscreen():null;if(r&&r.catch)r.catch(fb);else if(!w.requestFullscreen)fb();
  setTimeout(()=>{if(!document.fullscreenElement&&!w.classList.contains('tvfull'))fb()},400)}catch(e){fb()}}
 (function(){const img=document.getElementById('tvscreen');if(!img)return;
@@ -6078,7 +6078,7 @@ function tvFull(){const w=$('tvwrap');tvScreen(true);const fb=()=>{w.classList.a
 function diagCard(d){if(!d||!d.lights)return '<div class=empty>Loading...</div>';
  const icon=s=>s=='ok'?'● зелений':s=='warn'?'● жовтий':s=='bad'?'● червоний X':'● сірий';
  return '<div class=hint>'+esc(d.line||'')+'</div>'+d.lights.map(x=>'<div class=row2><span class=lbl>'+esc(x.label)+'</span><span>'+icon(x.state)+' — '+esc(x.detail)+'</span></div>').join('')+'<div class=hint>'+esc(d.explain||'')+'</div>'}
-async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>'+t('cantreach')+'</div>';return}
+let _ver='',_lost=false;async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){_lost=true;$('log').textContent='менеджер перезапускається, сторінка повернеться сама…';return}if(_lost||(_ver&&s.version&&s.version!=_ver)){location.reload();return}_ver=s.version||_ver;
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
  $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);autologCard(s.autolog);relayCard(s.relay);ownRemoteCard(s.own_remote);
@@ -6087,7 +6087,7 @@ async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
  $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>'+t('noapps')+'</div>'
  $('legacy').innerHTML=legacyCard(s.legacy);}
-applyLang();refresh();setInterval(refresh,3000);
+window.addEventListener('popstate',()=>{if(document.fullscreenElement||document.querySelector('.tvfull'))tvFullOff()});applyLang();refresh();setInterval(refresh,3000);
 </script></body></html>"""
 
 LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
@@ -6164,7 +6164,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.file(os.path.join(D, "bin", "logo.png"))
         if not self.authed():
             if u.path == "/api/state":
-                return self.send(200, json.dumps({"auth": False}), "application/json")
+                return self.send(200, json.dumps({"version": manager_version(), "auth": False}), "application/json")
             return self.send(200, LOGIN % (CSS, ""))
         if u.path == "/api/tv-screen":
             data, err = tv_screen()
@@ -6230,7 +6230,7 @@ class H(http.server.BaseHTTPRequestHandler):
                 st = ""
             write_installed_registry()
             lines = st.strip().splitlines()
-            return self.send(200, json.dumps({"apps": installed(), "busy": busy["what"],
+            return self.send(200, json.dumps({"version": manager_version(), "apps": installed(), "busy": busy["what"],
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
