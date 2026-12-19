@@ -799,7 +799,18 @@ def dev_launch(appid, params=None):
     try:
         pl=ssap_request("ssap://system.launcher/launch",{"id":appid,"params":params or {}},timeout=8)
         log("dev_launch ssap foreground",appid,pl)
-        return True,json.dumps({"foreground":"ssap","reply":pl},ensure_ascii=False)[:500]
+        # verify it actually rose; retry once via Luna if foreground is something else
+        for _ in range(10):
+            time.sleep(1)
+            fg=foreground_app()
+            if fg.get("appId")==appid:
+                return True,json.dumps({"foreground":appid,"reply":pl},ensure_ascii=False)[:500]
+        log("dev_launch not foreground yet, luna retry",appid,fg)
+        r=lunapub("luna://com.webos.applicationManager/launch",{"id":appid,"params":params or {}},wait_ms=5000)
+        time.sleep(3); fg=foreground_app()
+        return fg.get("appId")==appid,json.dumps({"foreground":fg.get("appId"),"want":appid,
+            "msg":"застосунок піднімається довго після оновлення (компіляція), зачекай і перевір екран" if fg.get("appId")!=appid else "на екрані"},
+            ensure_ascii=False)[:500]
     except Exception as e:
         log("dev_launch ssap failed, luna fallback",appid,repr(e))
     r = lunapub("luna://com.webos.applicationManager/launch", {"id": appid, "params": params or {}}, wait_ms=5000)

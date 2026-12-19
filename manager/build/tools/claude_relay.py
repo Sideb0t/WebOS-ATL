@@ -2,30 +2,35 @@
 """Muse side of the TV relay. Token from ATL_RELAY_TOKEN env (never commit it).
 Usage: claude_relay.py status|log [id]|launch <id>|stop <id>|screenshot|tap x y|key ok|install catalog:<id>|install <https-url>
 Sends HMAC-signed command to the secret outbound topic, waits for signed reply."""
-import hashlib, hmac, json, os, secrets, sys, time, urllib.parse, urllib.request
+import concurrent.futures, hashlib, hmac, json, os, secrets, sys, time, urllib.parse, urllib.request
 
 # ntfy.sh unreachable from assistant VM (proxy 403); these answered GET publish+poll (2026-12-19)
 BASES=("https://ntfy.adminforge.de","https://ntfy.hostux.net","https://ntfy.envs.net")
+def _one_publish(base,topic,msg):
+    try:
+        urllib.request.urlopen(urllib.request.Request(base+"/"+topic+"/publish?message="+urllib.parse.quote(msg),headers={"User-Agent":"atl-relay/1"}),timeout=8).read()
+        return 1
+    except Exception as e:
+        print("publish",base,"failed",repr(e)[:90],file=sys.stderr); return 0
 def publish(topic,msg):
-    ok=0
-    for base in BASES:
-        try:
-            urllib.request.urlopen(urllib.request.Request(base+"/"+topic+"/publish?message="+urllib.parse.quote(msg),headers={"User-Agent":"atl-relay/1"}),timeout=12).read()
-            ok+=1
-        except Exception as e: print("publish",base,"failed",repr(e)[:90],file=sys.stderr)
-    return ok
-def poll(topic,since):
+    with concurrent.futures.ThreadPoolExecutor(3) as ex:
+        return sum(ex.map(lambda b:_one_publish(b,topic,msg),BASES))
+def _one_poll(base,topic,since):
     msgs=[]
-    for base in BASES:
-        try:
-            r=urllib.request.urlopen(urllib.request.Request("%s/%s/json?poll=1&since=%d"%(base,topic,since),headers={"User-Agent":"atl-relay/1"}),timeout=15)
-            for line in r.read().decode("utf-8","replace").splitlines():
-                try:
-                    m=json.loads(line).get("message")
-                    if m: msgs.append(m)
-                except Exception: pass
-        except Exception: pass
+    try:
+        r=urllib.request.urlopen(urllib.request.Request("%s/%s/json?poll=1&since=%d"%(base,topic,since),headers={"User-Agent":"atl-relay/1"}),timeout=8)
+        for line in r.read().decode("utf-8","replace").splitlines():
+            try:
+                m=json.loads(line).get("message")
+                if m: msgs.append(m)
+            except Exception: pass
+    except Exception: pass
     return msgs
+def poll(topic,since):
+    with concurrent.futures.ThreadPoolExecutor(3) as ex:
+        out=[]
+        for m in ex.map(lambda b:_one_poll(b,topic,since),BASES): out+=m
+        return out
 
 def topic(token, suffix=""):
     return "atl-relay-" + hashlib.sha256(token.encode()).hexdigest()[:40] + suffix
@@ -70,7 +75,7 @@ def main():
                 return 0 if resp["ok"] else 1
         except Exception:
             pass
-        time.sleep(3)
+        time.sleep(1)
     sys.exit("no reply from TV (manager alive? relay enabled?)")
 
 if __name__ == "__main__":
