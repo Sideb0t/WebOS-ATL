@@ -847,6 +847,18 @@ def arm_autostart():
                   {"activity":act,"start":True,"replace":True},wait_ms=8000,timeout=15)
         log("autostart activity create (manager)",str(r)[:300])
     except Exception as e: log("autostart activity create failed",repr(e)[:200])
+    # Second, independent watchdog in the clean helper (separate service and
+    # activity): one lost service/activity in an update cannot strand access.
+    act2={"name":"webosatl-manager-watchdog",
+          "description":"ATL WebOS manager watchdog (second, independent)",
+          "type":{"background":True,"persist":True},
+          "schedule":{"interval":"1m"},
+          "callback":{"method":"luna://"+MANAGER_ID+".clean.service/watchdog","params":{}}}
+    try:
+        r=lunapub("luna://com.palm.activitymanager/create",
+                  {"activity":act2,"start":True,"replace":True},wait_ms=8000,timeout=15)
+        log("watchdog activity create (clean helper)",str(r)[:300])
+    except Exception as e: log("watchdog activity create failed",repr(e)[:200])
     try:
         r=lunapub("luna://%s.service/arm"%MANAGER_ID,{},wait_ms=15000,timeout=20)
         log("autostart service arm",str(r)[:200])
@@ -6553,11 +6565,17 @@ def main():
     # dev/remove deletes the app folder but leaves the process running. If our folder is gone, stop instead
     # of holding :8792 and serving deleted files.
     def _watch_self():
+        _rearm=[0]
         while True:
             try: _publish(os.path.join(RUN,"manager-alive"),str(int(time.time())),0o644)
             except Exception: pass
             try: _publish("/tmp/atl-manager-alive",str(int(time.time())),0o644)
             except Exception: pass
+            # Re-arm both watchdog activities every 5 min, not only at start:
+            # an activity lost/replaced by an update heals itself while we live.
+            if time.time()-_rearm[0]>300:
+                _rearm[0]=time.time()
+                threading.Thread(target=arm_autostart, daemon=True).start()
             time.sleep(10)
             if not os.path.isdir(D):
                 log("manager folder is gone (uninstalled) — stopping")
