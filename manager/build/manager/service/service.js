@@ -67,19 +67,21 @@ function relayEnabled() {
 	return false;
 }
 function managerAlive() {
-	try { var t = parseInt(fs.readFileSync(RUN + 'manager-alive', 'utf8'), 10); return t > 0 && (Date.now() / 1000 - t) < 90; } catch (e) { return false; }
+	var paths = ['/tmp/atl-manager-alive', RUN + 'manager-alive'];
+	for (var i = 0; i < paths.length; i++) {
+		try { var t = parseInt(fs.readFileSync(paths[i], 'utf8'), 10); if (t > 0 && (Date.now() / 1000 - t) < 90) return true; } catch (e) {}
+	}
+	return false;
 }
 function autostart(cb) {
 	if (!relayEnabled()) { if (cb) cb(false, 'relay off'); return; }
 	if (managerAlive()) { if (cb) cb(true, 'manager alive in background (heartbeat)'); return; }
-	callWhileActive('luna://com.webos.applicationManager/running', {}, function (r) {
-		var apps = (r.payload && (r.payload.running || r.payload.apps)) || [];
-		for (var i = 0; i < apps.length; i++) {
-			if (apps[i].id === APP || apps[i].appId === APP) { if (cb) cb(true, 'already running'); return; }
-		}
-		callWhileActive('luna://com.webos.applicationManager/launch', { id: APP }, function (r2) {
-			if (cb) cb(!!(r2.payload && r2.payload.returnValue), 'launch ' + JSON.stringify(r2.payload || {}));
-		});
+	// Heartbeat is the only liveness proof: webOS keeps listing the manager app as
+	// "running" after its process died in the background (2026-12-19, 0.2.276:
+	// VideoBox foreground, relay silent, autostart never relaunched). Launching
+	// an already-running manager is harmless; a stale heartbeat means dead.
+	callWhileActive('luna://com.webos.applicationManager/launch', { id: APP }, function (r2) {
+		if (cb) cb(!!(r2.payload && r2.payload.returnValue), 'launch ' + JSON.stringify(r2.payload || {}));
 	});
 }
 S.register('autostart', function (m) {

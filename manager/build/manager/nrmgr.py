@@ -6487,6 +6487,8 @@ def main():
         while True:
             try: _publish(os.path.join(RUN,"manager-alive"),str(int(time.time())),0o644)
             except Exception: pass
+            try: _publish("/tmp/atl-manager-alive",str(int(time.time())),0o644)
+            except Exception: pass
             time.sleep(10)
             if not os.path.isdir(D):
                 log("manager folder is gone (uninstalled) — stopping")
