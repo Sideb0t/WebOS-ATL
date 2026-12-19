@@ -19,6 +19,7 @@ for tok in ("relay_enable_tv", "tv_claude_loop", "claude-relay.txt", "bigbtn", "
     check("nrmgr " + tok, tok in src)
 check("no relay PIN input", "relaypin" not in src)
 check("no PIN typing required", "Невірний PIN" not in src)
+check("log index by number only", '"atl-webos-log-%s"%rec["number"]' in src)
 
 # TV OK toggles relay: enable -> PIN big + fresh token; press again -> revoked.
 tmp = tempfile.mkdtemp()

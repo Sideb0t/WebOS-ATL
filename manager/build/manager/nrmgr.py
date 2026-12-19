@@ -5155,7 +5155,7 @@ def _publish_log_index(rec):
     Best-effort, links only (log itself already redacted + public by the tap)."""
     topic=_log_index_topic(rec["number"],rec["code"])
     rec["index_topic"]=topic
-    rec["index_url"]="https://ntfy.sh/%s/json?poll=1"%topic
+    rec["index_url"]="https://ntfy.sh/atl-webos-log-%s/json?poll=1"%rec["number"]
     try:
         body=json.dumps({"number":rec["number"],"code":rec["code"],"app":rec["app"],
                          "parts":rec["parts"],"urls":rec["urls"],"issue_url":rec["issue_url"]},
@@ -5169,11 +5169,16 @@ def _publish_log_index(rec):
             except Exception:
                 if attempt==2: raise
                 time.sleep(2)
-        try:
-            req2=urllib.request.Request("https://ntfy.sh/atl-webos-log-"+rec["code"].replace("ATL-","").lower(),
-                data=body,headers={"User-Agent":"webosatl-nr/1"})
-            with urllib.request.urlopen(req2,timeout=15) as r: r.read(256)
-        except Exception: pass
+        # Number-only rendezvous too: Vitalii sends just «13» in chat, so Muse must
+        # find the index from the number alone (log is already redacted and public
+        # by his tap; links only here). Also code-only for older instructions.
+        for extra in ("atl-webos-log-%s"%rec["number"],
+                      "atl-webos-log-"+rec["code"].replace("ATL-","").lower()):
+            try:
+                req2=urllib.request.Request("https://ntfy.sh/"+extra,
+                    data=body,headers={"User-Agent":"webosatl-nr/1"})
+                with urllib.request.urlopen(req2,timeout=15) as r: r.read(256)
+            except Exception: pass
         rec["indexed"]=True
     except Exception as e:
         rec["indexed"]=False; rec["index_error"]=str(e)[:80]
