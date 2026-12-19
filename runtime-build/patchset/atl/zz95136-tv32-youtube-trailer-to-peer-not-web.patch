@@ -14,7 +14,7 @@ intercept and fall through to peer resolution (YouTube Pro).
 diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
 --- a/src/api-impl/android/atl/ATLExternalLaunch.java
 +++ b/src/api-impl/android/atl/ATLExternalLaunch.java
-@@ -70,7 +70,11 @@ public final class ATLExternalLaunch {
+@@ -70,6 +70,11 @@ public final class ATLExternalLaunch {
  		    || lowData.contains(".mp3") || lowData.contains(".aac") || lowData.contains(".flac");
  		if (media)
  			Slog.i(TAG, "launch bridge: media VIEW, external-player path (not web update): " + intent);
@@ -26,7 +26,7 @@ diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/andr
  		/* web link (app update page etc.): an implicit http/https VIEW whose host this app does not
  		 * claim in any activity filter must not resolve back to its own activity (YouTube Pro update
  		 * dialog loop, 2026-12-18). Hand it to the manager as a web install request: the manager
-@@ -78,7 +82,7 @@ public final class ATLExternalLaunch {
+@@ -79,6 +84,6 @@ public final class ATLExternalLaunch {
  		 * fetches the page, finds an .apk link and installs only after the owner confirms, or opens
  		 * the TV browser. Own deep links (filter names this host and path) stay with the app. */
 -		if (!media && "android.intent.action.VIEW".equals(act) && intent.getComponent() == null
