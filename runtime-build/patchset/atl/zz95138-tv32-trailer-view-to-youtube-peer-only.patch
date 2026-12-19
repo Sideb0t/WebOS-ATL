@@ -10,12 +10,12 @@ name contains youtube; no such peer logs and stays in the app.
 
 ---
  src/api-impl/android/atl/ATLExternalLaunch.java | 8 ++++++++
- 1 file changed, 8 insertions(+)
+ 1 file changed, 6 insertions(+)
 
 diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
 --- a/src/api-impl/android/atl/ATLExternalLaunch.java
 +++ b/src/api-impl/android/atl/ATLExternalLaunch.java
-@@ -195,7 +195,15 @@ public final class ATLExternalLaunch {
+@@ -195,8 +195,14 @@ public final class ATLExternalLaunch {
  	private static String[] resolvePeer(Intent intent, String self) {
  		String scheme = intent.getData() == null ? null : intent.getData().getScheme();
 +		String low = intent.getData() == null ? "" : intent.getData().toString().toLowerCase();
