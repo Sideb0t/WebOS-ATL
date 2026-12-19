@@ -5206,11 +5206,39 @@ def tv_sendlog_loop():
         except Exception: pass
         status(("лог №%s надіслано"%number) if ok and number else "лог не надіслано, спробуй кнопкою на сторінці менеджера")
 
+def _optin_path(): return os.path.join(RUN,"logsend-optin.json")
+def autolog_state():
+    try: st=json.load(open(_optin_path()))
+    except Exception: st={}
+    return {"asked":bool(st.get("asked")),"pending":st.get("pending") or "",
+            "enabled":read_general().get("logsend","off")=="on",
+            "last_version":st.get("last_version") or ""}
+def _optin_save(st):
+    try:
+        os.makedirs(RUN,exist_ok=True); _publish(_optin_path(),json.dumps(st),0o600)
+    except OSError: pass
+def autolog_optin(accept):
+    """One-time opt-in: asked once after first crash/update; answer remembered forever.
+    Accept -> auto logs after crashes/updates, number only, no Submit/button."""
+    st=autolog_state(); st["asked"]=True; st["pending"]=""
+    _optin_save(st); set_general(logsend="on" if accept else "off")
+    status("авто-лог увімкнено: після закриття кожного застосунку і оновлень сам, тільки номер" if accept else "авто-лог вимкнено")
+    return True,("Авто-лог увімкнено. Після закриття кожного застосунку або оновлення лог піде сам, на екрані тільки номер." if accept else "Добре, авто-лог не надсилаю і більше не питаю.")
+def _auto_send(appid,why,sender):
+    r=sender(appid); ok,msg=r if isinstance(r,tuple) else (True,""); number=""
+    try: number=str(json.loads(msg).get("number") or "")
+    except Exception: pass
+    if ok and number: status("лог №%s надіслано (%s)"%(number,why))
+    return 1 if ok else 0
+
+
 def auto_logsend_once(sender=send_log):
-    """Only when the owner turned the toggle ON (default off): send a crash log once per new
-    crashed run. Returns how many were sent."""
-    if read_general().get("logsend", "off") != "on":
-        return 0
+    """Auto log after crashes/updates. One-time opt-in: first event only asks (page banner),
+    nothing sent. After accept: sends itself, TV/status shows number only, no Submit/button."""
+    st=autolog_state(); ver=manager_version()
+    updated=bool(st["last_version"] and st["last_version"]!=ver)
+    if st["last_version"]!=ver:
+        st["last_version"]=ver; _optin_save(st)
     stamp_path = os.path.join(RUN, "logsend-auto.json")
     try:
         seen = json.load(open(stamp_path))
@@ -5226,15 +5254,26 @@ def auto_logsend_once(sender=send_log):
         crashed = ("signal" in how or "crashed" in how or
                    (isinstance(end.get("rc"), int) and end["rc"] not in (0,)))
         key = "%s:%s" % (a["id"], end.get("t") or end.get("up") or "")
-        if crashed and seen.get(a["id"]) != key:
+        # immediately after closing each app (any close, crash or normal): per-app log, number only.
+        # First sight of an old run is baseline only, so enabling does not flood old logs.
+        if a["id"] not in seen and not crashed:
+            seen[a["id"]] = key; continue
+        if seen.get(a["id"]) != key:
             seen[a["id"]] = key
-            sender(a["id"])
-            sent += 1
-    if sent:
-        try:
-            _publish(stamp_path, json.dumps(seen), 0o600)
-        except OSError:
-            pass
+            if st["enabled"]: sent += _auto_send(a["id"],("збій " if crashed else "закрито ")+a["title"],sender)
+            elif not st["asked"] and not st["pending"]:
+                st["pending"]=("збій: " if crashed else "закрито: ")+a["title"]; _optin_save(st)
+                status("застосунок закрито. Увімкнути авто-лог? Один раз на сторінці менеджера.")
+    if updated:
+        if st["enabled"] and seen.get("_update")!=ver:
+            seen["_update"]=ver; sent+=_auto_send("all","оновлення "+ver,sender)
+        elif not st["asked"] and not st["pending"]:
+            st["pending"]="оновлення: "+ver; _optin_save(st)
+            status("було оновлення. Увімкнути авто-лог? Один раз на сторінці менеджера.")
+    try:
+        os.makedirs(RUN,exist_ok=True); _publish(stamp_path, json.dumps(seen), 0o600)
+    except OSError:
+        pass
     return sent
 
 
@@ -5437,7 +5476,7 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
 <header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
-<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
+<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
 <div class=card><h2>Пульт і екран телевізора</h2>
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
 <div class=hint>Панель темна, але менеджер живий: «Увімкнути екран» будить тільки панель. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
@@ -5611,6 +5650,10 @@ async function rset(e){const j=await api('/api/general',JSON.stringify({remote:e
 async function aset(e){const j=await api('/api/general',JSON.stringify({autobackup:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function lsset(e){const j=await api('/api/general',JSON.stringify({logsend:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+
+function autologCard(a){const e=$('autolog');if(!e)return;if(!a||!a.pending||a.asked){e.innerHTML='';return}
+ e.innerHTML='<div class=card><div class=msg ok>Був '+esc(a.pending)+'. Увімкнути авто-лог?</div><div class=hint>Один раз питаю. Так: після закриття кожного застосунку і оновлень очищений лог піде сам, без кнопок і Submit, на екрані тільки номер. Ні: не надсилаю і більше не питаю.</div><div class=btns><button onclick="autologOptin(true)">Так, авто-лог</button><button class=ghost onclick="autologOptin(false)">Ні</button></div></div>'}
+async function autologOptin(v){await api('/api/autolog-optin',JSON.stringify({accept:v}));refresh()}
 function selfUpdCard(u){const e=$('selfupd');if(!u){e.innerHTML='';return}
  let h='<div class=row2><span class=lbl>'+(LANG=='uk'?'Версія':'Version')+'</span><span>'+esc(u.current||'?')+(u.latest?' &middot; '+(LANG=='uk'?'остання':'latest')+': '+esc(u.latest):'')+(u.checking?' &middot; '+(LANG=='uk'?'перевіряю...':'checking...'):'')+'</span></div>';
  if(u.update)h+='<div class=msg ok>'+(LANG=='uk'?'Доступне оновлення':'Update available')+' '+esc(u.latest)+' ('+Math.round((u.size||0)/104857.6)/10+' MB)</div><div class=btns><button onclick="selfUpdInstall()">'+(LANG=='uk'?'Оновити одним тапом':'Update in one tap')+'</button></div><div class=hint>'+(LANG=='uk'?'Скачаю IPK з GitHub, перевірю sha256 і встановлю сам. Менеджер перезапуститься, сторінка повернеться. Потрібен увімкнений Developer Mode.':'Downloads the IPK from GitHub, verifies sha256, installs itself. The manager restarts and this page returns. Developer Mode must be on.')+'</div>';
@@ -5672,7 +5715,7 @@ function diagCard(d){if(!d||!d.lights)return '<div class=empty>Loading...</div>'
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>'+t('cantreach')+'</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);
+ $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);autologCard(s.autolog);
  if(s.general&&s.general.uilang&&s.general.uilang!=LANG){LANG=s.general.uilang;applyLang();last='';lastGen=''}
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
@@ -5825,7 +5868,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
-                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history(), "autolog": autolog_state()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):
@@ -5913,6 +5956,8 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = True, json.dumps(st, ensure_ascii=False)
             elif path.path == "/api/self-update-install":
                 ok, msg = work(self_update_install, body.get("confirm") is True)
+            elif path.path == "/api/autolog-optin":
+                ok, msg = autolog_optin(body.get("accept") is True)
             elif path.path == "/api/send-log":
                 ok, msg = work(send_log, str(body.get("id", "all")))
             elif path.path == "/api/alfabox-install":
@@ -6079,7 +6124,7 @@ def main():
                 auto_logsend_once()
             except Exception as e:
                 log("auto logsend:", repr(e))
-            time.sleep(300)
+            time.sleep(5)
     threading.Thread(target=_logsend_loop, daemon=True).start()
     threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
