@@ -9,7 +9,7 @@ def check(n,c):
  print(("ok  " if c else "FAIL"),n)
  if not c:fails.append(n)
 src=open(os.path.join(ROOT,"manager","build","manager","nrmgr.py"),encoding="utf-8").read()
-for token in ("turnOnScreen","turnOffScreen","Wake-on-LAN","getPointerInputSocket","executeOneShot",
+for token in ("clock.req","Wake-on-LAN","getPointerInputSocket","executeOneShot",
               "pending_installs_watch","createToast","diagnostics_state","Mali-G52","Starfish/NDL",
               "/api/tv-remote","/api/tv-screen","tvRemote('tap'","tvRemote('swipe'"):
  check("manager "+token,token in src)
@@ -31,7 +31,10 @@ calls=[]; nrmgr._luna_try=lambda uri,payload,timeout=8:(calls.append((uri,payloa
 def _no_ssap(*a,**k): raise OSError("SSAP парування: no ssap in test")
 nrmgr.ssap_request=_no_ssap; nrmgr._ssap_button=_no_ssap; nrmgr._ssap_pointer=_no_ssap; nrmgr._atl_fifo_key=lambda code:0
 nrmgr.tv_network=lambda:{"mac":"aa:bb:cc:dd:ee:ff","ip":"192.168.68.54"}
-check("wake panel",nrmgr.tv_remote("wake_panel")[0] and "turnOnScreen" in calls[-1][0])
+nrmgr.RUN=tempfile.mkdtemp()
+check("wake overlay",nrmgr.tv_remote("wake_panel")[0] and not nrmgr.dark_mode())
+check("sleep overlay no power",nrmgr.tv_remote("sleep_panel")[0] and nrmgr.dark_mode())
+check("relay tap wakes",nrmgr.relay_exec({"cmd":"tap","args":{"x":0.5,"y":0.5}})[0] and not nrmgr.dark_mode())
 check("ok key",nrmgr.tv_remote("ok")[0] and calls[-1][1].get("key")=="ENTER")
 check("volume",nrmgr.tv_remote("volup")[0] and "volumeUp" in calls[-1][0])
 # video opened no frame = warn not grey
