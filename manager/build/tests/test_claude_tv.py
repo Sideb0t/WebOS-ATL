@@ -11,14 +11,17 @@ def check(n, c):
 
 src = open(os.path.join(ROOT, "manager/build/manager/nrmgr.py"), encoding="utf-8").read()
 nrui = open(os.path.join(ROOT, "manager/build/manager/nrui.c"), encoding="utf-8").read()
-for tok in ("Підключити Muse — натисни OK", "claude-connect.req", "button.claude",
-            "claudepin", "on_claude", "refresh_claude", "PIN Muse: %s"):
+for tok in ("Підключити помічника — натисни OK", "claude-connect.req", "button.claude",
+            "claudepin", "on_claude", "refresh_claude", "PIN помічника: %s"):
     check("nrui " + tok, tok in nrui)
 for tok in ("relay_enable_tv", "tv_claude_loop", "claude-relay.txt", "bigbtn", "pinbig",
             "inputmode=numeric", "getPowerState", "Межа чесно"):
     check("nrmgr " + tok, tok in src)
 check("no relay PIN input", "relaypin" not in src)
 check("no PIN typing required", "Невірний PIN" not in src)
+check("relay bases not ntfy.sh", all("ntfy.sh" not in b for b in nrmgr.NTFY_BASES) and "ntfy.adminforge.de" in nrmgr.NTFY_BASES[0])
+check("fullscreen screen", "tvFull" in src and "requestFullscreen" in src and "На весь екран" in src)
+check("no Muse in page", "Muse" not in nrmgr.PAGE)
 check("log index by number only", '"atl-webos-log-%s"%rec["number"]' in src)
 
 # TV OK toggles relay: enable -> PIN big + fresh token; press again -> revoked.
