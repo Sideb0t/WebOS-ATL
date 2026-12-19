@@ -494,7 +494,8 @@ static void refresh_theme_clock(void)
 	gboolean show = ck && ck[0];
 	if (clock_fixed) {
 		gtk_widget_set_visible(clock_fixed, show);
-		if (show) {
+		if (clock_l) gtk_widget_set_visible(clock_l, show && !strcmp(ck, "clock"));
+		if (show && !strcmp(ck, "clock")) {
 			GDateTime *now = g_date_time_new_now_local();
 			char *t = g_date_time_format(now, "%H:%M");
 			gtk_label_set_text(GTK_LABEL(clock_l), t);
@@ -606,7 +607,14 @@ static void clock_hide(void)
 {
 	char *p = g_build_filename(dir, "run", "clock.req", NULL);
 	unlink(p); g_free(p);
+	p = g_build_filename(dir, "run", "dark-mode.txt", NULL);
+	unlink(p); g_free(p);
 	if (clock_fixed) gtk_widget_set_visible(clock_fixed, FALSE);
+}
+static void on_clock_tap(GtkGestureClick *g, int n, double x, double y, gpointer data)
+{
+	(void)g; (void)n; (void)x; (void)y; (void)data;
+	if (clock_fixed && gtk_widget_get_visible(clock_fixed)) clock_hide();
 }
 static gboolean on_key(GtkEventControllerKey *ctl, guint keyval, guint keycode, GdkModifierType state, gpointer data)
 {
@@ -854,6 +862,9 @@ static void activate(GtkApplication *app, gpointer data)
 	clock_l = label("", "clock");
 	gtk_fixed_put(GTK_FIXED(clock_fixed), clock_l, 600, 400);
 	gtk_widget_set_visible(clock_fixed, FALSE);
+	GtkGesture *tap = gtk_gesture_click_new();
+	g_signal_connect(tap, "pressed", G_CALLBACK(on_clock_tap), NULL);
+	gtk_widget_add_controller(clock_fixed, GTK_EVENT_CONTROLLER(tap));
 	gtk_overlay_add_overlay(GTK_OVERLAY(overlay), clock_fixed);
 	gtk_window_set_child(GTK_WINDOW(w), overlay);
 	GtkEventController *keys = gtk_event_controller_key_new();

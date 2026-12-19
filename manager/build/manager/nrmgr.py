@@ -455,7 +455,8 @@ def dark_mode():
     try: return open(os.path.join(RUN,"dark-mode.txt")).read().strip() in ("black","clock")
     except OSError: return False
 def set_dark(mode):
-    os.makedirs(RUN,exist_ok=True)
+    try: os.makedirs(RUN,exist_ok=True)
+    except OSError: pass
     if mode: _publish(os.path.join(RUN,"dark-mode.txt"),mode,0o644)
     else:
         try: os.remove(os.path.join(RUN,"dark-mode.txt"))
@@ -468,15 +469,10 @@ def dark_guard_loop():
         try:
             if not dark_mode(): continue
             mode=open(os.path.join(RUN,"dark-mode.txt")).read().strip()
-            if mode=="clock":
-                if not os.path.exists(os.path.join(RUN,"clock.req")):
-                    _publish(os.path.join(RUN,"clock.req"),"on",0o644)
-                continue
-            # black: if foreground is an ATL app, it woke the panel: darken again
-            fg=foreground_app().get("appId") or ""
-            if fg.startswith(PREFIX):
-                log("dark guard: app foreground in dark mode, re-darken",fg)
-                tv_remote("sleep_panel")
+            # screensaver overlay only (black/clock), never panel power off:
+            # keep the overlay request present, manager and relay stay alive
+            if not os.path.exists(os.path.join(RUN,"clock.req")):
+                _publish(os.path.join(RUN,"clock.req"),mode or "black",0o644)
         except Exception as e:
             log("dark guard failed",repr(e)[:160])
 def tv_remote(action,body=None):
@@ -486,60 +482,16 @@ def tv_remote(action,body=None):
         _mode=""
         try: _mode=open(os.path.join(RUN,"screenoff-mode.txt")).read().strip()
         except OSError: pass
-        set_dark(_mode or "black")
-        if _mode=="clock":
-            os.makedirs(RUN,exist_ok=True); _publish(os.path.join(RUN,"clock.req"),"on",0o644)
-            return True,"Годинник-заставка на чорному екрані, менеджер живий. Будь-яка клавіша прибирає."
+        _mode=_mode if _mode in ("black","clock") else "black"
+        set_dark(_mode)
+        os.makedirs(RUN,exist_ok=True); _publish(os.path.join(RUN,"clock.req"),_mode,0o644)
+        return True,("Годинник-заставка поверх екрана, живлення не вимикаю, менеджер живий. Тап або будь-яка клавіша будить." if _mode=="clock"
+                     else "Чорна заставка поверх екрана, живлення не вимикаю, менеджер живий. Тап або будь-яка клавіша будить.")
     if action=="wake_panel":
         set_dark("")
         try: os.remove(os.path.join(RUN,"clock.req"))
         except OSError: pass
-    if action in ("wake_panel","sleep_panel"):
-        want_on=(action=="wake_panel"); meth="turnOnScreen" if want_on else "turnOffScreen"
-        def power_state():
-            try:
-                pl=ssap_request("ssap://com.webos.service.tvpower/power/getPowerState",timeout=5)
-                v=str(pl.get("state") or pl.get("powerState") or pl.get("screenState") or "").lower()
-                log("ssap power state",pl)
-                if any(x in v for x in ("active","on","screen on")) and "off" not in v: return True
-                if any(x in v for x in ("screen off","panel off","standby","suspend","off")): return False
-            except Exception as e: log("ssap getPowerState failed",repr(e))
-            return None
-        st=power_state()
-        if st is want_on:
-            return True,("екран телевізора вже увімкнено (SSAP)" if want_on else "екран телевізора вже вимкнено, менеджер живий (SSAP)")
-        errs=[]
-        try:
-            ssap_request("ssap://com.webos.service.tvpower/power/"+meth)
-            if power_state() is not (not want_on):
-                return True,("екран телевізора увімкнено (SSAP)" if want_on else "екран телевізора вимкнено, менеджер лишається живим (SSAP)")
-            errs.append(meth+" прийнято, але стан не змінився")
-        except Exception as e:
-            # Proven on this firmware: paired SSAP can still deny turnOnScreen.
-            log("ssap panel denied/failed",meth,repr(e)); errs.append(meth+" заборонено: "+str(e)[:140])
-        # Allowed SSAP input route: POWER button through the pointer socket. Only when
-        # state is known opposite, so it cannot toggle the panel the wrong way.
-        if st is (not want_on):
-            try:
-                _ssap_button("POWER"); time.sleep(0.8)
-                if power_state() is want_on:
-                    return True,("екран телевізора увімкнено кнопкою Power через SSAP" if want_on else "екран телевізора вимкнено кнопкою Power через SSAP, менеджер живий")
-                errs.append("Power через SSAP надіслано, стан не підтвердився")
-            except Exception as e:
-                log("ssap POWER button failed",repr(e)); errs.append("Power через SSAP: "+str(e)[:120])
-        if want_on:
-            try:
-                ssap_request("ssap://system.launcher/launch",{"id":MANAGER_ID}); time.sleep(0.8)
-                if power_state() is True: return True,"екран телевізора увімкнено запуском ATL через SSAP"
-                errs.append("запуск ATL через SSAP не розбудив панель")
-            except Exception as e:
-                log("ssap launch wake failed",repr(e)); errs.append("запуск ATL через SSAP: "+str(e)[:120])
-        ok,out=_luna_try("luna://com.webos.service.tvpower/power/"+meth,{})
-        if ok: return True,("екран телевізора увімкнено" if want_on else "екран телевізора вимкнено, менеджер лишається живим")
-        return False,("Межа чесно: ця прошивка webOS забороняє "+meth+" навіть спареному SSAP, а дозволені SSAP-шляхи (стан живлення, Power, запуск ATL) панель не перемкнули. "
-                      +("Розбудити може фізичний пульт або Wake-on-LAN, якщо телевізор повністю вимкнений." if want_on else
-                        "Повне вимкнення телевізора не роблю замість панелі: воно вб'є менеджер.")
-                      +" Деталі: "+"; ".join(errs)[:300])
+        return True,"заставку прибрано, екран увімкнено"
     if action=="launch_atl":
         try:
             ssap_request("ssap://system.launcher/launch",{"id":MANAGER_ID}); return True,"ATL WebOS відкрито на телевізорі (SSAP)"
@@ -3058,7 +3010,12 @@ def upgrade_launcher_stamp(appid):
     legacy = (b'fixperm() { for t in home data;' in new and
               b'HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data"' in new)
     first_private = b'private_state() (' in new and b' = "$(id -u):700" ] || exit 1' in new
-    if ((legacy or first_private) and b'@MANAGER@' not in new and
+    # A launcher made before the machine-id/locale/launch-bridge blocks (0.2.248) never got them:
+    # piecemeal replacements above cannot add whole blocks, so HD AlfaBox on 0.2.263 still started
+    # without ATL_MACHINE_ID_FILE and the portal failed on the missing machine-id (log No36).
+    # Regenerate such a launcher whole from the current RUN_SH, like the legacy ones.
+    pre_machine_id = b'ATL_MACHINE_ID_FILE' not in new
+    if ((legacy or first_private or pre_machine_id) and b'@MANAGER@' not in new and
             b'M=$(dirname "$D")/' + MANAGER_ID.encode() + b'\n' in new):
         new = RUN_SH.replace("@MANAGER@", MANAGER_ID).encode()
     if new == data:
@@ -5443,14 +5400,7 @@ def tv_screenoff_loop():
         mode=""
         try: mode=open(os.path.join(RUN,"screenoff-mode.txt")).read().strip()
         except OSError: pass
-        set_dark(mode or "black")
-        if mode=="clock":
-            _publish(os.path.join(RUN,"clock.req"),"on",0o644)
-            ok,msg=True,"Годинник-заставка на чорному екрані. Будь-яка клавіша пульта прибирає."
-        else:
-            try: os.remove(os.path.join(RUN,"clock.req"))
-            except OSError: pass
-            ok,msg=tv_remote("sleep_panel")
+        ok,msg=tv_remote("sleep_panel")
         log("tv screenoff button",ok,msg[:200]); status(msg)
 def tv_claude_loop():
     """nrui big button writes run/claude-connect.req on remote OK/click."""
@@ -5491,11 +5441,11 @@ def relay_exec(env):
         return dev_launch(_resolve_app(args.get("id","")))
     if cmd=="stop": return dev_stop(_resolve_app(args.get("id","")))
     if cmd=="tap":
-        if dark_mode(): return False,"Темний режим: тап екран не будить."
+        if dark_mode(): return tv_remote("wake_panel")
         return tv_remote("swipe" if "x2" in args else "tap",args)
     if cmd=="key":
         if dark_mode() and str(args.get("key","")) not in ("wake_panel","power"):
-            return False,"Темний режим: клавіша екран не будить. Спочатку «Увімкнути екран»."
+            return tv_remote("wake_panel")
         return tv_remote(str(args.get("key","")),args)
     if cmd=="screenshot":
         data,err=tv_screen()
@@ -5543,11 +5493,7 @@ def restore_after_update():
         log("restore after update: relay",st["enabled"],"own remote",own["enabled"],"dark",dark_mode())
         if dark_mode():
             mode=open(os.path.join(RUN,"dark-mode.txt")).read().strip()
-            if mode=="clock":
-                _publish(os.path.join(RUN,"clock.req"),"on",0o644)
-            else:
-                # re-darken quietly, no toast/popup
-                threading.Thread(target=lambda:(time.sleep(3),tv_remote("sleep_panel")),daemon=True).start()
+            _publish(os.path.join(RUN,"clock.req"),mode or "black",0o644)
     except Exception as e:
         log("restore after update failed",repr(e)[:200])
 def relay_loop():
@@ -5842,7 +5788,7 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <div class=card><h2>Пульт і екран телевізора</h2>
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
 <div class=hint>Панель темна, але менеджер живий: «Увімкнути екран»: turnOnScreen ця прошивка може забороняти навіть спареному SSAP — тоді пробуються дозволені SSAP-шляхи (стан живлення, Power, запуск ATL), а якщо панель не перемкнулася, чесно скажу межу: фізичний пульт або Wake-on-LAN. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
-<button class=bigbtn onclick="tvRemote('sleep_panel')">Вимкнути екран — панель темна, менеджер живий</button><div class=btns><button class=ghost onclick="screenMode('black')">Справжній чорний (панель вимкнена)</button><button class=ghost onclick="screenMode('clock')">Рухомий годинник-заставка</button></div><div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
+<button class=bigbtn onclick="tvRemote('sleep_panel')">Темний екран — заставка, менеджер живий</button><div class=btns><button class=ghost onclick="screenMode('black')">Чорна заставка</button><button class=ghost onclick="screenMode('clock')">Рухомий годинник-заставка</button></div><div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
 <div style="text-align:center;margin:10px 0"><div id=tvwrap style="background:#000;border-radius:12px"><button id=tvclose onclick="tvFullOff()">✕ Закрити</button><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none"></div>
 <div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button onclick="tvFull()">На весь екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
 <div style="display:grid;grid-template-columns:repeat(3,72px);gap:8px;justify-content:center">
@@ -6071,10 +6017,11 @@ function pendingCard(items){const card=$('pendcard');if(!items||!items.length){c
  card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+(p.kind=='web'?'Сторінка оновлення: ':'')+esc(p.data)+'</span></div><div class=hint>'+esc(p.hint||'')+'</div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
 let tvTimer=null,tvTouch=null;
 function ownRemoteCard(o){const e=$('ownremote');if(!e)return;window._ownLink=(o&&o.link)||'';
+ const pw=$('ownpw');if(pw&&(document.activeElement===pw||pw.value))return;
  e.innerHTML='<div class=card><h2>Мій пульт звідусіль</h2><div class=hint>'+(o&&o.enabled?'Увімкнено. Відкрий посилання з будь-якого місця і введи свій пароль:':'Задай свій пароль (мінімум 6 символів). Потім пульт, екран, тапи і клавіші працюють звідусіль за посиланням і паролем.')+'</div>'
  +(o&&o.enabled?'<div class=msg ok style="word-break:break-all">'+esc(o.link)+'</div><div class=btns><button onclick="navigator.clipboard&&navigator.clipboard.writeText(window._ownLink)">Копіювати посилання</button><button class=ghost onclick="ownRemoteOff()">Вимкнути</button></div>':'')
- +'<div class=urlrow><input type=password id=ownpw placeholder="Мій пароль" autocomplete=new-password><button onclick="ownRemoteSet()">'+(o&&o.enabled?'Змінити пароль':'Увімкнути')+'</button></div><div class=msg id=ownmsg></div></div>'}
-async function ownRemoteSet(){const v=$('ownpw').value;const j=await api('/api/own-remote',JSON.stringify({password:v}));$('ownmsg').textContent=j.msg||'';refresh()}
+ +'<div class=urlrow><input type=password id=ownpw placeholder="Мій пароль" autocomplete=new-password autocapitalize=off autocorrect=off enterkeyhint=done><button onclick="ownRemoteSet()">'+(o&&o.enabled?'Змінити пароль':'Увімкнути')+'</button></div><div class=msg id=ownmsg></div></div>'}
+async function ownRemoteSet(){const v=$('ownpw').value;const j=await api('/api/own-remote',JSON.stringify({password:v}));if(j.ok)$('ownpw').value='';await refresh();const m=$('ownmsg');if(m){m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err')}}
 async function ownRemoteOff(){await api('/api/own-remote',JSON.stringify({off:true}));refresh()}
 function toggleTheme(){const l=document.documentElement.classList.toggle('light');
  try{localStorage.setItem('atl-theme',l?'light':'dark')}catch(e){}

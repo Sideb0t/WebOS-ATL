@@ -15,7 +15,7 @@ for tok in ("Підключити помічника — натисни OK", "cl
             "claudepin", "on_claude", "refresh_claude", "PIN помічника: %s"):
     check("nrui " + tok, tok in nrui)
 for tok in ("relay_enable_tv", "tv_claude_loop", "claude-relay.txt", "bigbtn", "pinbig",
-            "inputmode=numeric", "getPowerState", "Межа чесно"):
+            "inputmode=numeric", "clock.req", "заставка"):
     check("nrmgr " + tok, tok in src)
 check("no relay PIN input", "relaypin" not in src)
 check("no PIN typing required", "Невірний PIN" not in src)
@@ -39,36 +39,17 @@ ok, msg = nrmgr.relay_enable_tv()
 check("tv ok again revokes", ok and not nrmgr.relay_state()["enabled"]
       and open(os.path.join(tmp, "claude-relay.txt")).read().startswith("off"))
 
-# turnOnScreen denied by paired SSAP: allowed routes tried, honest limit, no false success.
+# Dark = screensaver overlay, never full power off; wake by tap/key.
 nrmgr.tv_network = lambda: {"mac": "aa:bb:cc:dd:ee:ff", "ip": "192.168.68.54"}
 calls = []
-def ssap_denied(uri, payload=None, timeout=8):
-    calls.append(uri)
-    if "getPowerState" in uri: return {"state": "Screen Off"}
-    raise OSError("403 turnOnScreen denied")
-nrmgr.ssap_request = ssap_denied
-nrmgr._ssap_button = lambda name: (_ for _ in ()).throw(OSError("pointer denied"))
-nrmgr._luna_try = lambda uri, payload, timeout=8: (False, "denied")
-ok, msg = nrmgr.tv_remote("wake_panel")
-check("wake denied honest", not ok and "Межа чесно" in msg and "turnOnScreen" in msg
-      and "фізичний пульт" in msg)
-check("wake tried allowed ssap", any("getPowerState" in c for c in calls)
-      and any("turnOnScreen" in c for c in calls)
-      and any("system.launcher/launch" in c for c in calls))
-
-# POWER button via SSAP wakes when state known off, verified by getPowerState.
-state = {"on": False}
-def ssap_power(uri, payload=None, timeout=8):
-    if "getPowerState" in uri: return {"state": "Active" if state["on"] else "Screen Off"}
-    if "turnOnScreen" in uri: raise OSError("403 denied")
-    return {}
-nrmgr.ssap_request = ssap_power
-def press_power(name):
-    assert name == "POWER"; state["on"] = True; return True
-nrmgr._ssap_button = press_power
-ok, msg = nrmgr.tv_remote("wake_panel")
-check("wake via ssap power", ok and "Power через SSAP" in msg)
-ok, msg = nrmgr.tv_remote("wake_panel")
-check("wake already on", ok and "вже увімкнено" in msg)
+nrmgr.ssap_request = lambda uri, payload=None, timeout=8: calls.append(uri) or {}
+ok, msg = nrmgr.tv_remote("sleep_panel")
+check("sleep overlay", ok and nrmgr.dark_mode() and "заставка" in msg and not calls)
+ok, msg = nrmgr.relay_exec({"cmd": "key", "args": {"key": "ok"}})
+check("key wakes overlay", ok and not nrmgr.dark_mode())
+ok, msg = nrmgr.tv_remote("sleep_panel")
+ok2, msg2 = nrmgr.relay_exec({"cmd": "tap", "args": {"x": 0.5, "y": 0.5}})
+check("tap wakes overlay", ok and ok2 and not nrmgr.dark_mode())
+check("no power calls", not any("power" in c.lower() or "turnon" in c.lower() or "turnoff" in c.lower() for c in calls))
 
 print("FAILURES", len(fails)); sys.exit(1 if fails else 0)

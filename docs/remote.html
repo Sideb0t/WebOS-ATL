@@ -10,7 +10,7 @@ button{background:#22c55e;color:#05200f;border:0;border-radius:14px;padding:16px
 .grid{display:grid;grid-template-columns:repeat(3,84px);justify-content:center}</style></head><body>
 <h1>Мій пульт ТВ</h1>
 <div id="login"><p>Введи свій пароль, заданий у менеджері на телевізорі.</p>
-<input type="password" id="pw" autocomplete="current-password" placeholder="Пароль">
+<input type="password" id="pw" autocomplete="current-password" autocapitalize="off" autocorrect="off" enterkeyhint="go" placeholder="Пароль" onkeydown="if(event.key==='Enter')login()"><button type="button" class="ghost" onclick="const p=document.getElementById('pw');p.type=p.type==='password'?'text':'password';p.focus()">Показати</button><p id="lmsg"></p>
 <button onclick="login()">Увійти</button></div>
 <div id="main" hidden>
 <div id="wrap"><button id="close" onclick="fullOff()">✕ Закрити</button><img id="scr" alt="Екран телевізора"></div>
@@ -29,8 +29,8 @@ const hex=b=>[...new Uint8Array(b)].map(x=>x.toString(16).padStart(2,"0")).join(
 async function sha(t){return hex(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(t)))}
 async function hmac(key,msg){const k=await crypto.subtle.importKey("raw",new TextEncoder().encode(key),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
  return hex(await crypto.subtle.sign("HMAC",k,new TextEncoder().encode(msg)))}
-function canon(o){if(Array.isArray(o))return"["+o.map(canon).join(",")+"]";
- if(o&&typeof o==="object")return"{"+Object.keys(o).sort().map(k=>JSON.stringify(k)+":"+canon(o[k])).join(",")+"}";
+function canon(o){if(Array.isArray(o))return"["+o.map(canon).join(", ")+"]";
+ if(o&&typeof o==="object")return"{"+Object.keys(o).sort().map(k=>JSON.stringify(k)+": "+canon(o[k])).join(", ")+"}";
  return JSON.stringify(o)}
 async function topic(suf){return "atl-relay-"+(await sha(token)).slice(0,40)+(suf||"")}
 async function cmd(c,args){
@@ -48,14 +48,16 @@ async function cmd(c,args){
   await new Promise(r=>setTimeout(r,3000))}
  throw new Error("ТВ не відповів. Менеджер живий? Пароль той самий?")}
 function say(m){document.getElementById("msg").textContent=m}
-async function login(){token=await sha("atl-own-remote:"+document.getElementById("pw").value);
- document.getElementById("login").hidden=true;document.getElementById("main").hidden=false;
- try{const r=await cmd("status");const st=JSON.parse(r.msg);
+async function login(){const lm=document.getElementById("lmsg");lm.textContent="Підключаюся до ТВ…";
+ token=await sha("atl-own-remote:"+document.getElementById("pw").value);
+ try{const r=await cmd("status");if(!r.ok)throw new Error(r.msg||"ТВ відмовив");
+  document.getElementById("login").hidden=true;document.getElementById("main").hidden=false;
+  const st=JSON.parse(r.msg);
   document.getElementById("apps").innerHTML=st.apps.map(a=>'<button class="ghost" onclick="launch(\''+a.id+'\')">'+a.title+'</button>').join("");
-  say("Підключено, версія "+st.version);shot()}catch(e){say(e.message)}}
-async function launch(id){try{const r=await cmd("launch",{id});say(r.msg);setTimeout(shot,4000)}catch(e){say(e.message)}}
-async function key(k){try{const r=await cmd("key",{key:k});say(r.msg);setTimeout(shot,1500)}catch(e){say(e.message)}}
-async function shot(){try{const r=await cmd("screenshot");const j=JSON.parse(r.msg);
+  say("Підключено, версія "+st.version);shot()}catch(e){lm.textContent=e.message}}
+async function launch(id){say("Запускаю…");try{const r=await cmd("launch",{id});say(r.msg);setTimeout(shot,4000)}catch(e){say(e.message)}}
+async function key(k){say('Клавіша '+k+'…');try{const r=await cmd("key",{key:k});say(r.msg);setTimeout(shot,1500)}catch(e){say(e.message)}}
+async function shot(){say("Беру екран…");try{const r=await cmd("screenshot");const j=JSON.parse(r.msg);
  let u=j.screenshot_b64_url;if(u.includes("dpaste.com")&&!u.endsWith("/raw"))u=u.replace(/\/?$/,"/raw");
  const b64=(await (await fetch(u)).text()).trim();
  document.getElementById("scr").src="data:image/jpeg;base64,"+b64;say("Екран оновлено")}catch(e){say("Екран: "+e.message)}}

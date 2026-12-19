@@ -20,6 +20,12 @@ with tempfile.TemporaryDirectory() as td:
     launcher.write_bytes(old)
     assert m.upgrade_launcher_stamp(app) and launcher.read_bytes() == m.RUN_SH.encode()
     assert not m.upgrade_launcher_stamp(app)
+    # a pre-0.2.248 launcher (no machine-id block) is regenerated whole, not piecemeal
+    stale = m.RUN_SH.replace("@MANAGER@", m.MANAGER_ID).encode().replace(b"ATL_MACHINE_ID_FILE", b"ATL_OLD_ID_FILE")
+    launcher.write_bytes(stale)
+    assert m.upgrade_launcher_stamp(app)
+    assert launcher.read_bytes() == m.RUN_SH.replace("@MANAGER@", m.MANAGER_ID).encode()
+    assert not m.upgrade_launcher_stamp(app)
     raw = b''
     apk = d / 'app.apk'
     with zipfile.ZipFile(apk, 'w') as z:
