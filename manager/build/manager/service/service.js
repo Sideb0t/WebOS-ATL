@@ -66,8 +66,12 @@ function relayEnabled() {
 	} catch (e) {}
 	return false;
 }
+function managerAlive() {
+	try { var t = parseInt(fs.readFileSync(RUN + 'manager-alive', 'utf8'), 10); return t > 0 && (Date.now() / 1000 - t) < 90; } catch (e) { return false; }
+}
 function autostart(cb) {
 	if (!relayEnabled()) { if (cb) cb(false, 'relay off'); return; }
+	if (managerAlive()) { if (cb) cb(true, 'manager alive in background (heartbeat)'); return; }
 	callWhileActive('luna://com.webos.applicationManager/running', {}, function (r) {
 		var apps = (r.payload && (r.payload.running || r.payload.apps)) || [];
 		for (var i = 0; i < apps.length; i++) {
@@ -86,7 +90,7 @@ function armAutostart() {
 		name: ID + '.autostart',
 		description: 'ATL WebOS manager autostart after update',
 		type: { foreground: true, persist: true },
-		schedule: { interval: '00:02:00' },
+		schedule: { interval: '00:01:00' },
 		callback: { method: 'luna://' + ID + '/autostart', params: {} }
 	};
 	callWhileActive('luna://com.palm.activitymanager/create', { activity: act, start: true, replace: true }, function () {});
