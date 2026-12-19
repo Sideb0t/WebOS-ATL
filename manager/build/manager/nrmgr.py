@@ -4683,6 +4683,11 @@ def ipk_install(sha256):
     if sha256 and sha256 != meta.get("sha256"):
         return False, "sha256 не збігається з показаним — встановлення скасовано"
     appid, ver = meta["id"], meta["version"]
+    if appid == MANAGER_ID:
+        # own update kills the manager and webOS does not relaunch it: arm the
+        # service autostart activity first so the relay returns by itself
+        try: lunapub("luna://%s.service/arm" % MANAGER_ID, {}, wait_ms=15000, timeout=20)
+        except Exception as e: log("autostart arm before self-update failed", repr(e)[:160])
     status("встановлюю IPK %s %s" % (meta["title"], ver))
     fin = lambda t: re.search(r'"state"\s*:\s*"(installed|install failed|failed|.*fail.*)"', t) or '"errorText"' in t
     out = lunapub_until("luna://com.webos.appInstallService/dev/install",
