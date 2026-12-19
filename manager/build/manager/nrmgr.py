@@ -5576,11 +5576,14 @@ def relay_loop():
                     log("relay cmd",env.get("cmd"),"ok" if ok else "REJECTED "+why)
                     if not ok: continue
                     seen=(seen+[str(env["nonce"])])[-200:]; st["seen"]=seen; st["last"]=env["cmd"]; save(st)
-                    ok2,msg=relay_exec(env)
-                    resp={"nonce":env["nonce"],"ok":ok2,"msg":str(msg)[:3500],"ts":int(time.time())}
-                    resp["sig"]=_hmac.new(token.encode(),json.dumps({k:resp[k] for k in ("nonce","ok","msg","ts")},sort_keys=True,ensure_ascii=False).encode(),hashlib.sha256).hexdigest()
-                    if not _ntfy_publish(_relay_topic(token,"-r"),json.dumps(resp,ensure_ascii=False)):
-                        log("relay reply publish failed all bases")
+                    def _run(env=env,token=token):
+                        try: ok2,msg=relay_exec(env)
+                        except Exception as e: ok2,msg=False,"помилка: %r"%e
+                        resp={"nonce":env["nonce"],"ok":ok2,"msg":str(msg)[:3500],"ts":int(time.time())}
+                        resp["sig"]=_hmac.new(token.encode(),json.dumps({k:resp[k] for k in ("nonce","ok","msg","ts")},sort_keys=True,ensure_ascii=False).encode(),hashlib.sha256).hexdigest()
+                        if not _ntfy_publish(_relay_topic(token,"-r"),json.dumps(resp,ensure_ascii=False)):
+                            log("relay reply publish failed all bases")
+                    threading.Thread(target=_run,daemon=True).start()
             except Exception as e:
                 log("relay poll failed",repr(e)[:160]); time.sleep(5)
         since=str(int(time.time()))
