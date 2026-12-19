@@ -17,7 +17,7 @@ static gboolean opening; /* an app is being opened: its line stays until the win
 static gint64 note_until; /* a refusal to open an app stays on the status line until then (monotonic us) */
 #define NLIGHTS 6
 static GtkWidget *pill[NLIGHTS], *pill_l[NLIGHTS], *pill_i[NLIGHTS], *sum_l, *again_b, *again_l;
-static GtkWidget *upd_b, *upd_l, *log_b, *log_l, *claude_b, *claude_l, *claude_pin_l;
+static GtkWidget *upd_b, *upd_l, *log_b, *log_l, *claude_b, *claude_l, *claude_pin_l, *off_b, *off_l;
 static gboolean claude_on; /* send-log button, always visible */ /* update banner: remote OK starts the manager self-update */
 static char *upd_seen; /* version the banner was shown/focused for */
 static gboolean upd_busy;
@@ -291,6 +291,16 @@ static void on_sendlog(GtkButton *b, gpointer data)
 
 /* Big «Підключити помічника» button: remote OK is the consent. nrmgr toggles the relay,
  * shows the PIN big below and on the status line; nobody types anything. */
+static void on_screenoff(GtkButton *b, gpointer data)
+{
+	char *p = g_build_filename(dir, "run", "screenoff.req", NULL);
+	if (g_file_set_contents(p, "tv\n", -1, NULL)) {
+		gtk_label_set_text(GTK_LABEL(off_l), "Вимикаю екран… панель темна, менеджер живий");
+		gtk_label_set_text(GTK_LABEL(status_l), "Вимикаю екран: панель темна, менеджер і пульт лишаються живі");
+	}
+	g_free(p);
+}
+
 static void on_claude(GtkButton *b, gpointer data)
 {
 	char *p = g_build_filename(dir, "run", "claude-connect.req", NULL);
@@ -637,6 +647,10 @@ static void activate(GtkApplication *app, gpointer data)
     "background:rgba(77,163,255,0.18);color:#ffffff;}"
     "button.sendlog:focus-visible,button.sendlog:focus{box-shadow:0 0 0 5px #ffffff;background:rgba(77,163,255,0.34);}"
     "button.sendlog:hover{background:rgba(77,163,255,0.28);}"
+    "button.screenoff{font-size:40px;font-weight:800;padding:28px 40px;border-radius:28px;border:3px solid #3ddc84;"
+    "background:rgba(61,220,132,0.18);color:#eafff2;}"
+    "button.screenoff:focus-visible,button.screenoff:focus{box-shadow:0 0 0 6px #ffffff;background:rgba(61,220,132,0.40);}"
+    "button.screenoff:hover{background:rgba(61,220,132,0.32);}"
     "button.claude{font-size:40px;font-weight:800;padding:28px 40px;border-radius:28px;border:3px solid #b48cff;"
     "background:rgba(150,90,255,0.22);color:#ffffff;box-shadow:none;outline:none;}"
     "button.claude:focus-visible,button.claude:focus{box-shadow:0 0 0 6px #ffffff;background:rgba(150,90,255,0.42);}"
@@ -726,6 +740,14 @@ static void activate(GtkApplication *app, gpointer data)
 	gtk_button_set_child(GTK_BUTTON(log_b), log_l);
 	g_signal_connect(log_b, "clicked", G_CALLBACK(on_sendlog), NULL);
 	gtk_box_append(GTK_BOX(root), log_b);
+
+	off_b = gtk_button_new();
+	gtk_widget_add_css_class(off_b, "screenoff");
+	off_l = gtk_label_new("Вимкнути екран — панель темна, менеджер живий");
+	gtk_label_set_wrap(GTK_LABEL(off_l), TRUE);
+	gtk_button_set_child(GTK_BUTTON(off_b), off_l);
+	g_signal_connect(off_b, "clicked", G_CALLBACK(on_screenoff), NULL);
+	gtk_box_append(GTK_BOX(root), off_b);
 
 	claude_b = gtk_button_new();
 	gtk_widget_add_css_class(claude_b, "claude");
