@@ -3058,7 +3058,12 @@ def upgrade_launcher_stamp(appid):
     legacy = (b'fixperm() { for t in home data;' in new and
               b'HOME="$R/home" ANDROID_APP_DATA_DIR="$R/data"' in new)
     first_private = b'private_state() (' in new and b' = "$(id -u):700" ] || exit 1' in new
-    if ((legacy or first_private) and b'@MANAGER@' not in new and
+    # A launcher made before the machine-id/locale/launch-bridge blocks (0.2.248) never got them:
+    # piecemeal replacements above cannot add whole blocks, so HD AlfaBox on 0.2.263 still started
+    # without ATL_MACHINE_ID_FILE and the portal failed on the missing machine-id (log No36).
+    # Regenerate such a launcher whole from the current RUN_SH, like the legacy ones.
+    pre_machine_id = b'ATL_MACHINE_ID_FILE' not in new
+    if ((legacy or first_private or pre_machine_id) and b'@MANAGER@' not in new and
             b'M=$(dirname "$D")/' + MANAGER_ID.encode() + b'\n' in new):
         new = RUN_SH.replace("@MANAGER@", MANAGER_ID).encode()
     if new == data:
