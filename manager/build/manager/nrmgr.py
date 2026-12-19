@@ -5232,6 +5232,105 @@ def _auto_send(appid,why,sender):
     return 1 if ok else 0
 
 
+# ---- Muse control relay: secure outbound only, PIN consent, revocable, no unauthenticated ----
+# TV polls a secret ntfy topic outbound (no inbound port). Enabling requires the PIN-authenticated
+# manager page + typing the PIN shown on TV; that generates a 256-bit pairing token shown once
+# to give Muse. Every command must carry HMAC-SHA256(token, canonical json), fresh ts, unique
+# nonce; anything else is dropped and audited. Revoke deletes/rotates the token at once.
+# Whitelist only: log, launch, stop, screenshot, tap, key, install (catalog id or https .apk/.ipk).
+import hmac as _hmac
+def _relay_path(): return os.path.join(RUN,"claude-relay.json")
+def relay_state():
+    try: st=json.load(open(_relay_path()))
+    except Exception: st={}
+    return {"enabled":bool(st.get("enabled") and st.get("token")),"pin":st.get("pin") or "",
+            "since":st.get("since") or 0,"last":st.get("last") or ""}
+def _relay_save(st):
+    os.makedirs(RUN,exist_ok=True); _publish(_relay_path(),json.dumps(st),0o600)
+def relay_pin():
+    st=relay_state()
+    if not st["pin"]:
+        st["pin"]="%06d"%(secrets.randbelow(900000)+100000); _relay_save(st)
+    return st["pin"]
+def relay_enable(pin):
+    st=relay_state()
+    if not pin or not _hmac.compare_digest(str(pin),relay_pin()):
+        return False,"Невірний PIN з екрана телевізора"
+    token=secrets.token_hex(32)
+    _relay_save({"enabled":True,"token":token,"pin":"","since":int(time.time()),"seen":[]})
+    status("керування Muse увімкнено (відкликається в менеджері)")
+    return True,json.dumps({"token":token,"msg":"Дай цей токен Muse один раз. Відкликання: кнопка в менеджері, токен одразу мертвий."},ensure_ascii=False)
+def relay_revoke():
+    _relay_save({"enabled":False,"token":"","pin":"","since":0,"seen":[]})
+    status("керування Muse відкликано")
+    return True,"Керування Muse відкликано, токен видалено."
+def _relay_topic(token,suffix=""):
+    return "atl-relay-"+hashlib.sha256(token.encode()).hexdigest()[:40]+suffix
+def _relay_canon(env):
+    return json.dumps({k:env.get(k) for k in ("cmd","args","ts","nonce")},sort_keys=True,ensure_ascii=False).encode()
+def relay_verify(env,token,seen,now=None):
+    if not isinstance(env,dict) or env.get("cmd") not in ("log","launch","stop","screenshot","tap","key","install","status"):
+        return False,"cmd not allowed"
+    ts=env.get("ts"); nonce=str(env.get("nonce") or "")
+    if not isinstance(ts,(int,float)) or abs((now or time.time())-ts)>300: return False,"stale ts"
+    if not nonce or nonce in seen: return False,"nonce replay"
+    sig=str(env.get("sig") or "")
+    want=_hmac.new(token.encode(),_relay_canon(env),hashlib.sha256).hexdigest()
+    if not _hmac.compare_digest(sig,want): return False,"bad hmac"
+    return True,""
+def relay_exec(env):
+    cmd,args=env["cmd"],env.get("args") or {}
+    if cmd=="status": return True,json.dumps({"version":manager_version(),"apps":[a["title"] for a in installed()]},ensure_ascii=False)
+    if cmd=="log": return send_log(str(args.get("id","all")))
+    if cmd=="launch": return dev_launch(str(args.get("id","")))
+    if cmd=="stop": return dev_stop(str(args.get("id","")))
+    if cmd=="tap": return tv_remote("tap",args)
+    if cmd=="key": return tv_remote(str(args.get("key","")),args)
+    if cmd=="screenshot":
+        data,err=tv_screen()
+        if not data: return False,err
+        url,svc=_upload_log_text(base64.b64encode(data).decode(),"tv-screen.jpg.b64.txt")
+        return bool(url),json.dumps({"screenshot_b64_url":url,"bytes":len(data)},ensure_ascii=False) if url else svc
+    if cmd=="install":
+        cid=str(args.get("catalog") or ""); url=str(args.get("url") or "")
+        if cid: return catalog_install(cid)
+        if url.startswith("https://") and (".apk" in url or ".ipk" in url):
+            return ipk_from_url(url) if ".ipk" in url else _web_update_install(url,str(args.get("package") or ""))
+        return False,"install: catalog id or https .apk/.ipk only"
+    return False,"cmd not allowed"
+def relay_loop():
+    since="all"
+    while True:
+        try:
+            st=json.load(open(_relay_path()))
+        except Exception: st={}
+        if not st.get("enabled") or not st.get("token"):
+            time.sleep(5); continue
+        token=st["token"]; seen=st.get("seen") or []
+        try:
+            req=urllib.request.Request("https://ntfy.sh/%s/json?poll=1&since=%s"%(_relay_topic(token),since),
+                                       headers={"User-Agent":"webosatl-nr/1"})
+            with urllib.request.urlopen(req,timeout=20) as r: lines=r.read(262144).decode("utf-8","replace").splitlines()
+            since=str(int(time.time()))
+            for line in lines:
+                try: env=json.loads(json.loads(line).get("message") or "{}")
+                except Exception: continue
+                ok,why=relay_verify(env,token,seen)
+                log("claude relay cmd",env.get("cmd"),"ok" if ok else "REJECTED "+why)
+                if not ok: continue
+                seen=(seen+[str(env["nonce"])])[-200:]; st["seen"]=seen; st["last"]=env["cmd"]; _relay_save(st)
+                ok2,msg=work(relay_exec,env) if False else relay_exec(env)
+                resp={"nonce":env["nonce"],"ok":ok2,"msg":str(msg)[:3500],"ts":int(time.time())}
+                resp["sig"]=_hmac.new(token.encode(),json.dumps({k:resp[k] for k in ("nonce","ok","msg","ts")},sort_keys=True,ensure_ascii=False).encode(),hashlib.sha256).hexdigest()
+                rq=urllib.request.Request("https://ntfy.sh/"+_relay_topic(token,"-r"),data=json.dumps(resp,ensure_ascii=False).encode(),
+                                          headers={"User-Agent":"webosatl-nr/1"})
+                with urllib.request.urlopen(rq,timeout=15) as r: r.read(256)
+                status("Muse: %s %s"%(env["cmd"],"готово" if ok2 else "помилка"))
+        except Exception as e:
+            log("claude relay poll failed",repr(e)[:160]); time.sleep(10)
+        time.sleep(3)
+
+
 def auto_logsend_once(sender=send_log):
     """Auto log after crashes/updates. One-time opt-in: first event only asks (page banner),
     nothing sent. After accept: sends itself, TV/status shows number only, no Submit/button."""
@@ -5476,7 +5575,7 @@ a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)
 PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
 <title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
 <header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
-<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
+<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=relay></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
 <div class=card><h2>Пульт і екран телевізора</h2>
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
 <div class=hint>Панель темна, але менеджер живий: «Увімкнути екран» будить тільки панель. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
@@ -5651,6 +5750,13 @@ async function aset(e){const j=await api('/api/general',JSON.stringify({autoback
 async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function lsset(e){const j=await api('/api/general',JSON.stringify({logsend:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 
+
+function relayCard(r){const e=$('relay');if(!e)return;
+ if(r&&r.enabled){e.innerHTML='<div class=card><div class=msg ok>Керування Muse увімкнено</div><div class=hint>Тільки підписані команди: лог, запуск, скріншот, тап, встановлення. Без токена ніхто не керує.</div><div class=btns><button class=bad onclick="relayRevoke()">Відкликати керування Muse</button></div></div>';return}
+ e.innerHTML='<div class=card><div class=lbl>Керування Muse</div><div class=hint>PIN з екрана телевізора підтверджує згоду. Потім отримаєш токен один раз для Muse. Відкликання вбиває токен одразу.</div><div class=btns><button class=ghost onclick="relayPin()">Показати PIN на телевізорі</button></div><div class=urlrow><input type=text id=relaypin placeholder="PIN з телевізора"><button onclick="relayEnable()">Увімкнути</button></div><div class=msg id=relaymsg></div></div>'}
+async function relayPin(){await api('/api/relay-pin-show','{}')}
+async function relayEnable(){const j=await api('/api/relay-enable',JSON.stringify({pin:$('relaypin').value}));let r={};try{r=JSON.parse(j.msg)}catch(e){}$('relaymsg').textContent=r.token?('Токен для Muse: '+r.token):(j.msg||'');refresh()}
+async function relayRevoke(){await api('/api/relay-revoke','{}');refresh()}
 function autologCard(a){const e=$('autolog');if(!e)return;if(!a||!a.pending||a.asked){e.innerHTML='';return}
  e.innerHTML='<div class=card><div class=msg ok>Був '+esc(a.pending)+'. Увімкнути авто-лог?</div><div class=hint>Один раз питаю. Так: після закриття кожного застосунку і оновлень очищений лог піде сам, без кнопок і Submit, на екрані тільки номер. Ні: не надсилаю і більше не питаю.</div><div class=btns><button onclick="autologOptin(true)">Так, авто-лог</button><button class=ghost onclick="autologOptin(false)">Ні</button></div></div>'}
 async function autologOptin(v){await api('/api/autolog-optin',JSON.stringify({accept:v}));refresh()}
@@ -5715,7 +5821,7 @@ function diagCard(d){if(!d||!d.lights)return '<div class=empty>Loading...</div>'
 async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){$('apps').innerHTML='<div class=empty>'+t('cantreach')+'</div>';return}
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);autologCard(s.autolog);
+ $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);autologCard(s.autolog);relayCard(s.relay);
  if(s.general&&s.general.uilang&&s.general.uilang!=LANG){LANG=s.general.uilang;applyLang();last='';lastGen=''}
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
  const key=JSON.stringify(s.apps);if(key===last)return;last=key;
@@ -5868,7 +5974,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
-                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history(), "autolog": autolog_state()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history(), "autolog": autolog_state(), "relay": relay_state()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):
@@ -5956,6 +6062,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = True, json.dumps(st, ensure_ascii=False)
             elif path.path == "/api/self-update-install":
                 ok, msg = work(self_update_install, body.get("confirm") is True)
+            elif path.path == "/api/relay-pin-show":
+                status("PIN керування Muse: "+relay_pin()); ok,msg=True,"PIN показано на екрані телевізора"
+            elif path.path == "/api/relay-enable":
+                ok, msg = relay_enable(str(body.get("pin","")))
+            elif path.path == "/api/relay-revoke":
+                ok, msg = relay_revoke()
             elif path.path == "/api/autolog-optin":
                 ok, msg = autolog_optin(body.get("accept") is True)
             elif path.path == "/api/send-log":
@@ -6128,7 +6240,8 @@ def main():
     threading.Thread(target=_logsend_loop, daemon=True).start()
     threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
-    threading.Thread(target=tv_sendlog_loop, daemon=True).start()  # «Надіслати лог» on the TV screen
+    threading.Thread(target=tv_sendlog_loop, daemon=True).start()
+    threading.Thread(target=relay_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     threading.Thread(target=pending_installs_watch, daemon=True).start()  # YouTube/web update visible: toast+status
