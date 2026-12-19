@@ -1,0 +1,36 @@
+From: Vitalii fixes <sidebot@local>
+Date: Sat, 19 Dec 2026 08:00:00 +0100
+Subject: [PATCH] tv32: YouTube trailer VIEW goes to peer, not web update
+
+HD VideoBox trailer is an implicit https youtube.com/watch (or
+youtu.be) VIEW with no MIME type, so zz95129 handed it to the manager
+as kind=web and no player ever opened (trailer not found toast).
+YouTube hosts are media, like streams in zz95135: skip the web
+intercept and fall through to peer resolution (YouTube Pro).
+---
+ src/api-impl/android/atl/ATLExternalLaunch.java | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+--- a/src/api-impl/android/atl/ATLExternalLaunch.java
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -70,7 +70,11 @@ public final class ATLExternalLaunch {
+ 		    || lowData.contains(".mp3") || lowData.contains(".aac") || lowData.contains(".flac");
+ 		if (media)
+ 			Slog.i(TAG, "launch bridge: media VIEW, external-player path (not web update): " + intent);
++		/* trailer: youtube watch/youtu.be VIEW has no MIME type but is media */
++		boolean trailer = lowData.contains("youtube.com/watch") || lowData.contains("youtu.be/")
++		    || lowData.contains("youtube.com/embed/") || lowData.startsWith("vnd.youtube:");
++		if (trailer)
++			Slog.i(TAG, "launch bridge: youtube trailer VIEW, peer path: " + intent);
+ 		/* web link (app update page etc.): an implicit http/https VIEW whose host this app does not
+ 		 * claim in any activity filter must not resolve back to its own activity (YouTube Pro update
+ 		 * dialog loop, 2026-12-18). Hand it to the manager as a web install request: the manager
+@@ -78,7 +82,7 @@ public final class ATLExternalLaunch {
+ 		 * fetches the page, finds an .apk link and installs only after the owner confirms, or opens
+ 		 * the TV browser. Own deep links (filter names this host and path) stay with the app. */
+-		if (!media && "android.intent.action.VIEW".equals(act) && intent.getComponent() == null
++		if (!media && !trailer && "android.intent.action.VIEW".equals(act) && intent.getComponent() == null
+ 		    && (data.startsWith("http://") || data.startsWith("https://"))) {
+ 			ATLLoadedApp self = ATLLoadedApp.getPrimaryApplication();
+ 			String host = intent.getData().getHost();

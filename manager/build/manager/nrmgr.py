@@ -5654,11 +5654,38 @@ def _web_update_install(url, package):
         log("web update: page redirected straight to an APK:", final)
         return from_url(final)
     html = body.decode("utf-8", "replace")
+    if "Just a moment" in html or "challenges.cloudflare.com" in html or "_cf_chl" in html:
+        log("web update: Cloudflare challenge on", final, "- manager cannot fetch, TV browser")
+        out = lunapub("luna://com.webos.applicationManager/launch",
+                      {"id": "com.webos.app.browser", "params": {"target": url}}, timeout=15)
+        log("web update: CF browser launch reply:", out[:200])
+        status("оновлення: сайт захищений перевіркою, відкрив сторінку в браузері телевізора — скачай APK там, потім встанови з менеджера")
+        return True, "сайт оновлення під Cloudflare-перевіркою: відкрив у браузері телевізора, автоматично скачати не можна"
     links = []
     for m in re.finditer(r'href\s*=\s*["\']([^"\']+)["\']', html, re.I):
         u = urllib.parse.urljoin(final, m.group(1).replace("&amp;", "&"))
         if re.search(r"\.(apk|apks|xapk|apkm)(\?|$)", u, re.I) and u not in links:
             links.append(u)
+    if not links:
+        for m in re.finditer(r'href\s*=\s*["\']([^"\']+)["\']', html, re.I):
+            u = urllib.parse.urljoin(final, m.group(1).replace("&amp;", "&"))
+            if re.search(r"/download(/|\?|$)|download=", u, re.I) and u not in links:
+                links.append(u)
+        log("web update: download-page links:", links[:5])
+        for u in links[:3]:
+            try:
+                req2 = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36"})
+                with urllib.request.urlopen(req2, timeout=60) as r2:
+                    f2, c2, b2 = r2.geturl(), r2.headers.get_content_type(), r2.read(4 << 20)
+                if f2.lower().split("?")[0].endswith((".apk", ".apks", ".xapk", ".apkm")) or c2 == "application/vnd.android.package-archive":
+                    return from_url(f2)
+                for m in re.finditer(r'href\s*=\s*["\']([^"\']+)["\']', b2.decode("utf-8", "replace"), re.I):
+                    u2 = urllib.parse.urljoin(f2, m.group(1).replace("&amp;", "&"))
+                    if re.search(r"\.(apk|apks|xapk|apkm)(\?|$)", u2, re.I):
+                        return from_url(u2)
+            except Exception as e:
+                log("web update: download page failed", u, repr(e))
+        links = []
     log("web update: %d apk link(s) on %s: %s" % (len(links), final, links[:5]))
     status("оновлення застосунку: на сторінці знайдено APK-посилань: %d" % len(links))
     if links:
