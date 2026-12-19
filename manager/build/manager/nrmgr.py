@@ -5381,6 +5381,15 @@ def relay_revoke():
     _relay_publish_tv()
     status("керування помічником відкликано")
     return True,"Керування помічником відкликано, токен видалено."
+def tv_screenoff_loop():
+    """Big «Вимкнути екран» button on TV: panel dark, manager stays alive."""
+    req=os.path.join(RUN,"screenoff.req")
+    while True:
+        time.sleep(0.5)
+        if not os.path.exists(req): continue
+        try: os.remove(req)
+        except OSError: continue
+        ok,msg=tv_remote("sleep_panel"); log("tv screenoff button",ok,msg[:200]); status(msg)
 def tv_claude_loop():
     """nrui big button writes run/claude-connect.req on remote OK/click."""
     req=os.path.join(RUN,"claude-connect.req"); _relay_publish_tv()
@@ -5735,7 +5744,7 @@ PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport con
 <div class=card><h2>Пульт і екран телевізора</h2>
 <div class=hint id=tvnet>MAC/IP завантажуються...</div>
 <div class=hint>Панель темна, але менеджер живий: «Увімкнути екран»: turnOnScreen ця прошивка може забороняти навіть спареному SSAP — тоді пробуються дозволені SSAP-шляхи (стан живлення, Power, запуск ATL), а якщо панель не перемкнулася, чесно скажу межу: фізичний пульт або Wake-on-LAN. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
-<div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
+<button class=bigbtn onclick="tvRemote('sleep_panel')">Вимкнути екран — панель темна, менеджер живий</button><div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
 <div style="text-align:center;margin:10px 0"><div id=tvwrap style="background:#000;border-radius:12px"><button id=tvclose onclick="tvFullOff()">✕ Закрити</button><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none"></div>
 <div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button onclick="tvFull()">На весь екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
 <div style="display:grid;grid-template-columns:repeat(3,72px);gap:8px;justify-content:center">
@@ -6409,7 +6418,7 @@ def main():
     threading.Thread(target=lambda: self_update_state(force=True), daemon=True).start()
     threading.Thread(target=tv_update_loop, daemon=True).start()  # remote OK on the TV banner
     threading.Thread(target=tv_sendlog_loop, daemon=True).start()
-    threading.Thread(target=relay_loop, daemon=True).start(); threading.Thread(target=tv_claude_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
+    threading.Thread(target=relay_loop, daemon=True).start(); threading.Thread(target=tv_claude_loop, daemon=True).start(); threading.Thread(target=tv_screenoff_loop, daemon=True).start()  # Muse relay: outbound, HMAC only  # «Надіслати лог» on the TV screen
     threading.Thread(target=refresh_stale_caches, daemon=True).start()
     threading.Thread(target=tv_status_loop, daemon=True).start()  # the TV screen's lights; runs the GPU check first
     threading.Thread(target=pending_installs_watch, daemon=True).start()  # YouTube/web update visible: toast+status
