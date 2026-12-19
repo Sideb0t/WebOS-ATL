@@ -1,0 +1,28 @@
+From: Vitalii fixes <sidebot@local>
+Date: Sat, 19 Dec 2026 09:35:00 +0100
+Subject: [PATCH] tv32: LG OLED C3 identity props (o22n, webOS 8.4)
+
+The TV is an LG OLED C3 (model o22n, webOS 8.4.0, Mali-G52, from the
+TV report 2026-12-18). Apps read Build.MODEL/DEVICE/PRODUCT and got
+generic webos_tv/unknown. Report the real TV identity consistently.
+
+---
+ src/api-impl/android/os/SystemProperties.java | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/src/api-impl/android/os/SystemProperties.java b/src/api-impl/android/os/SystemProperties.java
+--- a/src/api-impl/android/os/SystemProperties.java
++++ b/src/api-impl/android/os/SystemProperties.java
+@@ -33,7 +33,12 @@ public class SystemProperties {
+ 		properties.put("ro.build.fingerprint", "lge/webos_tv/webos_tv:5.0/LRX21M/20261218:user/release-keys");
+ 		properties.put("ro.product.board", "webos");
+ 		properties.put("ro.bootloader", "unknown");
+ 		properties.put("ro.serialno", "unknown");
++		// LG OLED C3 (o22n, webOS 8.4.0): real TV identity, not generic/unknown
++		properties.put("ro.product.model", "LG OLED C3");
++		properties.put("ro.product.device", "o22n");
++		properties.put("ro.product.name", "o22n");
++		properties.put("ro.build.product", "o22n");
+ 		if (System.getenv("ATL_IS_TELEVISION") != null) {
+ 			properties.put("ro.product.manufacturer", "LGE");
+ 			properties.put("ro.product.brand", "lge");
