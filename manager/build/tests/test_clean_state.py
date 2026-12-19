@@ -74,8 +74,10 @@ FakeService.prototype.call = function (uri, p, cb) {
   if (/db\/find$/.test(uri))
     r = p.query.from.indexOf('.service.alive') > 0 ? { returnValue: false, errorCode: -3970 }
       : { returnValue: true, results: [{ _id: 'atlcleanstate1', apps: [P + 'one', P + 'two'], usb: false, since: 0 }] };
-  if (/activitymanager\/create$/.test(uri)) retries.push('arm');
-  if (/activitymanager\/cancel$/.test(uri)) retries.push('cancel');
+  // only the hourly retry activity counts here; the watchdog activities
+  // (283/284) are armed at load through the same create call
+  if (/activitymanager\/create$/.test(uri) && p.activity && p.activity.name === 'webosatl-uninstall-cleanup-retry') retries.push('arm');
+  if (/activitymanager\/cancel$/.test(uri) && p.activityName === 'webosatl-uninstall-cleanup-retry') retries.push('cancel');
   setImmediate(function () { cb({ payload: r }); });
 };
 var cp = {
