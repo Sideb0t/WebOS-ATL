@@ -1,0 +1,53 @@
+<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
+<header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><button class=ghost onclick="toggleTheme()" id=themebtn>☀ Світла</button><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
+<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=relay></div><div id=ownremote></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
+<div class=card><h2>Пульт і екран телевізора</h2>
+<div class=hint id=tvnet>MAC/IP завантажуються...</div>
+<div class=hint>Панель темна, але менеджер живий: «Увімкнути екран»: turnOnScreen ця прошивка може забороняти навіть спареному SSAP — тоді пробуються дозволені SSAP-шляхи (стан живлення, Power, запуск ATL), а якщо панель не перемкнулася, чесно скажу межу: фізичний пульт або Wake-on-LAN. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
+<button class=bigbtn onclick="tvRemote('sleep_panel')">Темний екран — заставка, менеджер живий</button><div class=btns><button class=ghost onclick="screenMode('black')">Чорна заставка</button><button class=ghost onclick="screenMode('clock')">Рухомий годинник-заставка</button></div><div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
+<div style="text-align:center;margin:10px 0"><div id=tvwrap style="background:#000;border-radius:12px"><button id=tvclose onclick="tvFullOff()">✕ Закрити</button><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none"></div>
+<div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button onclick="tvFull()">На весь екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
+<div style="display:grid;grid-template-columns:repeat(3,72px);gap:8px;justify-content:center">
+<span></span><button onclick="tvRemote('up')">▲</button><span></span>
+<button onclick="tvRemote('left')">◀</button><button onclick="tvRemote('ok')">OK</button><button onclick="tvRemote('right')">▶</button>
+<span></span><button onclick="tvRemote('down')">▼</button><span></span></div>
+<div class=btns style="justify-content:center"><button class=ghost onclick="tvRemote('back')">Назад</button><button class=ghost onclick="tvRemote('home')">Home</button><button class=ghost onclick="tvRemote('menu')">Menu</button><button class=ghost onclick="tvRemote('voldown')">Гучн −</button><button class=ghost onclick="tvRemote('mute')">Mute</button><button class=ghost onclick="tvRemote('volup')">Гучн +</button></div></div>
+<div class=card><h2>Діагностика GPU / відео</h2><div id=diag><div class=empty>Loading...</div></div></div>
+<div class=card><h2 data-uk="Додати застосунок" data-en="Add an app">Додати застосунок</h2>
+<div class=drop id=drop onclick="document.getElementById('file').click()"><b data-uk="Вибери застосунок або кинь сюди" data-en="Choose an app or drop it here">Вибери застосунок або кинь сюди</b>
+<small>APK, APKS, XAPK, APKM або бекап .ab &middot; 32-bit ARM</small></div>
+<input type=file id=file hidden>
+<div class=or data-uk="або за посиланням чи кодом Downloader" data-en="or from a link or Downloader code">або за посиланням чи кодом Downloader</div>
+<div class=urlrow><input type=text id=url placeholder="Link or code" autocapitalize=off autocomplete=off><button id=go data-uk="Встановити" data-en="Install">Встановити</button></div>
+<div class=prog id=prog><span id=pt>Working...</span><div class=bar><i></i></div><small style="color:var(--mut)" data-uk="Тримай ATL WebOS відкритим на телевізорі." data-en="Keep ATL WebOS open on the TV.">Тримай ATL WebOS відкритим на телевізорі.</small></div>
+<div class=msg id=msg></div></div>
+<div class=card><h2>DRM plugins</h2>
+<div class=drop id=drmdrop onclick="document.getElementById('drmfile').click()"><b>Choose a plugin bundle or drop it here</b>
+<small>.tar.gz, .tgz or .zip &middot; 32-bit ARM</small></div>
+<input type=file id=drmfile hidden>
+<div class=msg id=dmsg></div>
+<div id=drmplugins><div class=empty>Loading...</div></div>
+<div class=hint>Plugins contain native code and run inside your apps. Only install plugins from a trusted source. They apply the next time an app starts. A plugin marked "probe passed" is enabled for apps; if it cannot load or create an instance, the app falls back to ClearKey/L3 stub.</div></div>
+<div class=card><h2 data-uk="Каталог одним тапом" data-en="One-tap catalog">Каталог одним тапом</h2><div id=catalog><div class=empty>Loading...</div></div>
+<div id=alfabox></div><div class=btns><a class=btn href="/api/backup-all" data-uk="Бекап усіх застосунків" data-en="Back up all apps">Бекап усіх застосунків</a></div>
+<div class=hint data-uk="Бекап усіх: один архів з даними кожного застосунку. Файл містить ваші дані і токени, тримайте локально." data-en="Back up all: one archive with every app data. It holds your data and tokens, keep it local.">Бекап усіх: один архів з даними кожного застосунку. Файл містить ваші дані і токени, тримайте локально.</div></div>
+<div class=card><h2 data-uk="Встановити IPK (webOS)" data-en="Install an IPK (webOS)">Встановити IPK (webOS)</h2>
+<div class=drop id=ipkdrop onclick="document.getElementById('ipkfile').click()"><b data-uk="Вибери .ipk файл або кинь сюди" data-en="Choose an .ipk file or drop it here">Вибери .ipk файл або кинь сюди</b>
+<small data-uk="застосунок самого webOS; потрібен увімкнений Developer Mode на телевізорі" data-en="a webOS app itself; Developer Mode must be on on the TV">застосунок самого webOS; потрібен увімкнений Developer Mode на телевізорі</small></div>
+<input type=file id=ipkfile accept=".ipk,application/octet-stream" hidden>
+<div class=or data-uk="або за посиланням" data-en="or from a link">або за посиланням</div>
+<div class=urlrow><input type=text id=ipkurl placeholder="https://example.com/app.ipk"><button id=ipkgo data-uk="Скачати" data-en="Download">Скачати</button></div>
+<div id=ipkstaged></div>
+<div class=hint data-uk="Нічого не ставиться само: спочатку покажу назву, версію, розмір і sha256, встановлення тільки після твого підтвердження. При оновленні дані застосунку зберігаються." data-en="Nothing installs by itself: name, version, size and sha256 first, install only after your confirmation. App data is kept on update.">Нічого не ставиться само: спочатку покажу назву, версію, розмір і sha256, встановлення тільки після твого підтвердження. При оновленні дані застосунку зберігаються.</div></div>
+<div class=card id=pendcard hidden><h2 data-uk="Запити встановлення з застосунків" data-en="Install requests from apps">Запити встановлення з застосунків</h2><div id=pending></div></div>
+<div class="card gen" id=gen><div class=head onclick="$('gen').classList.toggle('open')"><div class=txt><h2 style="margin:0" data-uk="Загальні налаштування" data-en="General settings">Загальні налаштування</h2></div><div class=chev id=genchev></div></div>
+<div class=more id=genbody></div><div class=msg id=gmsg></div></div>
+<div class=card><h2 data-uk="Встановлені застосунки" data-en="Installed apps">Встановлені застосунки</h2><div id=apps><div class=empty>Loading...</div></div>
+<div id=legacy></div>
+<div class=foot><span class=hint data-uk="Проблема із застосунком? Відтвори її і натисни звіт." data-en="Problem with an app? Make it happen, then tap Get report.">Проблема із застосунком? Відтвори її і натисни звіт.</span><a class="btn ghost" href="/api/report?id=all" data-uk="Звіт по всіх" data-en="Report for all apps">Звіт по всіх</a> <button onclick="sendLog('all')" data-uk="Надіслати лог" data-en="Send log">Надіслати лог</button> <button class=bad onclick="rmAll()" data-uk="Видалити всі" data-en="Remove all apps">Видалити всі</button></div>
+<div class=msg id=rmsg></div><div id=sumwrap hidden><div class=sumbar><span class=t id=sumtitle>Summary</span><span><button id=sumcopy onclick="copyBox()">Copy</button><button class=ghost onclick="$('sumwrap').hidden=true">Hide</button></span></div><textarea id=sumbox readonly></textarea></div></div>
+<div class=card><h2 data-uk="Сховище" data-en="Storage">Сховище</h2><div id=storage><div class=empty>Loading...</div></div><div class=msg id=smsg></div>
+<div class=hint>Use a FAT32, exFAT or NTFS stick, plugged in after the TV has started. Apps moved to it need it to start.</div></div>
+<div class=card><h2 data-uk="Активність" data-en="Activity">Активність</h2><div class=log id=log></div></div>
+</div><script>@SCRIPT@</script></body></html>

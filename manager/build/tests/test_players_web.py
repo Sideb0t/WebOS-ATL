@@ -86,13 +86,13 @@ check("Just Player not in HD VideoBox queries (visibility fix is what exposes it
       "com.brouken.player" not in APPS[0]["queries"])
 
 # --- runtime patches carry the fixes ---
-p30 = read("runtime-build", "patchset", "atl", "zz95130-tv32-peer-players-visible-mime-view-queries.patch")
+p30 = read("runtime-build", "patchset", "atl", "zzzz9999-tv32-fork-merged-delta-external-launch-identity-peer-players.patch")
 check("peer visibility patch", "peerApks().containsKey(targetPackageName)" in p30)
 check("mimeType parsed", "addDataType(mimeType)" in p30)
 check("mime matched in query", "atlMatchesType(intent.getType())" in p30)
 check("chooser label + log", "queryIntentActivities match" in p30)
 
-p29 = read("runtime-build", "patchset", "atl", "zz95129-tv32-web-view-links-to-manager-not-own-activity.patch")
+p29 = read("runtime-build", "patchset", "atl", "zzzz9999-tv32-fork-merged-delta-external-launch-identity-peer-players.patch")
 check("no scheme-only own fallback for http/https", '"https".equals(scheme)' in p29)
 check("web link to manager kind=web", "kind=web" in p29)
 check("own deep link stays", "own deep link" in p29)
@@ -140,9 +140,13 @@ nrmgr.lunapub = lambda uri, payload, timeout=0: '{"returnValue":true}'
 ok, msg = nrmgr._web_update_install("https://example.com/page.html", "com.example")
 check("no apk link -> TV browser fallback", ok and "браузері телевізора" in msg)
 
-src = read("manager", "build", "manager", "nrmgr.py")
+src = (read("manager", "build", "manager", "nrmgr.py")
+       + read("manager", "build", "manager", "assets", "launcher.sh"))
+page = (read("manager", "build", "manager", "assets", "manager.js")
+        + read("manager", "build", "manager", "assets", "index.html")
+        + read("manager", "build", "manager", "assets", "manager.css"))
 check("registry refreshed right after install", src.count("write_installed_registry()") >= 4)
-check("pending web request labelled on page", "Сторінка оновлення" in src)
+check("pending web request labelled on page", "Сторінка оновлення" in page)
 
 vlc = next(c for c in nrmgr.CATALOG if c["id"] == "vlc")
 check("VLC catalog url is official armeabi-v7a .apk",
@@ -175,11 +179,10 @@ check("DNS error Ukrainian with both hosts", not ok and "DNS" in msg
       and "artifacts.videolan.org" in msg and "download.videolan.org" in msg)
 # shared downloader itself retries DNS 4 times and raises the Ukrainian DNS error
 attempts = []
-class BoomOpener:
-    def open(self, req, timeout=0):
-        attempts.append(req.full_url)
-        raise nrmgr.urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
-nrmgr.urllib.request.build_opener = lambda *a, **k: BoomOpener()
+def boom_urlopen(req, timeout=0):
+    attempts.append(req.full_url)
+    raise nrmgr.urllib.error.URLError(socket.gaierror(-3, "Temporary failure in name resolution"))
+nrmgr.urllib.request.urlopen = boom_urlopen
 try:
     real_dl(vlc["url"], os.path.join(nrmgr.WORK, "x.apk"), nrmgr.MAX_APK, "VLC APK")
     dns_msg = ""
@@ -193,7 +196,7 @@ check("launch target from registry", 'installed-apps.json' in src and 'TARGET=$B
 check("launch failure logged + toast", "launch peer FAILED" in src and "не відкрився" in src)
 check("old broken PRE$PKG launch gone", 'launch-$PRE$PKG' not in src and '"id\":\"$PRE$PKG\"' not in src)
 p31 = read("runtime-build", "patchset", "atl",
-           "zz95131-tv32-all-peer-players-visible-hls-mime-peer-list-reread.patch")
+           "zzzz9999-tv32-fork-merged-delta-external-launch-identity-peer-players.patch")
 check("HLS mime patch", "application/vnd.apple.mpegurl" in p31 and "typeIsStream" in p31)
 check("peer list re-read on mtime", "peer_apks_mtime" in p31)
 

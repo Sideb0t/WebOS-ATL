@@ -8,11 +8,11 @@ import tempfile
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "manager"))
 import nrmgr as m
 
-setup = m.RUN_SH[m.RUN_SH.index('P=$R/private'):m.RUN_SH.index('# problem reports (manager page')]
+setup = Path(m.__file__).parent / "assets" / "private-state.sh"
 
 
 def launch(root, ok=True):
-    result = subprocess.run(["sh", "-c", setup], env=dict(os.environ, R=str(root)),
+    result = subprocess.run(["sh", setup], env=dict(os.environ, R=str(root)),
                             stderr=subprocess.PIPE)
     assert (result.returncode == 0) == ok, result.stderr
 
@@ -45,6 +45,13 @@ with tempfile.TemporaryDirectory() as td:
     assert not m.upgrade_launcher_stamp(app)
     assert "fixperm" not in script.read_text()
     subprocess.run(["sh", "-n", str(script)], check=True)
+
+    # a folder the app cannot write to: the TV says so, the app has no log to say it in
+    locked, toast = root / "locked", root / "toast"
+    locked.mkdir(mode=0o555)
+    r = subprocess.run(["sh", "-c", 'title() { echo Demo; }; toast() { echo "$1" > "$T"; }; . "$0"', setup],
+                       env=dict(os.environ, R=str(locked), T=str(toast)), stderr=subprocess.DEVNULL)
+    assert r.returncode == 1 and "Demo cannot write to its folder" in toast.read_text()
 
     for scenario in ("new", "existing", "resume"):
         run = root / scenario

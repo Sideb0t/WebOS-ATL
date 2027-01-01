@@ -123,6 +123,87 @@ public class MainActivity extends Activity {
 		/* marker: the content's top-left corner, found in the screenshot by the harness */
 		View mk = new View(this); mk.setBackgroundColor(0xff123456); root.addView(mk, at(0, 0, 12, 12));
 
+		if ("spinners".equals(System.getenv("UITEST_CASE"))) {
+			Spinners.start(this);
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("focusframe".equals(System.getenv("UITEST_CASE"))) {
+			FocusFrame host = new FocusFrame(this);
+			root.addView(host, at(0, 40, 300, 300));
+			tile("focus-after-draw", 0, 40, 300, 300, 0x22cc66);
+			host.requestFocus();
+			android.view.Choreographer.getInstance().postFrameCallbackDelayed(host, 3000);
+			return;
+		}
+
+		if ("earlydialog".equals(System.getenv("UITEST_CASE"))) {
+			root.removeAllViews(); /* the marker is the dialog's */
+			EarlyDialog.show(this);
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("dialogbuffers".equals(System.getenv("UITEST_CASE"))) {
+			root.removeAllViews();
+			EarlyDialog.showOverChanges(this);
+			h.postDelayed(new Step(this, 99), 4500);
+			return;
+		}
+		if ("hiddenviews".equals(System.getenv("UITEST_CASE"))) {
+			new HiddenViews(this).start();
+			return;
+		}
+		if ("reusedbitmap".equals(System.getenv("UITEST_CASE"))) {
+			new ReusedBitmap(this).start();
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("pixelbuffer".equals(System.getenv("UITEST_CASE"))) {
+			new PixelBuffer(this).start();
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("refilledbitmap".equals(System.getenv("UITEST_CASE"))) {
+			RefilledBitmap.start(this, h, new Step(this, 99));
+			return;
+		}
+		if ("animations".equals(System.getenv("UITEST_CASE"))) {
+			new Animations(this).start();
+			return;
+		}
+		if ("layers".equals(System.getenv("UITEST_CASE"))) {
+			new Layers(this).start();
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("recordedviews".equals(System.getenv("UITEST_CASE"))) {
+			new RecordedViews(this).start();
+			h.postDelayed(new Step(this, 99), 3000);
+			return;
+		}
+		if ("typeface".equals(System.getenv("UITEST_CASE"))) {
+			new Bold(this).start();
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("text".equals(System.getenv("UITEST_CASE"))) {
+			new Text(this).start();
+			h.postDelayed(new Step(this, 99), 1500);
+			return;
+		}
+		if ("recordedsurface".equals(System.getenv("UITEST_CASE"))) {
+			new RecordedSurface(this).start(h);
+			return;
+		}
+		if ("recordedopengl".equals(System.getenv("UITEST_CASE"))) {
+			new RecordedSurface(this).startOpenGl(h);
+			return;
+		}
+		if ("growingopengl".equals(System.getenv("UITEST_CASE"))) {
+			new GrowingOpenGl(this).start(h);
+			return;
+		}
+
 		/* 1: setBackgroundColor on a draw()-overriding group before it is attached */
 		DrawGroup g1 = new DrawGroup(this); g1.setBackgroundColor(0xffff6600);
 		root.addView(g1, at(0, 40, 300, 300)); tile("group-bg-before-attach", 0, 40, 300, 300, 0xff6600);

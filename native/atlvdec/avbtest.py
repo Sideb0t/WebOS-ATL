@@ -24,7 +24,8 @@ the picture of the same instant is what a viewer gets.
 
 Pass: the clock held while the audio ran out and played on after; |offset| median within 5 ms and max within 20 ms, outside the first 0.5 s after each start; no frame or audio
 piece late in the pipeline; the position never goes back and moves within 5 ms of the clock between reads while
-playing; a second track while one plays is refused; a video with no audio track loads video only after the wait."""
+playing; a second track while one plays is refused; a video with no audio track loads video only after the wait, or as soon as
+its frames are shown in a row."""
 import os
 import shutil
 import socket
@@ -59,7 +60,7 @@ def build(tmp):
     exe, cli = os.path.join(tmp, "atlvdec-sfstub"), os.path.join(tmp, "avbclient")
     w = ["-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-Wno-format-truncation"]
     subprocess.check_call(["gcc"] + w + ["-DNDL_STUB", "-DSF_STUB", "-rdynamic", "-o", exe] +
-                          [os.path.join(HERE, f) for f in ("atlvdec.c", "sf.c", "caps.c", "ssguard.c", "ndl_stub.c", "sf_stub.c")] +
+                          [os.path.join(HERE, f) for f in ("atlvdec.c", "sf.c", "acb.c", "caps.c", "ssguard.c", "ndl_stub.c", "sf_stub.c")] +
                           ["-ldl", "-lpthread"])
     subprocess.check_call(["gcc"] + w + ["-o", cli, os.path.join(HERE, "avbclient.c"), os.path.join(HERE, "atl_avb.c"), "-lpthread"])
     return exe, cli
@@ -85,10 +86,11 @@ def open_msg(flags, fps_milli=FPS_MILLI):
     return o + b"\0" * (56 - len(o))
 
 
-def au(pts_us, nal=0x65):
+def au(pts_us, nal=0x65, size=None):
     """an AU whose NAL header is `nal` (0x65 IDR, 0x41 a reference P slice, 0x01 a B slice no frame refers to); the
-    stub reads the content pts from bytes 5..12"""
-    return b"\x00\x00\x00\x01" + bytes([nal]) + int(pts_us).to_bytes(8, "little", signed=True) + b"\x00" * 200
+    stub reads the content pts from bytes 5..12, and the picture's size if there is one"""
+    s = b"SIZE" + struct.pack("<HH", *size) if size else b""
+    return b"\x00\x00\x00\x01" + bytes([nal]) + int(pts_us).to_bytes(8, "little", signed=True) + s + b"\x00" * 200
 
 
 def connect(path):
@@ -169,10 +171,11 @@ class Player:
                 return
 
     def media_now_us(self):
+        before = time.monotonic_ns()
         pos_frames, _ = self.t.position()
         pos_us = pos_frames * 1e6 / RATE
         if self.playing:
-            self.clock.append((time.monotonic_ns(), pos_us))  # the track's own position (checked: smooth, forward)
+            self.clock.append(((before, time.monotonic_ns()), pos_us))  # the track's own position (checked: smooth, forward)
         if EXO_POLL:
             now = time.monotonic_ns()
             ts = getattr(self, "ts", None)
@@ -279,13 +282,25 @@ def analyse(logf, starts_ns, stops_ns=(), windows=()):
 
 
 def clock_check(samples):
-    back, worst = 0, 0.0
-    for (t0, p0), (t1, p1) in zip(samples, samples[1:]):
+    """(reads that went backwards, worst step off the clock in ms, times the position stood still for over 10 ms)"""
+    back, worst, stood, since = 0, 0.0, 0, None
+    pairs = list(zip(samples, samples[1:]))
+    still = [p1 == p0 > 0 for (_, p0), (_, p1) in pairs]
+    for k, (((_, a0), _), ((b1, _), _)) in enumerate(pairs):
+        since = (since or a0) if still[k] else None
+        if since and b1 - since > 10_000_000 and not (still[k - 1] and pairs[k - 1][1][0][0] - since > 10_000_000):
+            stood += 1
+    # a read takes until the client answers, longer on a busy machine: the position is from some time between its two
+    # times, and only what no time in between explains is the clock's
+    for k, (((b0, a0), p0), ((b1, a1), p1)) in enumerate(pairs):
         if p1 < p0:
             back += 1
-        if t1 - t0 < 50_000_000 and p0 > 0:  # consecutive reads while playing
-            worst = max(worst, abs((p1 - p0) - (t1 - t0) / 1000) / 1000)
-    return back, worst
+        if any(still[max(0, k - 1):k + 2]):
+            continue  # the sound ran out: it stops and goes on somewhere in these reads
+        if a1 - b0 < 50_000_000 and p0 > 0:  # consecutive reads while playing
+            step = (p1 - p0) * 1000
+            worst = max(worst, (step - (a1 - b0)) / 1e6, (b1 - a0 - step) / 1e6)
+    return back, worst, stood
 
 
 def main():
@@ -299,7 +314,7 @@ def main():
                ATLVDEC_SF_PAIR_MS="700", SFSTUB_RATE=os.environ.get("AVBTEST_RATE", "1.003"))
     err = open(os.path.join(tmp, "atlvdec.log"), "w")
     p = subprocess.Popen([exe, sock], env=env, stderr=err)
-    ok, notes = True, []
+    ok = True
     restarts, stops = [], []
     try:
         vs = connect(sock)
@@ -399,6 +414,27 @@ def main():
         send(vs, AVD_CLOSE)
         vs.close()
         time.sleep(0.3)
+        # frames shown in a row without a track: no sound will come, the Load does not wait to the end. One shown frame
+        # alone is what a player with sound does before its track is there
+        for frames, want in ((14, "no"), (1, "ok")):
+            vs = connect(sock)
+            send(vs, AVD_OPEN, open_msg(3))
+            result(vs)
+            t0 = time.monotonic_ns()
+            for i in range(14):
+                send(vs, AVD_FEED, au(int(i * FRAME_US)), int(i * FRAME_US))
+                if i < frames:
+                    send(vs, AVD_DUE, struct.pack("<q", t0 + int(i * FRAME_US * 1000) + 30000000), int(i * FRAME_US))
+                time.sleep(FRAME_US / 1e6)
+            t = Track(cli)
+            t.cmd("V " + sock)
+            r = t.cmd("O %d 2 %d %d" % (RATE, RATE // 4, ENC))
+            print("a track %.2f s after the OPEN, %d frames shown -> %s" % ((time.monotonic_ns() - t0) / 1e9, frames, r))
+            ok &= r == want
+            t.close()
+            send(vs, AVD_CLOSE)
+            vs.close()
+            time.sleep(0.3)
     finally:
         p.terminate()
         p.wait(5)
@@ -414,17 +450,17 @@ def main():
         else:
             cur.append((t_, q))
     segs.append(cur)
-    back, worst = 0, 0.0
+    back, worst, stood = 0, 0.0, 0
     for sgm in segs:
-        b, w = clock_check(sgm)
-        back, worst = back + b, max(worst, w)
+        b, w, s = clock_check(sgm)
+        back, worst, stood = back + b, max(worst, w), stood + s
     med = statistics.median(abs(v) for v in vals) if vals else 99
     mx = max(abs(v) for v in vals) if vals else 99
     print("A/V offset over %d markers (sound later = +): median |%.1f| ms, mean %+.1f ms, max |%.1f| ms; %d frames shown, "
           "%d late in the pipeline, %d from before a start shown, %d dropped by the app" % (
               len(vals), med, statistics.mean(vals) if vals else 0, mx, shown, late, early, getattr(pl, "dropped_app", 0)))
     print("  per second of content:", " ".join("%d:%+.1f" % (s, o) for o, s in offs))
-    print("position: %d reads, %d backwards, worst step off the clock %.2f ms" % (sum(len(s) for s in segs), back, worst))
+    print("position: %d reads, %d backwards, worst step off the clock %.2f ms, stood still %d times" % (sum(len(s) for s in segs), back, worst, stood))
     log = [l.strip() for l in open(os.path.join(tmp, "atlvdec.log")) if "Mode B" in l or "audio:" in l or "AOPEN" in l]
     for l in log[:24]:
         print("   ", l[:220])
@@ -432,6 +468,7 @@ def main():
     ran_out = [l for l in open(os.path.join(tmp, "atlvdec.log")) if "audio ran out" in l or "audio came again" in l]
     for l in ran_out[:4]:
         print("   ", l.strip()[:200])
+    ok &= stood <= sum("audio ran out" in l for l in ran_out)
     ok &= len(ran_out) >= 2 or os.environ.get("ATLVDEC_SF_UNDERRUN_MS") == "0"
     # with a stall the frames between the guessed start and the real one are shown (a guess cannot know them)
     # SFSTUB_PLAY_JUMP_MS: the stub's clock jumps past the first frames of each start, which come late (2 starts)

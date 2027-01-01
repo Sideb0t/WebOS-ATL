@@ -9,7 +9,7 @@
  * Here the outermost view of a window (WrapperWidget.c calls atlskia_root_begin/render/end around its snapshot) has
  * its whole widget tree snapshotted as usual, and the GSK render nodes GTK made are drawn by Skia into one surface,
  * which goes to GTK as one texture:
- *   - views that draw through SkiaCanvas record an SkPicture instead of drawing pixels (Ctx::pic): GTK gets a 1x1
+ *   - views that draw through SkiaCanvas record a drawable instead of drawing pixels (Ctx::pic): GTK gets a 1x1
  *     placeholder texture that carries the picture, and the picture is played back here at its place in the tree;
  *   - what GTK draws itself (labels, images, buttons, CSS backgrounds and borders, shadows) is drawn from its render
  *     nodes: colors, gradients, borders, textures, Pango glyphs (the same font file and glyph ids Pango chose), paths,
@@ -18,6 +18,7 @@
  *     texture, so the TV's video plane still shows through.
  * On the GPU the surface is one of up to three GL textures of the window's size, reused once GTK gives one back: some
  * 8 MB each at 1080p, whatever the number of views.
+ * The surface still has the last frame, so only the areas where the window's nodes changed are drawn again (Damage).
  * ==================================================================================================================== */
 
 enum {
@@ -137,8 +138,9 @@ struct Gsk {
 	P (*color_node_new)(const GRGBA *, const GRect *);
 	P (*composite_node_new)(P, P, int);
 	void (*node_unref)(P);
+	P (*node_ref)(P);
 	int (*opaque_rect)(P, GRect *);
-	unsigned q_pic = 0, q_font = 0;
+	unsigned q_pic = 0, q_font = 0, q_live = 0, q_layer = 0;
 };
 Gsk gsk;
 void *g_color_states[4]; /* GDK's color states, see col() */
@@ -274,6 +276,7 @@ bool gsk_ready()
 	S(append_node, "gtk_snapshot_append_node");
 	S(color_node_new, "gsk_color_node_new");
 	S(node_unref, "gsk_render_node_unref");
+	S(node_ref, "gsk_render_node_ref");
 #undef S
 #undef O
 	if (missing)
@@ -285,6 +288,8 @@ bool gsk_ready()
 		g_color_states[i] = get ? get() : nullptr;
 	}
 	gsk.q_pic = gsk.quark("atlskia-picture");
+	gsk.q_live = gsk.quark("atl-skia-live");
+	gsk.q_layer = gsk.quark("atl-skia-layer");
 	gsk.q_font = gsk.quark("atlskia-font");
 	gsk.state = 1;
 	return true;
@@ -328,11 +333,11 @@ sk_sp<SkImage> shared_image(void *texture, int w, int h)
 	return SkImages::RasterFromPixmap(pm, [](const void *, void *b) { gtk.bytes_unref(b); }, bytes);
 }
 
-/* ---- views' pictures: a 1x1 texture GTK keeps in the view's render node, carrying the SkPicture ---- */
+/* ---- views' pictures: a 1x1 texture GTK keeps in the view's render node, carrying its recording ---- */
 
-void pic_unref(P p) { ((SkPicture *)p)->unref(); }
+void pic_unref(P p) { ((SkDrawable *)p)->unref(); }
 
-void append_picture(Ctx *c, void *snapshot, sk_sp<SkPicture> pic, SkIRect at)
+void append_picture(Ctx *c, void *snapshot, sk_sp<SkDrawable> pic, SkIRect at)
 {
 	static const uint32_t clear = 0;
 	P bytes = gsk.bytes_new_static(&clear, 4);
@@ -341,7 +346,37 @@ void append_picture(Ctx *c, void *snapshot, sk_sp<SkPicture> pic, SkIRect at)
 	if (!tex)
 		return;
 	gsk.set_qdata_full(tex, gsk.q_pic, pic.release(), pic_unref);
+	if (c->live)
+		gsk.set_qdata_full(tex, gsk.q_live, (P)1, nullptr);
 	GRect r = {(float)at.fLeft, (float)at.fTop, (float)at.width(), (float)at.height()};
+	gtk.snapshot_append_texture(snapshot, tex, &r);
+	gtk.object_unref(tex);
+}
+
+/* ---- a view with a layer (View.setLayerType): the same kind of texture, carrying the view's render node and the
+ * layer's paint (WrapperWidget.c wrapper_widget_snapshot_layer) ---- */
+
+struct ViewLayer { P node; SkPaint paint; };
+
+EXPORT unsigned atlskia_blends(void) { return g_blends; }
+
+EXPORT void atlskia_append_layer(void *snapshot, void *node, int w, int h, const float *fp, const int *ip)
+{
+	static const uint32_t clear = 0;
+	P bytes = gsk.bytes_new_static(&clear, 4);
+	P tex = gtk.memory_texture_new(1, 1, G_MEMORY_B8G8R8A8_PREMULTIPLIED, bytes, 4);
+	gtk.bytes_unref(bytes);
+	if (!tex)
+		return;
+	ViewLayer *l = new ViewLayer{gsk.node_ref(node), SkPaint()};
+	if (fp && ip)
+		layer_paint(&l->paint, fp, ip);
+	gsk.set_qdata_full(tex, gsk.q_layer, l, [](P p) {
+		gsk.node_unref(((ViewLayer *)p)->node);
+		delete (ViewLayer *)p;
+	});
+	gsk.set_qdata_full(tex, gsk.q_live, (P)1, nullptr); /* what is live in it is not looked for */
+	GRect r = {0, 0, (float)w, (float)h};
 	gtk.snapshot_append_texture(snapshot, tex, &r);
 	gtk.object_unref(tex);
 }
@@ -434,11 +469,16 @@ void cairo_images_age()
 
 /* ---- render nodes -> Skia ---- */
 
+/* glyphs and antialiased edges may reach this far out of their node's bounds */
+constexpr float DAMAGE_EDGE = 3;
+
 struct Frame {
 	SkCanvas *k;
 	std::vector<SkIRect> holes; /* device rects a composite node cleared: video planes show through them */
 	int scale;
 	unsigned nodes = 0, pictures = 0, unknown = 0;
+	bool partial = false; /* only the changed area is drawn (the canvas is clipped to it) */
+	bool record = false;  /* into a recording: nothing is left out, its clip is not the screen's */
 };
 
 /* GTK 4.16+ keeps node colors as GdkColor (a GdkColorState pointer, then the four floats), and some getters (text
@@ -511,12 +551,21 @@ float sigma(float blur_radius) { return blur_radius / 2.0f; } /* GSK's blur radi
 
 void draw_texture(Frame &f, P texture, const SkRect &dst, const SkSamplingOptions &so)
 {
-	SkPicture *pic = (SkPicture *)gsk.get_qdata(texture, gsk.q_pic);
+	SkDrawable *pic = (SkDrawable *)gsk.get_qdata(texture, gsk.q_pic);
 	if (pic) {
 		f.pictures++;
 		f.k->save();
 		f.k->clipRect(dst);
-		f.k->drawPicture(pic);
+		f.k->drawDrawable(pic);
+		f.k->restore();
+		return;
+	}
+	if (ViewLayer *l = (ViewLayer *)gsk.get_qdata(texture, gsk.q_layer)) {
+		f.k->save();
+		f.k->clipRect(dst);
+		f.k->saveLayer(&dst, &l->paint);
+		draw_node(f, l->node);
+		f.k->restore();
 		f.k->restore();
 		return;
 	}
@@ -629,33 +678,28 @@ void draw_inset_shadow(Frame &f, P node)
 	f.k->restore();
 }
 
-void draw_text(Frame &f, P node)
+/* glyphs of a Pango font, placed as Pango placed them from (0, 0) on */
+sk_sp<SkTextBlob> glyph_blob(P pfont, const PGlyph *g, unsigned n)
 {
-	unsigned n = 0;
-	const PGlyph *g = gsk.text_glyphs(node, &n);
-	P pfont = gsk.text_font(node);
-	if (!g || !n || !pfont)
-		return;
 	FontInfo *fi = font_info(pfont);
 	if (!fi->tf || fi->size <= 0)
-		return;
-	const GPoint *off = gsk.text_offset(node);
+		return nullptr;
 	static thread_local std::vector<SkGlyphID> ids;
 	static thread_local std::vector<SkPoint> pos;
 	ids.clear();
 	pos.clear();
-	float x = off->x;
+	float x = 0;
 	for (unsigned i = 0; i < n; i++) {
 		uint32_t id = g[i].glyph;
 		/* PANGO_GLYPH_EMPTY and PANGO_GLYPH_UNKNOWN_FLAG glyphs (hex boxes) draw nothing here */
 		if (id != 0x0FFFFFFF && !(id & 0x10000000) && id <= 0xFFFF) {
 			ids.push_back((SkGlyphID)id);
-			pos.push_back({x + g[i].x_offset / 1024.0f, off->y + g[i].y_offset / 1024.0f});
+			pos.push_back({x + g[i].x_offset / 1024.0f, g[i].y_offset / 1024.0f});
 		}
 		x += g[i].width / 1024.0f;
 	}
 	if (ids.empty())
-		return;
+		return nullptr;
 	SkFont font(fi->tf, fi->size);
 	font.setSubpixel(true);
 	font.setEdging(SkFont::Edging::kAntiAlias);
@@ -664,10 +708,24 @@ void draw_text(Frame &f, P node)
 	const auto &run = b.allocRunPos(font, (int)ids.size());
 	memcpy(run.glyphs, ids.data(), ids.size() * sizeof(SkGlyphID));
 	memcpy(run.points(), pos.data(), pos.size() * sizeof(SkPoint));
+	return b.make();
+}
+
+void draw_text(Frame &f, P node)
+{
+	unsigned n = 0;
+	const PGlyph *g = gsk.text_glyphs(node, &n);
+	P pfont = gsk.text_font(node);
+	if (!g || !n || !pfont)
+		return;
+	sk_sp<SkTextBlob> blob = glyph_blob(pfont, g, n);
+	if (!blob)
+		return;
+	const GPoint *off = gsk.text_offset(node);
 	SkPaint p;
 	p.setAntiAlias(true);
 	p.setColor4f(col(gsk.text_color(node)));
-	f.k->drawTextBlob(b.make(), 0, 0, p);
+	f.k->drawTextBlob(blob, off->x, off->y, p);
 }
 
 bool is_color(P node, SkColor4f *c)
@@ -687,7 +745,7 @@ void draw_node(Frame &f, P node)
 	gsk.bounds(node, &gb);
 	SkRect b = rect(&gb);
 	int type = gsk.type(node);
-	if (type != N_CONTAINER && k->quickReject(b))
+	if (f.record ? false : f.partial ? k->quickReject(b.makeOutset(DAMAGE_EDGE, DAMAGE_EDGE)) : type != N_CONTAINER && k->quickReject(b))
 		return;
 	f.nodes++;
 	switch (type) {
@@ -1023,6 +1081,443 @@ void draw_node(Frame &f, P node)
 	}
 }
 
+/* ---- what changed between two frames of a window ----
+ * GTK keeps the render node of a widget that was not drawn again, so two frames share most of their nodes and comparing
+ * the trees is cheap: the same node is the same picture, and only where nodes differ the pixels do. The exception are
+ * views' pictures that hold live references (Compose's layers, video marks): g_live_gen counts their changes. */
+struct Damage {
+	std::vector<SkIRect> areas; /* device pixels, apart from each other */
+	SkIRect window;
+	bool live = false; /* live content changed since the older frame */
+	unsigned long epoch = 0; /* the buffer's: which nodes' notes about the older frame (AtlNode::shown) are about this buffer */
+	unsigned long walk = 0;  /* this comparison */
+	float light = 0; /* where the shadows' light is: over the middle of the window */
+	bool fresh = false; /* everything is new: only the nodes' notes are taken */
+	bool lost = false;  /* some could not be: none counts for the next frame */
+
+	void add(SkRect d)
+	{
+		if (d.isEmpty())
+			return;
+		d.outset(DAMAGE_EDGE, DAMAGE_EDGE);
+		if (d.intersect(SkRect::Make(window)))
+			add(d.roundOut());
+	}
+
+	void add(const SkM44 &m, const SkRect &clip, const SkRect &b)
+	{
+		SkRect d = m.asM33().mapRect(b);
+		if (!d.isFinite())
+			d = clip;
+		d.outset(DAMAGE_EDGE, DAMAGE_EDGE);
+		if (!d.intersect(clip))
+			return;
+		SkIRect i = d.roundOut();
+		if (i.intersect(window))
+			add(i);
+	}
+	/* Areas that overlap or lie close become one: each is a walk through the tree, small gaps cost less than that. At
+	 * most 6, then the two that waste least are joined. */
+	void add(SkIRect r)
+	{
+		for (size_t i = 0; i < areas.size();) {
+			if (SkIRect::Intersects(areas[i], r) || waste(areas[i], r) < 100000) {
+				r.join(areas[i]);
+				areas.erase(areas.begin() + i);
+				i = 0;
+			} else {
+				i++;
+			}
+		}
+		areas.push_back(r);
+		if (areas.size() <= 6)
+			return;
+		size_t a = 0, b = 1;
+		for (size_t i = 0; i < areas.size(); i++)
+			for (size_t j = i + 1; j < areas.size(); j++)
+				if (waste(areas[i], areas[j]) < waste(areas[a], areas[b]))
+					a = i, b = j;
+		r = areas[a];
+		r.join(areas[b]);
+		areas.erase(areas.begin() + b);
+		areas.erase(areas.begin() + a);
+		add(r);
+	}
+	static int64_t size(const SkIRect &r) { return (int64_t)r.width() * r.height(); }
+	static int64_t waste(const SkIRect &a, const SkIRect &b)
+	{
+		SkIRect both = a;
+		both.join(b);
+		return size(both) - size(a) - size(b);
+	}
+	void add(const SkM44 &m, const SkRect &clip, P node)
+	{
+		GRect b;
+		gsk.bounds(node, &b);
+		add(m, clip, rect(&b));
+	}
+};
+
+SkM44 transform_of(P node)
+{
+	alignas(16) unsigned char gm[64];
+	float m[16];
+	gsk.transform_to_matrix(gsk.tr_transform(node), gm);
+	gsk.matrix_to_float(gm, m);
+	return SkM44::ColMajor(m);
+}
+
+SkRect clip_of(const SkM44 &m, const SkRect &clip, const GRect *r)
+{
+	SkRect d = m.asM33().mapRect(rect(r));
+	if (!d.isFinite())
+		return clip;
+	d.outset(1, 1);
+	return d.intersect(clip) ? d : SkRect::MakeEmpty();
+}
+
+/* ---- the same inside views' recordings, whose render nodes change without their parents being recorded again (as
+ * Android's HWUI does it, but down to single operations: an app whose whole screen is one view, Jetpack Compose, moves a
+ * slider in the same recording as everything around it). Each node notes what the window shows of it. ---- */
+
+SkRect rec_new(Damage &d, Recording *r, const SkMatrix &m, const SkRect &clip);
+SkRect rec_diff(Damage &d, Recording *a, Recording *b, const SkMatrix &m, const SkRect &clip);
+
+/* the area of the node's shadow, which no clip of its own cuts */
+SkRect shadow_area(Damage &d, AtlNode *n, const SkMatrix &m, const SkRect &clip)
+{
+	SkPath ol;
+	float dp = n->f[NP_DENSITY] > 0 ? n->f[NP_DENSITY] : 1;
+	SkRect b;
+	if (!(n->flags & NF_SHADOW) || !(n->f[NP_Z] > 0) || !n->outline(&ol) || ol.isEmpty())
+		return SkRect::MakeEmpty();
+	if (!SkShadowUtils::GetLocalBounds(m, ol, SkPoint3::Make(0, 0, n->f[NP_Z]), SkPoint3::Make(d.light, 0, 500 * dp),
+	                                   800 * dp, SkShadowFlags::kTransparentOccluder_ShadowFlag, &b))
+		return clip;
+	return both(m.mapRect(b), clip);
+}
+
+SkRect node_clip(AtlNode *n, const SkMatrix &m, const SkRect &clip)
+{
+	SkRect c = n->cut();
+	if (n->layer)
+		c = both(c, SkRect::MakeWH(n->f[NP_W], n->f[NP_H]));
+	return both(clip, m.mapRect(c).makeOutset(1, 1));
+}
+
+bool node_seen(Damage &d, AtlNode *n)
+{
+	if (n->walk == d.walk)
+		return true;
+	n->old = n->epoch == d.epoch ? n->dev : SkRect::Make(d.window);
+	n->walk = d.walk;
+	return false;
+}
+
+/* a node that was not there, or looks different: its area now */
+SkRect node_new(Damage &d, AtlNode *n, SkMatrix m, const SkRect &clip)
+{
+	if (!node_seen(d, n))
+		n->dev = SkRect::MakeEmpty();
+	n->epoch = d.epoch;
+	n->keep();
+	if (!n->content || !(n->f[NP_ALPHA] > 0) || clip.isEmpty())
+		return SkRect::MakeEmpty();
+	m.preConcat(n->matrix());
+	SkRect b = shadow_area(d, n, m, clip);
+	b.join(rec_new(d, Recording::of(n->content.get()), m, node_clip(n, m, clip)));
+	n->dev.join(b); /* drawn twice in a window: both places */
+	return b;
+}
+
+/* a node in the same place of the same recording as in the last frame */
+SkRect node_diff(Damage &d, AtlNode *n, const SkMatrix &m, const SkRect &clip)
+{
+	if (clip.isEmpty())
+		return clip;
+	bool known = n->epoch == d.epoch && n->walk != d.walk;
+	if (!known || !n->same_props()) {
+		SkRect b = node_new(d, n, m, clip);
+		d.add(n->old);
+		d.add(n->dev);
+		return b;
+	}
+	node_seen(d, n);
+	if (!n->content || !(n->f[NP_ALPHA] > 0)) {
+		n->shown.content = n->content;
+		return SkRect::MakeEmpty();
+	}
+	SkMatrix in = SkMatrix::Concat(m, n->matrix());
+	SkRect b = shadow_area(d, n, in, clip);
+	sk_sp<SkDrawable> last = n->shown.content;
+	n->shown.content = n->content;
+	b.join(rec_diff(d, Recording::of(last.get()), Recording::of(n->content.get()), in, node_clip(n, in, clip)));
+	return n->dev = b;
+}
+
+SkRect kid_new(Damage &d, Recording *r, int i, const SkMatrix &m, const SkRect &clip)
+{
+	const Recording::Kid &k = r->kids[r->ops[i].kid];
+	SkRect c = both(clip, m.mapRect(r->bounds[i]));
+	AtlNode *n = AtlNode::of(k.d);
+	/* a blur brings in what lies outside of its clip */
+	SkRect b = n ? node_new(d, n, SkMatrix::Concat(m, k.m), k.filtered ? EVERYWHERE : c) : c;
+	return k.filtered ? c : b;
+}
+
+SkRect kid_diff(Damage &d, Recording *r, int i, const SkMatrix &m, const SkRect &clip)
+{
+	const Recording::Kid &k = r->kids[r->ops[i].kid];
+	SkRect c = both(clip, m.mapRect(r->bounds[i]));
+	AtlNode *n = AtlNode::of(k.d);
+	if (!n) { /* a video view's mark: it changes without notice */
+		c = both(c, SkMatrix::Concat(m, k.m).mapRect(k.d->getBounds()));
+		d.add(c);
+		return c;
+	}
+	if (!k.filtered)
+		return node_diff(d, n, SkMatrix::Concat(m, k.m), c);
+	Damage in = d;
+	in.areas.clear();
+	in.window = EVERYWHERE.roundOut();
+	node_diff(in, n, SkMatrix::Concat(m, k.m), EVERYWHERE);
+	if (!in.areas.empty())
+		d.add(c);
+	return c;
+}
+
+SkRect rec_new(Damage &d, Recording *r, const SkMatrix &m, const SkRect &clip)
+{
+	SkRect b = both(m.mapRect(r->own), clip);
+	for (int i = 0, n = r->kids.empty() ? 0 : (int)r->ops.size(); i < n; i++)
+		if (r->ops[i].kid >= 0)
+			b.join(kid_new(d, r, i, m, clip));
+	return b;
+}
+
+SkRect rec_diff(Damage &d, Recording *a, Recording *b, const SkMatrix &m, const SkRect &clip)
+{
+	SkRect area = both(m.mapRect(b->own), clip);
+	auto same = [&](int j) {
+		if (b->ops[j].kid >= 0)
+			area.join(kid_diff(d, b, j, m, clip));
+	};
+	int na = (int)a->ops.size(), nb = (int)b->ops.size(), head = 0, tail = 0;
+	if (a == b) {
+		if (!b->kids.empty())
+			for (int j = 0; j < nb; j++)
+				same(j);
+		return area;
+	}
+	/* What draws the same in the same place in both needs nothing. Else both its old and its new area are drawn again;
+	 * an operation that changes others (a clip, a move) has the area of all it changes. */
+	while (head < na && head < nb && same_op(*a, head, *b, head))
+		same(head++);
+	while (tail < na - head && tail < nb - head && same_op(*a, na - 1 - tail, *b, nb - 1 - tail))
+		same(nb - 1 - tail++);
+	auto gone = [&](int i) {
+		const Recording::Op &o = a->ops[i];
+		AtlNode *n = o.kid >= 0 && !a->kids[o.kid].filtered ? AtlNode::of(a->kids[o.kid].d) : nullptr;
+		if (n)
+			d.add(n->walk == d.walk ? n->old : n->epoch == d.epoch ? n->dev : SkRect::Make(d.window));
+		else
+			d.add(both(m.mapRect(a->bounds[i]), clip));
+	};
+	auto come = [&](int j) {
+		SkRect at = both(m.mapRect(b->bounds[j]), clip);
+		if (b->ops[j].kid >= 0)
+			area.join(at = kid_new(d, b, j, m, clip));
+		d.add(at);
+	};
+	int i = head, j = head, ea = na - tail, eb = nb - tail;
+	while (i < ea || j < eb) {
+		if (i < ea && j < eb && same_op(*a, i, *b, j)) {
+			i++;
+			same(j++);
+			continue;
+		}
+		/* one operation changed, or some came or went: up to 32, then two of the same again. Else all the rest is new. */
+		int p = ea - i, q = eb - j;
+		if (p && q && a->ops[i].type == b->ops[j].type)
+			p = q = 1;
+		else
+			for (int k = 1; k <= 32 && p == ea - i && q == eb - j; k++)
+				for (int x = 0; x <= k; x++)
+					if (i + x + 1 < ea && j + k - x + 1 < eb && same_op(*a, i + x, *b, j + k - x) &&
+					    same_op(*a, i + x + 1, *b, j + k - x + 1)) {
+						p = x, q = k - x;
+						break;
+					}
+		while (p--)
+			gone(i++);
+		while (q--)
+			come(j++);
+	}
+	return area;
+}
+
+Recording *recording_of(P texture)
+{
+	return Recording::of((SkDrawable *)gsk.get_qdata(texture, gsk.q_pic));
+}
+
+/* the same node in both frames: only live content in it can have changed */
+void damage_same(Damage &d, const SkM44 &m, const SkRect &clip, P n)
+{
+	if (!n || (!d.live && !d.fresh) || clip.isEmpty())
+		return;
+	switch (gsk.type(n)) {
+	case N_CONTAINER:
+		for (unsigned i = 0, c = gsk.cont_n(n); i < c; i++)
+			damage_same(d, m, clip, gsk.cont_child(n, i));
+		break;
+	case N_TRANSFORM:
+		damage_same(d, m * transform_of(n), clip, gsk.tr_child(n));
+		break;
+	case N_CLIP:
+		damage_same(d, m, clip_of(m, clip, gsk.clip_clip(n)), gsk.clip_child(n));
+		break;
+	case N_ROUNDED_CLIP:
+		damage_same(d, m, clip_of(m, clip, &gsk.rclip_clip(n)->bounds), gsk.rclip_child(n));
+		break;
+	case N_OPACITY:
+		damage_same(d, m, clip, gsk.op_child(n));
+		break;
+	case N_DEBUG:
+		damage_same(d, m, clip, gsk.debug_child(n));
+		break;
+	case N_SUBSURFACE:
+		damage_same(d, m, clip, gsk.sub_child(n));
+		break;
+	case N_TEXTURE: {
+		if (!gsk.get_qdata(gsk.tex(n), gsk.q_live))
+			break;
+		GRect r;
+		gsk.bounds(n, &r);
+		Recording *rec = recording_of(gsk.tex(n));
+		if (rec && d.fresh)
+			rec_new(d, rec, m.asM33(), clip_of(m, clip, &r));
+		else if (rec)
+			rec_diff(d, rec, rec, m.asM33(), clip_of(m, clip, &r));
+		else if (d.fresh)
+			d.lost = true;
+		else
+			d.add(m, clip, n);
+		break;
+	}
+	case N_COLOR: case N_LINEAR: case N_REP_LINEAR: case N_RADIAL: case N_REP_RADIAL: case N_CONIC: case N_BORDER:
+	case N_INSET: case N_OUTSET: case N_TEXT: case N_CAIRO: case N_TEXTURE_SCALE:
+		break;
+	default: /* effects: what is live in them is not looked for */
+		if (d.fresh)
+			d.lost = true;
+		else
+			d.add(m, clip, n);
+	}
+}
+
+/* a node that is new in the window */
+void damage_new(Damage &d, const SkM44 &m, const SkRect &clip, P n)
+{
+	d.add(m, clip, n);
+	d.fresh = true;
+	damage_same(d, m, clip, n);
+	d.fresh = false;
+}
+
+void damage(Damage &d, const SkM44 &m, const SkRect &clip, P a, P b)
+{
+	if (a == b) {
+		damage_same(d, m, clip, a);
+		return;
+	}
+	if (clip.isEmpty())
+		return;
+	int type = b ? gsk.type(b) : 0;
+	if (a && b && gsk.type(a) == type) {
+		switch (type) {
+		case N_CONTAINER: {
+			unsigned na = gsk.cont_n(a), nb = gsk.cont_n(b), head = 0, tail = 0;
+			if (na == nb) {
+				for (unsigned i = 0; i < nb; i++)
+					damage(d, m, clip, gsk.cont_child(a, i), gsk.cont_child(b, i));
+				return;
+			}
+			while (head < na && head < nb && gsk.cont_child(a, head) == gsk.cont_child(b, head))
+				damage_same(d, m, clip, gsk.cont_child(b, head++));
+			while (tail < na - head && tail < nb - head &&
+			       gsk.cont_child(a, na - 1 - tail) == gsk.cont_child(b, nb - 1 - tail))
+				damage_same(d, m, clip, gsk.cont_child(b, nb - 1 - tail++));
+			for (unsigned i = head; i < na - tail; i++)
+				d.add(m, clip, gsk.cont_child(a, i));
+			for (unsigned i = head; i < nb - tail; i++)
+				damage_new(d, m, clip, gsk.cont_child(b, i));
+			return;
+		}
+		case N_TRANSFORM: {
+			SkM44 ta = transform_of(a), tb = transform_of(b);
+			if (ta != tb)
+				break;
+			damage(d, m * tb, clip, gsk.tr_child(a), gsk.tr_child(b));
+			return;
+		}
+		case N_CLIP: {
+			const GRect *ca = gsk.clip_clip(a), *cb = gsk.clip_clip(b);
+			if (memcmp(ca, cb, sizeof *ca))
+				break;
+			damage(d, m, clip_of(m, clip, cb), gsk.clip_child(a), gsk.clip_child(b));
+			return;
+		}
+		case N_ROUNDED_CLIP: {
+			const GRRect *ca = gsk.rclip_clip(a), *cb = gsk.rclip_clip(b);
+			if (memcmp(ca, cb, sizeof *ca))
+				break;
+			damage(d, m, clip_of(m, clip, &cb->bounds), gsk.rclip_child(a), gsk.rclip_child(b));
+			return;
+		}
+		case N_OPACITY:
+			if (gsk.op_opacity(a) != gsk.op_opacity(b))
+				break;
+			damage(d, m, clip, gsk.op_child(a), gsk.op_child(b));
+			return;
+		case N_DEBUG:
+			damage(d, m, clip, gsk.debug_child(a), gsk.debug_child(b));
+			return;
+		case N_SUBSURFACE:
+			damage(d, m, clip, gsk.sub_child(a), gsk.sub_child(b));
+			return;
+		case N_COLOR: {
+			GRect ra, rb;
+			gsk.bounds(a, &ra);
+			gsk.bounds(b, &rb);
+			if (!memcmp(&ra, &rb, sizeof ra) && col(gsk.color(a)) == col(gsk.color(b)))
+				return;
+			break;
+		}
+		case N_TEXTURE: {
+			GRect ra, rb;
+			gsk.bounds(a, &ra);
+			gsk.bounds(b, &rb);
+			if (memcmp(&ra, &rb, sizeof ra))
+				break;
+			if (gsk.tex(a) != gsk.tex(b)) {
+				Recording *pa = recording_of(gsk.tex(a)), *pb = recording_of(gsk.tex(b));
+				if (!pa || !pb)
+					break;
+				rec_diff(d, pa, pb, m.asM33(), clip_of(m, clip, &rb));
+				return;
+			}
+			damage_same(d, m, clip, b);
+			return;
+		}
+		}
+	}
+	if (a)
+		d.add(m, clip, a);
+	if (b)
+		damage_new(d, m, clip, b);
+}
+
 /* ---- the window's surface ---- */
 
 bool g_root_alpha = getenv("ATL_SKIA_ROOT_ALPHA") != nullptr; /* test: always hand the window with alpha */
@@ -1037,6 +1532,36 @@ struct RootBuf {
 	int w, h;
 	int busy; /* textures of it that GTK holds */
 	unsigned long used; /* frame it was last drawn in */
+	const void *owner = nullptr; /* the view it shows (atlskia_root_owner); none once that left the screen */
+	/* what its pixels show: the window's node (a reference) and the state of live content then; no node: all is drawn */
+	P shown = nullptr;
+	unsigned long live = 0;
+	unsigned long epoch = 0; /* the nodes' notes (AtlNode::shown) with this number are about its pixels */
+	/* the texture GTK got of it last (a reference) and its format: the next one tells GTK where it differs, so GTK and
+	 * the compositor redraw no more than that either. Only with one buffer: with more, each has frames of its own. */
+	P tex = nullptr;
+	int format = 0;
+
+	void handed(P texture, int fmt)
+	{
+		if (texture)
+			gtk.object_ref(texture);
+		P old = tex;
+		tex = texture;
+		format = fmt;
+		if (old)
+			gtk.object_unref(old);
+	}
+	void show(P node, unsigned long gen)
+	{
+		if (node)
+			gsk.node_ref(node);
+		if (shown)
+			gsk.node_unref(shown);
+		shown = node;
+		live = gen;
+	}
+	~RootBuf() { show(nullptr, 0); }
 };
 std::vector<RootBuf *> g_rootbufs;
 /* one texture handed to GTK: its buffer and the fence of the frame drawn into it. The fence goes when GTK gives that
@@ -1066,40 +1591,52 @@ void root_bufs_back()
 	g_root_back.clear();
 }
 
-/* a free buffer of w x h, or a new one. Buffers of another size (a resized window, a closed popup) that went unused for
- * 30 frames are freed; several windows (an activity and its popup) each keep theirs. */
-RootBuf *root_buf(int w, int h)
+/* the view drawn next: an activity and a dialog over it can have the same size, and each needs a buffer of its own */
+const void *g_root_owner = nullptr;
+
+/* One buffer per window, drawn into while GTK still holds its last frame: the default when Skia draws in GTK's GL
+ * context, where GL runs Skia's drawing and GTK's in the order they were given, so GTK has finished with a frame
+ * before the next is drawn into the same buffer (on the TV's PowerVR a second 1080p buffer cost 17 MB: 8 MB of
+ * texture and as much again in the driver). GTK only samples it again if it redraws the window without a new frame,
+ * which then shows the new one. ATL_SKIA_ROOT_BUFFERS=1: always one; =2: two (GTK's last frame never drawn into). */
+bool root_one_buffer()
 {
+	static const char *nb = getenv("ATL_SKIA_ROOT_BUFFERS");
+	static const bool one = nb ? !strcmp(nb, "1") : g_gpu.shared_gtk;
+	return one;
+}
+
+/* the owner's buffer of w x h, one of that size that no view needs any more, or a new one. Several windows (an activity and
+ * its popup) each keep theirs. Buffers of a view that left the screen are freed, others of another size or view (a resized
+ * window) once they went unused for 30 frames. */
+RootBuf *root_buf(const void *owner, int w, int h)
+{
+	auto own = [&](RootBuf *b) { return b->owner == owner && b->w == w && b->h == h; };
+	auto gone = [&](RootBuf *b) { return owner && !b->owner; };
+	auto unused = [&](RootBuf *b) { return !own(b) && (gone(b) || g_root_frame - b->used > 30); };
+	for (RootBuf *b : g_rootbufs)
+		if (unused(b))
+			b->handed(nullptr, 0);
 	root_bufs_back();
 	RootBuf *pick = nullptr;
+	for (RootBuf *b : g_rootbufs)
+		if (own(b) && (!b->busy || root_one_buffer()) && (!pick || (pick->busy && !b->busy)))
+			pick = b;
 	size_t busy = 0;
 	for (auto it = g_rootbufs.begin(); it != g_rootbufs.end();) {
 		RootBuf *b = *it;
-		if (b->busy) {
+		if (!pick && b->w == w && b->h == h && (!b->busy || (root_one_buffer() && gone(b)))) {
+			pick = b;
+			b->show(nullptr, 0); /* another view's picture */
+			b->handed(nullptr, 0);
+		} else if (b->busy) {
 			busy++;
-		} else if (b->w == w && b->h == h) {
-			if (!pick)
-				pick = b;
-		} else if (g_root_frame - b->used > 30) {
+		} else if (unused(b)) {
 			delete b;
 			it = g_rootbufs.erase(it);
 			continue;
 		}
 		++it;
-	}
-	/* One buffer per window, drawn into while GTK still holds its last frame: the default when Skia draws in GTK's GL
-	 * context, where GL runs Skia's drawing and GTK's in the order they were given, so GTK has finished with a frame
-	 * before the next is drawn into the same buffer (on the TV's PowerVR a second 1080p buffer cost 17 MB: 8 MB of
-	 * texture and as much again in the driver). GTK only samples it again if it redraws the window without a new frame,
-	 * which then shows the new one. ATL_SKIA_ROOT_BUFFERS=1: always one; =2: two (GTK's last frame never drawn into). */
-	static const char *nb = getenv("ATL_SKIA_ROOT_BUFFERS");
-	static const bool single = nb ? !strcmp(nb, "1") : g_gpu.shared_gtk;
-	if (!pick && single) {
-		for (RootBuf *b : g_rootbufs)
-			if (b->w == w && b->h == h) {
-				pick = b;
-				break;
-			}
 	}
 	if (!pick) {
 		sk_sp<SkSurface> s = SkSurfaces::RenderTarget(g_gpu.gr.get(), skgpu::Budgeted::kNo,
@@ -1113,21 +1650,28 @@ RootBuf *root_buf(int w, int h)
 			fprintf(stderr, "atlskia: window buffers: %zu, GTK holds %zu\n", g_rootbufs.size(), busy);
 	}
 	pick->used = g_root_frame;
+	pick->owner = owner;
 	return pick;
 }
 
 /* memory low: buffers GTK does not hold are freed, but the one the next frame needs */
-/* After 2 s without a frame (a still window: most of a TV app's time) Skia's GPU cache goes: atlases of glyphs and
- * paths, scratch textures of layers, images (each kept texture also costing the PowerVR driver memory of its own).
- * The window's buffer stays. The next frame builds what it needs again. ATL_SKIA_IDLE_FREE=0: kept. */
+/* After 2 s without a frame the scratch textures of layers go, after 30 s (a still window: most of a TV app's time) all of
+ * Skia's GPU cache: atlases of glyphs and paths, images (each kept texture also costing the PowerVR driver memory of its
+ * own). Before 30 s someone is likely still choosing: the next key press would have to build it all again, in the first
+ * frame of its animation. The window's buffer stays. ATL_SKIA_IDLE_FREE=0: all is kept. */
 double g_root_last_ms = 0;
 bool g_idle_free_on = !(getenv("ATL_SKIA_IDLE_FREE") && !strcmp(getenv("ATL_SKIA_IDLE_FREE"), "0"));
 unsigned g_idle_free_src = 0;
 int idle_free(void *)
 {
-	if (now_ms() - g_root_last_ms < 2000)
+	static double scratch_gone = 0; /* the last frame before which they went */
+	double still = now_ms() - g_root_last_ms;
+	if (still < 2000 || (still < 30000 && scratch_gone == g_root_last_ms))
 		return 1;
-	g_idle_free_src = 0;
+	scratch_gone = g_root_last_ms;
+	bool all = still >= 30000;
+	if (all)
+		g_idle_free_src = 0;
 	/* Expire previous frames even when the compositor stopped asking for snapshots. */
 	for (auto it = g_cairo_images.begin(); it != g_cairo_images.end();) {
 		if (it->second.frame != g_root_frame)
@@ -1136,18 +1680,22 @@ int idle_free(void *)
 			++it;
 	}
 	if (g_gpu.state != 1 || !g_gpu.gr)
-		return 0;
+		return !all;
 	gpu_current();
-	size_t bytes = 0;
+	size_t bytes = 0, left = 0;
 	g_gpu.gr->getResourceCacheUsage(nullptr, &bytes);
 	long g0 = g_root_stats ? meminfo_mb("GPUTotal") : 0;
-	g_gpu.gr->freeGpuResources();
+	if (all)
+		g_gpu.gr->freeGpuResources();
+	else
+		g_gpu.gr->purgeUnlockedResources(GrPurgeResourceOptions::kScratchResourcesOnly);
+	g_gpu.gr->getResourceCacheUsage(nullptr, &left);
 	g_gpu.Flush();
 	gpu_done();
 	if (g_root_stats)
-		fprintf(stderr, "atlskia: window still: GPU cache of %zu KB freed, GPUTotal %ld -> %ld MB\n", bytes >> 10, g0,
+		fprintf(stderr, "atlskia: window still: GPU cache %zu -> %zu KB, GPUTotal %ld -> %ld MB\n", bytes >> 10, left >> 10, g0,
 		        meminfo_mb("GPUTotal"));
-	return 0;
+	return !all;
 }
 
 void idle_free_arm()
@@ -1166,6 +1714,11 @@ void root_trim()
 	if (g_gpu.state != 1)
 		return;
 	gpu_current();
+	root_bufs_back();
+	for (RootBuf *b : g_rootbufs) {
+		b->show(nullptr, 0);
+		b->handed(nullptr, 0);
+	}
 	root_bufs_back();
 	bool kept = false;
 	for (auto it = g_rootbufs.begin(); it != g_rootbufs.end();) {
@@ -1275,6 +1828,15 @@ void gpu_dump()
 /* the open holes of video views drawn into recordings under the window being drawn (x, y, w, h in its coordinates),
  * handed over by ATL just before atlskia_root_render (see VideoMark in atlskia.cpp) */
 std::vector<SkIRect> g_root_video_holes;
+std::vector<SkIRect> g_root_hole_areas; /* the same in pixels, while the window is drawn */
+
+bool over_video_hole(const SkIRect &dev)
+{
+	for (const SkIRect &h : g_root_hole_areas)
+		if (SkIRect::Intersects(h, dev))
+			return true;
+	return false;
+}
 
 EXPORT void atlskia_root_video_holes(const int *xywh, int n)
 {
@@ -1282,6 +1844,52 @@ EXPORT void atlskia_root_video_holes(const int *xywh, int n)
 	for (int i = 0; xywh && i < n; i++)
 		g_root_video_holes.push_back(SkIRect::MakeXYWH(xywh[4 * i], xywh[4 * i + 1], xywh[4 * i + 2], xywh[4 * i + 3]));
 }
+
+#ifdef ATL_SKIA_GPU
+/* ATL_SKIA_ROOT_PARTIAL=0: every frame is drawn whole; =1: only Skia's part of it is partial, GTK draws the window whole */
+int g_root_partial = getenv("ATL_SKIA_ROOT_PARTIAL") ? atoi(getenv("ATL_SKIA_ROOT_PARTIAL")) : 2;
+/* test: after a partial frame the window is drawn whole beside it, and the pixels are compared */
+bool g_root_check = getenv("ATL_SKIA_ROOT_CHECK") != nullptr;
+
+void root_check(SkSurface *shown, P node, int scale, const std::vector<SkIRect> &areas)
+{
+	static unsigned long frames = 0, bad = 0;
+	SkImageInfo info = shown->imageInfo();
+	sk_sp<SkSurface> s = SkSurfaces::RenderTarget(g_gpu.gr.get(), skgpu::Budgeted::kYes, info, 0, kTopLeft_GrSurfaceOrigin, nullptr);
+	if (!s)
+		return;
+	Frame f;
+	f.scale = scale;
+	f.k = s->getCanvas();
+	f.k->clear(SK_ColorTRANSPARENT);
+	f.k->scale(scale, scale);
+	draw_node(f, node);
+	int w = info.width(), h = info.height(), most = 0;
+	std::vector<uint8_t> a((size_t)w * h * 4), b(a.size());
+	if (!shown->readPixels(info, a.data(), w * 4, 0, 0) || !s->readPixels(info, b.data(), w * 4, 0, 0))
+		return;
+	SkIRect at = SkIRect::MakeEmpty();
+	unsigned long n = 0, missed = 0; /* missed: outside of what was drawn again */
+	for (int y = 0; y < h; y++)
+		for (int x = 0; x < w; x++) {
+			int worst = 0;
+			for (int c = 0; c < 4; c++)
+				worst = std::max(worst, std::abs(a[((size_t)y * w + x) * 4 + c] - b[((size_t)y * w + x) * 4 + c]));
+			most = std::max(most, worst);
+			if (worst > 3) {
+				n++;
+				missed += std::none_of(areas.begin(), areas.end(), [&](const SkIRect &r) { return r.contains(x, y); });
+				at.join(SkIRect::MakeXYWH(x, y, 1, 1));
+			}
+		}
+	frames++;
+	if (n)
+		bad++;
+	if (n || frames % 20 == 0)
+		fprintf(stderr, "atlskia: check: frame %lu, %zu areas: %lu pixels differ (at most %d, %lu outside) in %d,%d %dx%d; %lu of %lu frames differ\n",
+		        g_root_frame, areas.size(), n, most, missed, at.fLeft, at.fTop, at.width(), at.height(), bad, frames);
+}
+#endif
 
 bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 {
@@ -1296,6 +1904,7 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 			write(node, dump, nullptr);
 	}
 	int pw = w * scale, ph = h * scale;
+	std::vector<SkIRect> areas = {SkIRect::MakeWH(pw, ph)}; /* what is drawn */
 	Frame f;
 	f.scale = scale;
 	/* video views in recordings: their marks clear the pixels while the window is drawn, these keep its alpha */
@@ -1305,6 +1914,7 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 			f.holes.push_back(dev);
 	}
 	g_root_video_holes.clear();
+	g_root_hole_areas = f.holes;
 	GRect at = {0, 0, (float)w, (float)h};
 	bool done = false;
 #ifdef ATL_SKIA_GPU
@@ -1312,16 +1922,53 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 		gpu_current();
 		bool probe = g_root_stats; /* diagnostic GL flush and memory dumps only on request */
 		long g0 = probe ? meminfo_mb("GPUTotal") : 0;
-		RootBuf *rb = root_buf(pw, ph);
+		RootBuf *rb = root_buf(g_root_owner, pw, ph);
 		long g1 = probe ? meminfo_mb("GPUTotal") : 0;
 		if (rb) {
+			/* the buffer still has the window's last frame: only what changed since is drawn again. A window with a
+			 * video hole is drawn whole, since drawing it finds the holes. */
+			unsigned long gen = g_live_gen;
+			static unsigned long epochs = 0;
+			bool noted = false; /* the nodes in the window know what the buffer shows of them now */
+			if (g_root_partial && rb->shown && f.holes.empty()) {
+				Damage d;
+				d.epoch = rb->epoch;
+				d.walk = g_root_frame;
+				d.light = pw / 2.0f;
+				d.window = areas[0];
+				d.live = g_live_video || gen != rb->live;
+				damage(d, SkM44::Scale(scale, scale), SkRect::Make(d.window), rb->shown, node);
+				f.partial = d.areas.size() != 1 || d.areas[0] != d.window;
+				areas = d.areas;
+				noted = !d.lost;
+			}
+			if (!noted)
+				rb->epoch = ++epochs;
+			if (f.partial && areas.empty() && rb->tex) { /* asked for, but nothing looks different: the last frame again */
+				rb->show(node, gen);
+				if (g_root_check)
+					root_check(rb->surface.get(), node, scale, areas);
+				gtk.snapshot_append_texture(snapshot, rb->tex, &at);
+				done = true;
+			}
+		}
+		if (rb && !done) {
+			g_cull = f.partial ? rb->epoch : 0;
 			f.k = rb->surface->getCanvas();
-			f.k->clear(SK_ColorTRANSPARENT);
-			f.k->save();
-			f.k->scale(scale, scale);
-			draw_node(f, node);
-			f.k->restore();
+			for (const SkIRect &area : areas) {
+				f.k->save();
+				if (f.partial)
+					f.k->clipIRect(area);
+				f.k->clear(SK_ColorTRANSPARENT);
+				f.k->scale(scale, scale);
+				draw_node(f, node);
+				f.k->restore();
+			}
+			g_cull = 0;
 			g_gpu.gr->flushAndSubmit(rb->surface.get(), GrSyncCpu::kNo);
+			rb->show(f.holes.empty() ? node : nullptr, g_live_gen);
+			if (f.partial && g_root_check)
+				root_check(rb->surface.get(), node, scale, areas);
 			if (probe) {
 				g_gpu.Flush();
 				fprintf(stderr, "atlskia: frame %lu GPU memory: %ld MB at the start (%+ld since the last frame), %+ld for the "
@@ -1346,7 +1993,19 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 				GRect op;
 				bool opaque = f.holes.empty() && gsk.opaque_rect && gsk.opaque_rect(node, &op) && op.x <= 0 && op.y <= 0 &&
 				              op.x + op.w >= w && op.y + op.h >= h && !g_root_alpha;
-				g_gpu.b_format(bld, opaque ? 31 /* GDK_MEMORY_R8G8B8X8 */ : 2 /* GDK_MEMORY_R8G8B8A8_PREMULTIPLIED */);
+				int format = opaque ? 31 /* GDK_MEMORY_R8G8B8X8 */ : 2 /* GDK_MEMORY_R8G8B8A8_PREMULTIPLIED */;
+				g_gpu.b_format(bld, format);
+				bool tell = root_one_buffer() && g_root_partial > 1 && g_gpu.b_update_texture && g_gpu.b_update_region &&
+				            g_gpu.region_new && g_gpu.region_free;
+				if (tell && f.partial && rb->tex && rb->format == format) {
+					std::vector<int> r;
+					for (const SkIRect &a : areas)
+						r.insert(r.end(), {a.fLeft, a.fTop, a.width(), a.height()});
+					void *region = g_gpu.region_new(r.data(), (int)areas.size());
+					g_gpu.b_update_texture(bld, rb->tex);
+					g_gpu.b_update_region(bld, region);
+					g_gpu.region_free(region);
+				}
 				if (g_root_frame <= 2)
 					fprintf(stderr, "atlskia: window texture %s\n", opaque ? "opaque (RGBX)" : "with alpha");
 				if (rt->sync)
@@ -1357,6 +2016,8 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 					rb->busy++;
 					if (rt->sync)
 						g_root_fences++;
+					if (tell)
+						rb->handed(tex, format);
 					append_holes(f, snapshot);
 					gtk.snapshot_append_texture(snapshot, tex, &at);
 					gtk.object_unref(tex);
@@ -1367,6 +2028,8 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 					delete rt;
 				}
 			}
+			if (!done)
+				rb->handed(nullptr, 0); /* GTK did not get this frame: the next one's area does not start from its last */
 		}
 		gpu_done();
 		idle_free_arm();
@@ -1403,6 +2066,9 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 		fprintf(stderr, "atlskia: window %dx%d frame 1 drawn by Skia%s: %.1f ms\n", pw, ph, done ? " on the GPU" : "", now_ms() - t0);
 	if (g_root_stats) {
 		int bufs = 0, held = 0, cache_n = 0;
+		int64_t drawn = 0;
+		for (const SkIRect &a : areas)
+			drawn += Damage::size(a);
 		long fences = 0;
 		size_t cache_b = 0;
 #ifdef ATL_SKIA_GPU
@@ -1418,9 +2084,10 @@ bool root_draw(void *node, void *snapshot, int w, int h, int scale)
 			fprintf(stderr, "atlskia: GPU programs: %u from the disk cache, %u stored (%s)\n", g_disk_cache->loaded,
 			        g_disk_cache->stored, g_disk_cache->dir.c_str());
 #endif
-		fprintf(stderr, "atlskia: window %dx%d frame %lu drawn by Skia%s: %u nodes, %u view pictures, %u not drawable, %zu holes, "
+		fprintf(stderr, "atlskia: window %dx%d frame %lu drawn by Skia%s: %u nodes, %u view pictures, %u not drawable, %zu holes, %.1f %% of it in %zu areas, "
 		        "%.1f ms; buffers %d (GTK holds %d, fences %ld), GPU cache %d items %zu KB, images %zu KB, GPUTotal %ld MB\n",
 		        pw, ph, g_root_frame, done ? " on the GPU" : "", f.nodes, f.pictures, f.unknown, f.holes.size(),
+		        100.0 * drawn / ((double)pw * ph), areas.size(),
 		        now_ms() - t0, bufs, held, fences, cache_n, cache_b >> 10, g_image_bytes >> 10, meminfo_mb("GPUTotal"));
 	}
 	return true;
@@ -1441,6 +2108,24 @@ EXPORT void atlskia_root_end(void)
 {
 	if (g_root_depth > 0)
 		g_root_depth--;
+}
+
+/* the view whose render node atlskia_root_render gets next */
+EXPORT void atlskia_root_owner(const void *view)
+{
+#ifdef ATL_SKIA_GPU
+	g_root_owner = view;
+#endif
+}
+
+/* a view left the screen: the next one can have its buffer */
+EXPORT void atlskia_root_gone(const void *view)
+{
+#ifdef ATL_SKIA_GPU
+	for (RootBuf *b : g_rootbufs)
+		if (b->owner == view)
+			b->owner = nullptr;
+#endif
 }
 
 /* the window's render node drawn by Skia into `snapshot` as one texture (1); 0 if it could not be (the caller appends

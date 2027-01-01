@@ -496,7 +496,8 @@ static void unload(void)
 /* Stream ended (CLOSE / disconnect / replaced). ExoPlayer re-creates the codec when the app swaps or detaches its
  * Surface (SDK < 23 path) and waits only 2 s ("Detaching surface timed out"), but an NDL load takes ~2 s: so the
  * decoder stays loaded for ATLVDEC_LINGER seconds (default 3, 0 = unload at once) and an OPEN with the same codec
- * and size in that time reuses it (replies at once; the new codec's first AU carries csd, the decoder continues). */
+ * and size in that time reuses it (replies at once; the new codec's first AU carries csd, the decoder continues).
+ * Starfish takes another size too, a quality switch (sf.c, resize). */
 static double linger_s(void)
 {
 	const char *l = getenv("ATLVDEC_LINGER");
@@ -506,7 +507,8 @@ static void unload_later(const char *why)
 {
 	if (sf_mode) {
 		sf_hold(); /* the picture holds; a reuse continues the timeline */
-		if (linger_s() <= 0) {
+		/* still waiting for its audio track: nothing to keep, and the Load would run for a closed video */
+		if (linger_s() <= 0 || !sf_is_loaded()) {
 			sf_unload();
 			sf_mode = 0;
 			return;
@@ -581,8 +583,11 @@ static int write_full(int fd, const void *buf, size_t n)
 	return 0;
 }
 
+static int answered; /* a fresh process in mid-stream (sq_write): the client got its reply from the one before */
 static void reply(int fd, int status, const char *msg)
 {
+	if (answered && !status)
+		return;
 	struct {
 		struct avd_hdr h;
 		struct avd_result r;
@@ -601,8 +606,6 @@ static const char *backend_env(void)
 	return b && *b ? b : "auto";
 }
 
-/* Starfish for this OPEN? (protocol 2 client that feeds ahead, backend not forced to NDL, ATL window exported,
- * libplayerAPIs usable, codec reported by the TV); `why` says why not */
 /* VIDEO_EXPORT=0 with ATLVDEC_VIDEO_WINID_FILE: Starfish on this process's own LG-SDL video element, which xdgshim
  * imports into the ATL window with a punch-through (the CloudStream/wnk model; it shows the picture on webOS 10) */
 static int own_video_win(void)
@@ -611,17 +614,34 @@ static int own_video_win(void)
 	return f && *f;
 }
 
-static int want_starfish(const struct avd_open *o, char *why, size_t n)
+/* webOS 3 and 4: the compositor exports no window, ACB places the picture. On webOS 3 as long as LG's player works
+ * there (caps.h); ATLVDEC_LEGACY_ACB=0 leaves it out, 1 uses it whatever happened before. */
+static int legacy_plane(void)
+{
+	const char *opt = getenv("ATLVDEC_LEGACY_ACB");
+	if (caps.webos != 3)
+		return caps.webos == 4;
+	return opt && *opt ? !strcmp(opt, "1") : caps_player_ok();
+}
+/* Capability reporting and OPEN must agree on how to display the picture. */
+static int starfish_ready(char *why, size_t n)
 {
 	if (!caps.jail_ok)
 		return snprintf(why, n, "this TV's jail lacks /dev/rtkmem (Homebrew Channel 0.8+ repairs it)"), 0;
-	if (!(o->flags & AVD_OPEN_AHEAD))
-		return snprintf(why, n, "client feeds at release time (protocol 1)"), 0;
 	if (!strcmp(backend_env(), "ndl"))
 		return snprintf(why, n, "ATLVDEC_BACKEND=ndl"), 0;
-	if (!atlwin_file() && !own_video_win())
+	if (caps.webos == 3 && !legacy_plane()) /* no window will come: say so at once */
+		return snprintf(why, n, "LG's player is off on this TV"), 0;
+	if (!legacy_plane() && !atlwin_file() && !own_video_win())
 		return snprintf(why, n, "no exported ATL window (VIDEO_EXPORT off)"), 0;
-	if (sf_available(why, n))
+	return !sf_available(legacy_plane(), why, n);
+}
+
+static int want_starfish(const struct avd_open *o, char *why, size_t n)
+{
+	if (!(o->flags & AVD_OPEN_AHEAD))
+		return snprintf(why, n, "client feeds at release time (protocol 1)"), 0;
+	if (!starfish_ready(why, n))
 		return 0;
 	if (!sf_codec_ok(o->codec))
 		return snprintf(why, n, "codec %u not reported by this TV's decoder", o->codec), 0;
@@ -633,6 +653,7 @@ static int want_starfish(const struct avd_open *o, char *why, size_t n)
 static int g_ls = -1, g_als = -1;
 static char **g_argv;
 static void sq_drop(void);
+static int sq_write(FILE *f);
 static const char *pending_path(void)
 {
 	static char p[96];
@@ -643,7 +664,7 @@ static void fresh_exec(int cl, const struct avd_open *o)
 {
 	const char *pp = pending_path();
 	FILE *f = fopen(pp, "wb");
-	if (!f || fwrite(o, sizeof(*o), 1, f) != 1) {
+	if (!f || fwrite(o, sizeof(*o), 1, f) != 1 || (sf_resize_failed() && sq_write(f))) {
 		LOG("fresh process: cannot write %s: %s", pp, strerror(errno));
 		if (f)
 			fclose(f);
@@ -673,15 +694,21 @@ static void fresh_exec(int cl, const struct avd_open *o)
 	unlink(pp);
 }
 
+static struct avd_open last_open;
+static int ndl_ahead; /* the client feeds ahead, but its Starfish Load failed after the reply: see sf_check() */
+static int ndl_open(const struct avd_open *o, char *msg, size_t n);
+
 static void do_open(int fd, const struct avd_open *o)
 {
+	last_open = *o;
+	ndl_ahead = 0;
 	char msg[160] = "";
 	char why[160] = "";
 	if (want_starfish(o, why, sizeof(why))) {
 		if (sf_same_stream(o)) {
 			linger_on = 0;
 			sf_mode = 1;
-			sf_reuse();
+			sf_reuse(o);
 			atlwin_region_again();
 			reply(fd, 0, sf_is_mode_b() ? "ok starfish ahead audio (reused)" : "ok starfish ahead (reused)");
 			return;
@@ -689,8 +716,9 @@ static void do_open(int fd, const struct avd_open *o)
 		unload(); /* an NDL stream that lingers */
 		if (sf_need_fresh())
 			fresh_exec(fd, o); /* returns only if the re-exec failed */
-		const char *id = atlwin_id(5000);
-		if (!id && !atlwin_file()) {
+		int acb = legacy_plane();
+		const char *id = acb ? NULL : atlwin_id(5000);
+		if (!acb && !id && !atlwin_file()) {
 			/* No ATL window binding (run.sh VIDEO_EXPORT=0): the CloudStream/wnk model, Starfish on a video element
 			 * this process exports with LG's SDL (SDL_webOSCreateExportedWindow(0)), placed full screen; its id goes
 			 * to ATLVDEC_VIDEO_WINID_FILE for xdgshim's XDGSHIM_IMPORT punch-through. */
@@ -708,16 +736,21 @@ static void do_open(int fd, const struct avd_open *o)
 			if (own[0])
 				id = own;
 		}
-		if (id && !sf_open(o, id, msg, sizeof(msg))) {
+		if ((acb || id) && !sf_open(o, id, msg, sizeof(msg))) {
 			linger_on = 0;
 			sf_mode = 1;
 			LOG("OPEN -> Starfish (%s)", msg);
 			reply(fd, 0, msg);
 			return;
 		}
-		if (!id)
+		if (!acb && !id)
 			snprintf(msg, sizeof(msg), "no ATL window id");
-		LOG("Starfish failed: %s%s", msg, strcmp(backend_env(), "starfish") ? "; using NDL" : "");
+		else if (o->dolby_profile == 8 && sf_need_fresh()) { /* its Load was refused: as the HDR10, HLG or SDR it also is */
+			struct avd_open plain = *o;
+			plain.dolby_profile = 0;
+			fresh_exec(fd, &plain);
+		}
+		LOG("Starfish failed: %s%s", msg, caps.ndl_v2_ok && strcmp(backend_env(), "starfish") ? "; using NDL" : "");
 		if (!strcmp(backend_env(), "starfish")) {
 			reply(fd, -4, msg);
 			return;
@@ -728,31 +761,35 @@ static void do_open(int fd, const struct avd_open *o)
 	sf_mode = 0;
 	sf_unload();
 	msg[0] = 0;
+	int rc = ndl_open(o, msg, sizeof(msg));
+	reply(fd, rc, msg);
+}
+
+/* the stream on NDL: 0, or the error for the client and why */
+static int ndl_open(const struct avd_open *o, char *msg, size_t n)
+{
 	if (o->codec == AVD_CODEC_MPEG2 || o->codec == AVD_CODEC_VP8) { /* NDL has neither: ATL decodes it with FFmpeg */
 		LOG("%s needs the Starfish pipeline; refused", o->codec == AVD_CODEC_VP8 ? "VP8" : "MPEG-2");
-		reply(fd, -5, o->codec == AVD_CODEC_VP8 ? "VP8 only on Starfish" : "MPEG-2 only on Starfish");
-		return;
+		snprintf(msg, n, "%s only on Starfish", o->codec == AVD_CODEC_VP8 ? "VP8" : "MPEG-2");
+		return -5;
 	}
 	if (!caps.ndl_v2_ok) { /* atlvdec speaks NDL API v2 only; v1's same-named calls on webOS 4 kill the process */
-		snprintf(msg, sizeof(msg), "%s", !caps.jail_ok ? "jail lacks /dev/rtkmem" : caps.ndl == 1 ? "NDL API v1 only (webOS 4)" :
+		snprintf(msg, n, "%s", !caps.jail_ok ? "jail lacks /dev/rtkmem" : caps.ndl == 1 ? "NDL API v1 only (webOS 4)" :
 		         caps.ndl == 2 ? "NDL v2 needs webOS 5+" : "no NDL");
 		LOG("NDL refused: %s", msg);
-		reply(fd, -6, msg);
-		return;
+		return -6;
 	}
-	if (!p_Play && ndl_resolve(msg, sizeof(msg))) {
+	if (!p_Play && ndl_resolve(msg, n)) {
 		LOG("NDL unavailable: %s", msg);
-		reply(fd, -1, msg);
-		return;
+		return -1;
 	}
 	if (!ndl_inited) {
 		const char *appid = getenv("APPID");
 		int rc = p_Init(appid ? appid : "", release_cb);
 		LOG("NDL_DirectMediaInit(%s) = %d%s%s", appid ? appid : "", rc, rc ? " " : "", rc ? err() : "");
 		if (rc) {
-			snprintf(msg, sizeof(msg), "init %d %s", rc, err());
-			reply(fd, -2, msg);
-			return;
+			snprintf(msg, n, "init %d %s", rc, err());
+			return -2;
 		}
 		ndl_inited = 1;
 	}
@@ -761,8 +798,8 @@ static void do_open(int fd, const struct avd_open *o)
 	if (loaded && info.video.type == type && info.video.width == w && info.video.height == h) {
 		linger_on = 0;
 		LOG("OPEN reuses the loaded decoder (fed %lu)", nfeed);
-		reply(fd, 0, "ok (reused)");
-		return;
+		snprintf(msg, n, "ok (reused)");
+		return 0;
 	}
 	unload();
 	memset(&info, 0, sizeof(info));
@@ -772,11 +809,11 @@ static void do_open(int fd, const struct avd_open *o)
 	nfeed = nfail = 0;
 	int rc = load();
 	if (rc) {
-		snprintf(msg, sizeof(msg), "load %d %s", rc, err());
-		reply(fd, -3, msg);
-		return;
+		snprintf(msg, n, "load %d %s", rc, err());
+		return -3;
 	}
-	reply(fd, 0, "ok");
+	snprintf(msg, n, "ok");
+	return 0;
 }
 
 static long long mono_ns(void)
@@ -837,6 +874,13 @@ static void do_feed(void *buf, uint32_t len, long long due_ns, long long recv_ns
 	}
 	if (st.n >= 300)
 		pace_log();
+}
+
+/* NDL has no pause: its video plays while it is fed (Starfish tells the screen saver guard itself, sf.c) */
+static void ndl_guard(void)
+{
+	if (!sf_mode)
+		ssguard_state(loaded && st.last_ns && mono_ns() - st.last_ns < 5000000000LL);
 }
 
 static void pace_log(void)
@@ -1015,6 +1059,53 @@ static void sq_drop(void)
 		free(sq[i].buf);
 	sq_n = 0;
 }
+static void sf_feed_msg(void *buf, uint32_t len, int64_t pts);
+
+/* fresh_exec in mid-stream: the video's area and the AUs the client sent already, those the pipeline had first */
+static int sq_write(FILE *f)
+{
+	int a[4] = {0};
+	if (!sf_area_now(a))
+		memset(a, 0, sizeof(a));
+	struct avd_hdr h = {AVD_AREA, sizeof(a), 0};
+	int bad = fwrite(&h, sizeof(h), 1, f) != 1 || fwrite(a, sizeof(a), 1, f) != 1;
+	const void *b;
+	h.type = AVD_FEED;
+	for (int i = 0; !bad && sf_kept(i, &b, &h.len, &h.pts_us); i++)
+		bad = fwrite(&h, sizeof(h), 1, f) != 1 || fwrite(b, 1, h.len, f) != h.len;
+	for (int i = 0; !bad && i < sq_n; i++) {
+		h.len = sq[i].len, h.pts_us = sq[i].due;
+		bad = fwrite(&h, sizeof(h), 1, f) != 1 || fwrite(sq[i].buf, 1, h.len, f) != h.len;
+	}
+	return bad;
+}
+
+/* the fresh process reads them once its pipeline is open */
+static void sq_read(FILE *f)
+{
+	struct avd_hdr h;
+	int n = 0;
+	sf_behind();
+	while (sf_mode && fread(&h, sizeof(h), 1, f) == 1 && h.len <= AVD_MAX_PAYLOAD) {
+		char *b = calloc(1, h.len + 64);
+		if (!b || fread(b, 1, h.len, f) != h.len) {
+			free(b);
+			break;
+		}
+		if (h.type == AVD_AREA && h.len == 4 * sizeof(int)) {
+			int a[4];
+			memcpy(a, b, sizeof(a));
+			sf_area(a[0], a[1], a[2], a[3]);
+		} else if (h.type == AVD_FEED) {
+			sf_feed_msg(b, h.len, h.pts_us);
+			n++;
+		}
+		free(b);
+	}
+	if (n)
+		LOG("%d AUs handed over", n);
+}
+
 static void sq_run(void)
 {
 	int i = 0;
@@ -1032,7 +1123,7 @@ static void sq_run(void)
 }
 static void sf_feed_msg(void *buf, uint32_t len, int64_t pts)
 {
-	if (!sq_n && sf_feed(buf, len, pts) != 1)
+	if (!ndl_ahead && !sq_n && sf_feed(buf, len, pts) != 1)
 		return;
 	if (sq_n >= 600) { /* ~8 MB in the pipeline plus this: the decoder stopped taking data */
 		if (sq_drops++ % 100 == 0)
@@ -1056,6 +1147,59 @@ static void sf_feed_msg(void *buf, uint32_t len, int64_t pts)
 	}
 	memcpy(c, buf, len);
 	sq[sq_n++] = (struct pend){c, len, pts, 0};
+}
+
+/* The Load of a video that waited for its audio track runs after the client got its "ok ... ahead", as does the trial of
+ * the first video on webOS 3, so its failure cannot be answered any more: the picture stayed black. NDL plays the stream
+ * instead: its AUs, which come ahead of playback, wait in sq, and each frame the app releases feeds them up to that
+ * frame, as a protocol 1 client does. Without NDL the client is told, and decodes in software. */
+static int gave_up;
+static void sf_check(void)
+{
+	char msg[160] = "";
+	if (!sf_mode || !sf_load_failed())
+		return;
+	sf_unload();
+	sf_mode = 0;
+	int rc = ndl_open(&last_open, msg, sizeof(msg));
+	ndl_ahead = !rc;
+	LOG("Starfish failed after the OPEN: NDL %d %s", rc, msg);
+	if (rc) {
+		sq_drop();
+		memset(&info, 0, sizeof(info)); /* or every AU tried the Load again, which holds this thread up */
+		char why[160];
+		if (!caps.ndl_v2_ok && !starfish_ready(why, sizeof(why)))
+			caps_write("none");
+		gave_up = 1;
+	} else if (area.w > 0 && area.h > 0)
+		area_changed();
+}
+
+/* the pipeline this client took over shows nothing of its size: a fresh one, with what the client sent so far */
+static void resize_check(int cl)
+{
+	if (!sf_mode || !sf_resize_failed())
+		return;
+	if (cl >= 0)
+		fresh_exec(cl, &last_open);
+	sf_unload(); /* no client, or the re-exec failed */
+	sf_mode = 0;
+	gave_up = cl >= 0;
+}
+
+static void ahead_due(long long due, int64_t pts)
+{
+	int n = sq_n > 0;
+	for (int i = 0; i < sq_n; i++)
+		if (sq[i].due == pts)
+			n = i + 1;
+	next_due = smooth_due(due);
+	for (int i = 0; i < n; i++) {
+		feed_msg(sq[i].buf, sq[i].len);
+		free(sq[i].buf);
+	}
+	sq_n -= n;
+	memmove(sq, sq + n, sq_n * sizeof(*sq));
 }
 
 /* Mode B (proto.h): one audio track's connection on <socket>.a. A new connection waits for its AOPEN; if sf.c takes the
@@ -1106,6 +1250,7 @@ static void audio_msg(int *fd)
 		memcpy(&o, abuf, h.len < sizeof(o) ? h.len : sizeof(o));
 		char msg[160];
 		int rc = sf_mode ? sf_audio_open(&o, msg, sizeof(msg)) : (snprintf(msg, sizeof(msg), "no Starfish stream"), -1);
+		sf_check();
 		LOG("AOPEN %u Hz %u ch encoding %u -> %d %s", o.rate, o.channels, o.encoding, rc, msg);
 		reply(acn, rc, msg);
 		if (rc) {
@@ -1142,7 +1287,7 @@ static void audio_msg(int *fd)
 static void reply_hello(int fd)
 {
 	char why[160], msg[60];
-	int sf = caps.jail_ok && strcmp(backend_env(), "ndl") && (atlwin_file() || own_video_win()) && !sf_available(why, sizeof(why));
+	int sf = starfish_ready(why, sizeof(why));
 	if (sf)
 		snprintf(msg, sizeof(msg), "atlvdec 2 starfish %s", sf_codecs());
 	else
@@ -1218,6 +1363,7 @@ int main(int argc, char **argv)
 	int ls = -1, inherited_cl = -1;
 	struct avd_open pend;
 	int have_pend = 0;
+	FILE *more = NULL; /* and what came after it (sq_write) */
 	if (getenv("ATLVDEC_LISTEN_FD")) { /* re-exec'd by fresh_exec: same socket, same client, its OPEN */
 		ls = atoi(getenv("ATLVDEC_LISTEN_FD"));
 		inherited_cl = getenv("ATLVDEC_CLIENT_FD") ? atoi(getenv("ATLVDEC_CLIENT_FD")) : -1;
@@ -1226,7 +1372,7 @@ int main(int argc, char **argv)
 		if (f) {
 			memset(&pend, 0, sizeof(pend));
 			have_pend = fread(&pend, sizeof(pend), 1, f) == 1;
-			fclose(f);
+			more = f;
 		}
 		if (pp)
 			unlink(pp);
@@ -1273,7 +1419,20 @@ int main(int argc, char **argv)
 			sf_audio_clock_file(ck);
 	}
 	ssguard_start(a.sun_path, getenv("APPID")); /* screen saver guard while a video plays (ssguard.c) */
+	if (getenv("ATLVDEC_GUARD_ONLY")) { /* hardware video is off for this app: only the guard, for FLAG_KEEP_SCREEN_ON */
+		signal(SIGTERM, SIG_DFL);
+		signal(SIGINT, SIG_DFL);
+		for (;;)
+			pause();
+	}
 	caps_probe();
+	/* webOS 3.9: the picture through ACB works, but paired Starfish audio
+	 * repeatedly starves. Use the ordinary AudioTrack output unless the
+	 * setting says otherwise. */
+	if (caps.webos == 3 && legacy_plane() && getenv("ATLVDEC_SF_AUDIO") == NULL) {
+		setenv("ATLVDEC_SF_AUDIO", "0", 0);
+		LOG("legacy webOS 3 ACB: defaulting to separate AudioTrack output");
+	}
 #ifndef NDL_STUB
 	/* load libplayerAPIs and query the decoders now (~0.65 s on a 43UR7500): ATL waits only 300 ms for the HELLO
 	 * reply, and a first probe inside reply_hello missed that and sent VP9 to FFmpeg (seen on the TV 2026-11-02) */
@@ -1282,12 +1441,12 @@ int main(int argc, char **argv)
 	if (strcmp(backend_env(), "ndl") && caps.jail_ok && getenv("ATLVDEC_CAPS")) {
 #endif
 		char why[160];
-		if (sf_available(why, sizeof(why)))
+		if (sf_available(legacy_plane(), why, sizeof(why)))
 			LOG("starfish: not available at start (%s)", why);
 	}
 	{
 		char why[160];
-		int sf = caps.jail_ok && strcmp(backend_env(), "ndl") && (atlwin_file() || own_video_win()) && !sf_available(why, sizeof(why));
+		int sf = starfish_ready(why, sizeof(why));
 		caps_write(sf ? "starfish" : caps.ndl_v2_ok ? "ndl" : "none");
 	}
 	const char *early = getenv("ATLVDEC_EARLY");
@@ -1313,8 +1472,18 @@ int main(int argc, char **argv)
 	char *buf = NULL;
 	if (cl >= 0 && have_pend) {
 		LOG("OPEN (handed over) codec=%u %ux%u (protocol 2)", pend.codec, pend.width, pend.height);
+		int c = more ? fgetc(more) : EOF;
+		if (c != EOF)
+			ungetc(c, more), answered = 1;
 		do_open(cl, &pend);
+		if (answered && !sf_mode)
+			gave_up = 1; /* it feeds ahead, as Starfish takes it: it goes on in software */
+		else if (answered)
+			sq_read(more);
+		answered = 0;
 	}
+	if (more)
+		fclose(more);
 	while (!quit) {
 		struct pollfd p[5] = {{ls, POLLIN, 0}, {cl, POLLIN, 0}, {g_als, POLLIN, 0}, {acl, POLLIN, 0}, {acn, POLLIN, 0}};
 		int to = sdl_on || (area_set && area_step < 3) || getenv("ATLVDEC_AREA_FILE") ? 20 : linger_on ? 100 : -1;
@@ -1324,13 +1493,23 @@ int main(int argc, char **argv)
 		int sw = sf_mode ? (sq_n ? 10 : sf_wait_ms()) : -1;
 		if (sw >= 0 && (to < 0 || sw < to))
 			to = sw;
+		if (to < 0 && !sf_mode && loaded)
+			to = 1000; /* ndl_guard */
 		int n = poll(p, 5, to); /* negative fds are skipped */
 		pq_run();
 		if (sf_mode) {
 			sq_run();
 			sf_tick();
+			resize_check(cl);
+			sf_check();
 		}
+		if (gave_up && cl >= 0) {
+			reply(cl, -5, "the TV's player failed");
+			shutdown(cl, SHUT_RDWR); /* its end is read below */
+		}
+		gave_up = 0;
 		linger_tick();
+		ndl_guard();
 		area_tick();
 		area_file_tick();
 		sdl_pump();
@@ -1413,11 +1592,17 @@ int main(int argc, char **argv)
 				memset(&o, 0, sizeof(o));
 				memcpy(&o, buf, h.len < sizeof(o) ? h.len : sizeof(o));
 				static const char *cn[] = {"?", "h264", "hevc", "vp9", "av1", "mpeg2", "vp8"};
-				LOG("OPEN codec=%s %ux%u%s%s fps %.3f transfer %u primaries %u matrix %u%s%s (protocol %d)",
+				char dv[32] = "";
+				if (o.dolby_profile)
+					snprintf(dv, sizeof(dv), " Dolby Vision %u", o.dolby_profile);
+				char sdrm[80] = "";
+				if ((o.drm_flags & AVD_DRM_SECURE_PIPELINE) && o.drm_type[0])
+					snprintf(sdrm, sizeof(sdrm), " DRM=%s/%u", o.drm_type, o.svp_version);
+				LOG("OPEN codec=%s %ux%u%s%s fps %.3f transfer %u primaries %u matrix %u%s%s%s%s (protocol %d)",
 				    cn[o.codec <= AVD_CODEC_MAX ? o.codec : 0], o.width, o.height, o.flags & AVD_OPEN_AHEAD ? " ahead" : "",
 				    o.flags & AVD_OPEN_AUDIO ? " +audio" : "",
 				    o.fps_milli / 1000.0, o.transfer, o.primaries, o.matrix, o.full_range ? " full-range" : "",
-				    o.has_mastering ? " +mastering" : "", h.len > AVD_OPEN_V1_LEN ? 2 : 1);
+				    o.has_mastering ? " +mastering" : "", dv, sdrm, h.len > AVD_OPEN_V1_LEN ? 2 : 1);
 				pq_drop();
 				sq_drop();
 				pace_log();
@@ -1427,7 +1612,7 @@ int main(int argc, char **argv)
 				break;
 			}
 			case AVD_FEED:
-				if (sf_mode)
+				if (sf_mode || ndl_ahead)
 					sf_feed_msg(buf, h.len, h.pts_us);
 				else
 					feed_msg(buf, h.len);
@@ -1440,6 +1625,8 @@ int main(int argc, char **argv)
 				memcpy(&d, buf, h.len < sizeof(d) ? h.len : sizeof(d));
 				if (sf_mode)
 					sf_due(d, h.pts_us);
+				else if (ndl_ahead)
+					ahead_due(d, h.pts_us);
 				else
 					next_due = smooth_due(d);
 				break;
@@ -1471,10 +1658,12 @@ int main(int argc, char **argv)
 					break;
 				}
 				pq_drop();
+				sq_drop();
 				next_due = 0;
 				smooth_reset();
 				unload();
-				load();
+				if (info.video.type) /* 0: the stream has no decoder (sf_check) */
+					load();
 				break;
 			case AVD_CLOSE:
 				LOG("CLOSE");

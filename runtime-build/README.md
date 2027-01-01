@@ -4,7 +4,8 @@ Builds `runtime32.sqfs`: Android Translation Layer (ATL), ART, bionic_translatio
 armel softfp (armv7), with GTK 4 and the libraries they need, as a relocatable AppDir with a precompiled ART boot
 image. `../manager/build/build.sh` turns it into the no-root manager IPK.
 
-The build runs on GitHub Actions (`../.github/workflows/atl-build32.yml`) on one `ubuntu-24.04-arm` runner: its
+The build runs on GitHub Actions (`../.github/workflows/runtime.yml`, started by hand
+with `atl-build32.yml`) on one `ubuntu-24.04-arm` runner: its
 Neoverse N2 runs AArch32 natively, so there is no emulation.
 
 ## Inputs (`atl-build32.yml`)
@@ -40,8 +41,8 @@ Applied per component with `git apply`, in this order:
 1. `patches/oracle32/NNN-<comp>-*.patch`: build fixes for armel (table below);
 2. `patches/oracle32/webosatl/<comp>/`: the ATL WebOS TV series (0001–0044 and later);
 3. `patches/oracle32/after/<comp>/`: fixes on top of that series for the 32-bit build;
-4. `patchset/<comp>/`: the patch set (713 ATL, 40 bionic, 18 ART, 2 OpenSLES, 1 wolfSSL patches), in sorted order
-   (`z…` and `zz…` sort after the numbered ones).
+4. `patchset/<comp>/` in sorted filename order. The [ATL patch guide](patchset/atl/README.md) maps
+   patch numbers to subsystems and describes how to compare the resulting source trees.
 
 | patch | component | why |
 |---|---|---|
@@ -69,7 +70,8 @@ on top of `patch-tree.sh`'s checkout.
   version. Its GTK is rebuilt by `build/32/gtk/build-gtk.sh` (below).
 - `build/32/build-in-container.sh`: the component stages (checkouts of the exact `pins.env` commits).
 - `build/32/ci.sh`: the runner side: environment image, cache keys, per-component install capture, then the post
-  steps: StubGen (`build/32/stubgen/StubGen.java`), dx, `libatlbmpfix.so` (`build/32/bmpfix/`), `oracle/bundle32.sh`
+  steps: StubGen (`build/32/stubgen/StubGen.java`), dx, `libatlbmpfix.so` (`build/32/bmpfix/`: apps' JPEG, WebP and
+  PNG decoding; the package build replaces it with `bmpfix.sh`'s, whose libraries have NEON), `oracle/bundle32.sh`
   (AppDir, `runtime32/AppRun`) and `oracle/bootimage32.sh` (boot image, squashfs).
 - `build/32/oracle/`: the scripts and package list of the original Oracle build (`atl32-build` container) that CI
   reproduces, and `src-fingerprint.txt` (sha256 of every patched source file; the log says `identical to Oracle` or

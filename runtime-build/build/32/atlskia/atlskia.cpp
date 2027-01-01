@@ -16,6 +16,7 @@
  *
  * Built by runtime-build/build/32/atlskia/build32.sh (stage skia of build-in-container.sh): Skia is linked statically with hidden symbols.
  */
+#define SK_RELEASE /* as the library is built: Skia's own structures (src/core) differ in a debug build */
 #include <dlfcn.h>
 #include <sys/stat.h>
 #include <jni.h>
@@ -34,6 +35,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <optional>
 #include <vector>
 
 #include "include/core/SkBitmap.h"
@@ -68,6 +70,14 @@
 #include "include/ports/SkFontMgr_fontconfig.h"
 #include "include/ports/SkFontScanner_FreeType.h"
 #include "include/utils/SkShadowUtils.h"
+#include "src/core/SkRecord.h"
+#include "src/core/SkRecordCanvas.h"
+#include "src/core/SkRecordDraw.h"
+#include "src/core/SkRecordedDrawable.h"
+#include "src/core/SkRecords.h"
+#include "src/core/SkTextBlobPriv.h"
+#include "src/shaders/SkLocalMatrixShader.h"
+#include "src/shaders/SkShaderBase.h"
 #ifdef ATL_SKIA_GPU
 #include "include/gpu/ganesh/GrBackendSurface.h"
 #include "include/gpu/ganesh/GrDirectContext.h"
@@ -107,6 +117,7 @@ struct Gtk {
 	void *(*bytes_new_with_free_func)(const void *data, gsize size, void (*free_func)(gpointer), gpointer user) = nullptr;
 	void (*bytes_unref)(void *bytes) = nullptr;
 	void *(*object_get_data)(void *obj, const char *key) = nullptr;
+	void (*object_set_data_full)(void *obj, const char *key, void *data, void (*destroy)(gpointer)) = nullptr;
 	void *(*object_ref)(void *obj) = nullptr;
 	void (*object_unref)(void *obj) = nullptr;
 	void (*texture_download)(void *texture, unsigned char *data, gsize stride) = nullptr;
@@ -127,6 +138,7 @@ void gtk_load()
 	SYM(bytes_new_with_free_func, "g_bytes_new_with_free_func");
 	SYM(bytes_unref, "g_bytes_unref");
 	SYM(object_get_data, "g_object_get_data");
+	SYM(object_set_data_full, "g_object_set_data_full");
 	SYM(object_ref, "g_object_ref");
 	SYM(object_unref, "g_object_unref");
 	SYM(texture_download, "gdk_texture_download");
@@ -170,8 +182,8 @@ bool skpath_from_gsk(void *gsk_path, int fill_rule, SkPath *out)
 
 sk_sp<SkImage> shared_image(void *texture, int w, int h); /* atlroot.inc */
 
-/* GdkTexture -> SkImage, cached by texture pointer (GdkTextures are immutable; the cache holds a reference so the
- * pointer cannot be reused while its entry is alive). */
+/* GdkTexture -> SkImage for textures whose pixels had to be copied, cached by texture pointer (GdkTextures are immutable;
+ * the cache holds a reference so the pointer cannot be reused while its entry is alive). */
 struct ImageEntry {
 	void *texture;
 	sk_sp<SkImage> image;
@@ -183,11 +195,40 @@ size_t g_image_bytes = 0;
 size_t IMAGE_CACHE_LIMIT = 24u << 20; /* 12 MB on a TV with less than 2 GB (memory_limits) */
 pthread_mutex_t g_image_lock = PTHREAD_MUTEX_INITIALIZER;
 
+/* a frame of a video ("atl-video-frame"): shown until the next one, so in the cache it would only push out the app's
+ * images (1080p: 8 MB each). Its image lives as long as the texture, for redraws of the same frame. */
+sk_sp<SkImage> image_for_frame(void *texture)
+{
+	if (void *kept = gtk.object_get_data(texture, "atl-frame-image"))
+		return sk_ref_sp((SkImage *)kept);
+	int w = gtk.texture_get_width(texture), h = gtk.texture_get_height(texture);
+	sk_sp<SkImage> img = shared_image(texture, w, h);
+	if (!img) {
+		SkBitmap bm;
+		if (w <= 0 || h <= 0 || !bm.tryAllocPixels(SkImageInfo::MakeN32Premul(w, h)))
+			return nullptr;
+		gtk.texture_download(texture, (unsigned char *)bm.getPixels(), bm.rowBytes());
+		bm.setImmutable();
+		img = bm.asImage();
+	}
+	if (img)
+		gtk.object_set_data_full(texture, "atl-frame-image", SkRef(img.get()), [](gpointer p) { ((SkImage *)p)->unref(); });
+	return img;
+}
+
 sk_sp<SkImage> image_for_texture(void *texture)
 {
 	if (!texture || !gtk_ready())
 		return nullptr;
+	if (gtk.object_get_data && gtk.object_set_data_full && gtk.object_get_data(texture, "atl-video-frame"))
+		return image_for_frame(texture);
+	bool attach = gtk.object_get_data && gtk.object_set_data_full;
 	pthread_mutex_lock(&g_image_lock);
+	if (void *kept = attach ? gtk.object_get_data(texture, "atl-shared-image") : nullptr) {
+		sk_sp<SkImage> img = sk_ref_sp((SkImage *)kept);
+		pthread_mutex_unlock(&g_image_lock);
+		return img;
+	}
 	auto it = g_image_index.find(texture);
 	if (it != g_image_index.end()) {
 		g_images.splice(g_images.begin(), g_images, it->second);
@@ -196,30 +237,17 @@ sk_sp<SkImage> image_for_texture(void *texture)
 		return img;
 	}
 	int w = gtk.texture_get_width(texture), h = gtk.texture_get_height(texture);
-	sk_sp<SkImage> shared = shared_image(texture, w, h);
+	/* the texture's own bytes: the image lives as long as the texture and never keeps it. In the cache it did: pictures
+	 * the app had long dropped (frames it draws into bitmaps, covers scrolled away) stayed in memory, up to 256 of them */
+	if (sk_sp<SkImage> shared = shared_image(texture, w, h)) {
+		if (attach)
+			gtk.object_set_data_full(texture, "atl-shared-image", SkRef(shared.get()), [](gpointer p) { ((SkImage *)p)->unref(); });
+		pthread_mutex_unlock(&g_image_lock);
+		return shared;
+	}
 	/* A swapped EGL frame is never reused as another frame. Retaining
-	 * its texture can pin every buffer in the producer's three-buffer
-	 * pool. A shared 1080p readback also pins ~8 MB outside the byte limit. */
+	 * its texture can pin every buffer in the producer's three-buffer pool. */
 	bool transient = gtk.object_get_data && gtk.object_get_data(texture, "atl-egl-frame");
-	if (shared && transient) {
-		pthread_mutex_unlock(&g_image_lock);
-		return shared;
-	}
-	if (shared) {
-		/* the texture's own bytes: nothing is counted against the cache, which keeps a bounded number of them */
-		gtk.object_ref(texture);
-		g_images.push_front({texture, shared, 0});
-		g_image_index[texture] = g_images.begin();
-		while (g_images.size() > 256) {
-			ImageEntry &e = g_images.back();
-			g_image_bytes -= e.bytes;
-			g_image_index.erase(e.texture);
-			gtk.object_unref(e.texture);
-			g_images.pop_back();
-		}
-		pthread_mutex_unlock(&g_image_lock);
-		return shared;
-	}
 	SkBitmap bm;
 	if (w <= 0 || h <= 0 || !bm.tryAllocPixels(SkImageInfo::MakeN32Premul(w, h))) {
 		pthread_mutex_unlock(&g_image_lock);
@@ -364,6 +392,13 @@ void texbuf_release(void *p)
 }
 
 /* RAM of the machine (MB), from /proc/meminfo: 0 if unknown */
+double now_ms()
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
+}
+
 long meminfo_mb(const char *key)
 {
 	FILE *f = fopen("/proc/meminfo", "r");
@@ -595,7 +630,12 @@ struct Ctx {
 	 * stay alive the whole draw, so a picture started after a flush begins with the canvas' matrix, clips and saves */
 	bool pic = false;
 	std::unique_ptr<SkPictureRecorder> prec;
+	bool live = false; /* it recorded live references: the picture can change without being recorded again */
 };
+
+/* changes of live content (render nodes' properties and recordings); video marks change without notice */
+unsigned long g_live_gen = 0;
+bool g_live_video = false;
 
 int g_root_depth = 0; /* inside a window that Skia draws whole (atlroot.inc): views record pictures */
 void root_trim();
@@ -647,6 +687,10 @@ struct Gpu {
 	void (*b_format)(void *, int) = nullptr;
 	void (*b_sync)(void *, void *) = nullptr;
 	void *(*b_build)(void *, GDestroy, void *) = nullptr;
+	void (*b_update_texture)(void *, void *) = nullptr; /* optional, with b_update_region and the two of cairo */
+	void (*b_update_region)(void *, void *) = nullptr;
+	void *(*region_new)(const int *, int) = nullptr;
+	void (*region_free)(void *) = nullptr;
 	void (*push_clip)(void *, const GRect *) = nullptr;
 	void (*pop)(void *) = nullptr;
 	/* textures GTK gave back: their image and fence are dropped when our context is current again (GTK frees a
@@ -660,13 +704,6 @@ struct Gpu {
 	unsigned long views = 0, fl = 0;
 };
 Gpu g_gpu;
-
-double now_ms()
-{
-	struct timespec ts;
-	clock_gettime(CLOCK_MONOTONIC, &ts);
-	return ts.tv_sec * 1e3 + ts.tv_nsec / 1e6;
-}
 
 GrGLFuncPtr gl_get(void *, const char *name)
 {
@@ -836,6 +873,10 @@ bool gpu_ready()
 	GSYM(b_format, "gdk_gl_texture_builder_set_format");
 	GSYM(b_sync, "gdk_gl_texture_builder_set_sync");
 	GSYM(b_build, "gdk_gl_texture_builder_build");
+	GSYM(b_update_texture, "gdk_gl_texture_builder_set_update_texture");
+	GSYM(b_update_region, "gdk_gl_texture_builder_set_update_region");
+	GSYM(region_new, "cairo_region_create_rectangles");
+	GSYM(region_free, "cairo_region_destroy");
 	GSYM(push_clip, "gtk_snapshot_push_clip");
 	GSYM(pop, "gtk_snapshot_pop");
 #undef GSYM
@@ -1352,8 +1393,12 @@ sk_sp<SkShader> build_shader(const float *fp, const int *ip, void *texture)
 	return nullptr;
 }
 
+unsigned g_blends = 0; /* paints and colours with a blend mode so far, see atlskia_append_layer */
+
 void apply_paint(Ctx *c, const float *fp, const int *ip, void *texture)
 {
+	if (blend_from(ip[IP_BLEND]) != SkBlendMode::kSrcOver)
+		g_blends++;
 	SkPaint &p = c->paint;
 	p.reset();
 	p.setAntiAlias(fp[FP_AA] != 0);
@@ -1532,6 +1577,7 @@ jlong n_rec_create(JNIEnv *, jclass, jint w, jint h)
 	c->rec = std::make_unique<SkPictureRecorder>();
 	c->canvas = c->rec->beginRecording(SkRect::MakeWH(w, h));
 	c->active = true;
+	c->live = false;
 	return (jlong)(intptr_t)c;
 }
 
@@ -1567,6 +1613,7 @@ void n_draw_picture(JNIEnv *, jclass, jlong p, jlong pic)
 		return;
 	SkPicture *pc = (SkPicture *)(intptr_t)pic;
 	c->canvas->drawPicture(pc);
+	c->live = true; /* it may hold live references */
 	mark_dev_rect(c, pc->cullRect());
 }
 
@@ -1599,6 +1646,244 @@ jlong n_pic_texture(JNIEnv *, jclass, jlong pic, jint w, jint h)
 	return (jlong)(intptr_t)tex;
 }
 
+/* ---- recordings that can be compared: what differs between two of them, and where, decides which part of the window is
+ * drawn again (atlroot.inc rec_diff) ---- */
+
+/* SkRecordedDrawable keeps its record to itself */
+template <typename Tag, typename Tag::type M> struct Reach { friend typename Tag::type reach(Tag) { return M; } };
+struct RecordOf { typedef sk_sp<SkRecord> SkRecordedDrawable::*type; friend type reach(RecordOf); };
+struct ListOf { typedef std::unique_ptr<SkDrawableList> SkRecordedDrawable::*type; friend type reach(ListOf); };
+template struct Reach<RecordOf, &SkRecordedDrawable::fRecord>;
+template struct Reach<ListOf, &SkRecordedDrawable::fDrawableList>;
+
+const SkRect EVERYWHERE = SkRect::MakeLTRB(-(1 << 20), -(1 << 20), 1 << 20, 1 << 20);
+unsigned long g_cull = 0; /* only a part of the window is drawn: what lies outside is left out (its buffer's epoch) */
+
+SkRect both(SkRect a, const SkRect &b) { return a.intersect(b) ? a : SkRect::MakeEmpty(); }
+
+class Recording final : public SkDrawable {
+public:
+	struct Op { int type; const void *p; int kid; };
+	struct Kid { SkDrawable *d; SkMatrix m; bool filtered; }; /* a drawable in it; filtered: below a layer with an image filter */
+	std::vector<Op> ops;
+	std::vector<SkRect> bounds; /* where each operation has an effect, clipped, in the recording's coordinates */
+	std::vector<Kid> kids;
+	SkRect own = SkRect::MakeEmpty(); /* what it draws apart from its drawables */
+
+	explicit Recording(sk_sp<SkDrawable> d) : inner(std::move(d))
+	{
+		SkRecordedDrawable *r = (SkRecordedDrawable *)inner.get();
+		rec = (r->*reach(RecordOf())).get();
+		list = (r->*reach(ListOf())).get();
+		int n = rec->count();
+		ops.reserve(n);
+		bounds.resize(n);
+		std::vector<SkBBoxHierarchy::Metadata> meta(n);
+		SkRecordFillBounds(EVERYWHERE, *rec, bounds.data(), meta.data());
+		Track t;
+		for (int i = 0; i < n; i++) {
+			SkRect clip = t.clip; /* a clip changes what is drawn in the clip before it */
+			rec->visit(i, [&](const auto &op) { ops.push_back({op.kType, &op, -1}); t.see(op); });
+			if (ops[i].type == SkRecords::Restore_Type)
+				clip = t.clip;
+			SkRect &b = bounds[i];
+			if (b.fLeft <= b.fRight && b.fTop <= b.fBottom && !(b.isEmpty() && !meta[i].isDraw))
+				b.outset(0.5f, 0.5f); /* a line has no area of its own */
+			b = both(b, clip);
+			if (ops[i].type == SkRecords::DrawDrawable_Type) {
+				const SkRecords::DrawDrawable *op = (const SkRecords::DrawDrawable *)ops[i].p;
+				ops[i].kid = (int)kids.size();
+				kids.push_back({list->begin()[op->index], op->matrix ? SkMatrix::Concat(t.m, *op->matrix) : t.m, t.filter});
+			} else if (meta[i].isDraw) {
+				own.join(b);
+			}
+		}
+	}
+	const char *getTypeName() const override { return "AtlRecording"; }
+	static Recording *of(SkDrawable *d) { return d && d->getTypeName() && !strcmp(d->getTypeName(), "AtlRecording") ? (Recording *)d : nullptr; }
+
+private:
+	sk_sp<SkDrawable> inner;
+	const SkRecord *rec;
+	SkDrawableList *list;
+
+	/* matrix and clip while the operations go by */
+	struct Track {
+		SkMatrix m = SkMatrix::I();
+		SkRect clip = EVERYWHERE;
+		bool filter = false;
+		std::vector<std::pair<SkRect, bool>> saves;
+
+		void cut(const SkRect &r)
+		{
+			if (filter) /* what is clipped off there can still show through the filter of the layer */
+				return;
+			SkRect d = m.mapRect(r);
+			d.outset(1, 1);
+			clip = both(clip, d);
+		}
+		template <typename T> void see(const T &) {}
+		void see(const SkRecords::Save &) { saves.push_back({clip, filter}); }
+		void see(const SkRecords::SaveBehind &) { saves.push_back({clip, filter}); }
+		void see(const SkRecords::SaveLayer &op)
+		{
+			saves.push_back({clip, filter});
+			filter |= op.backdrop || op.filters.size() || (op.paint && op.paint->getImageFilter());
+		}
+		void see(const SkRecords::Restore &op)
+		{
+			m = op.matrix;
+			if (saves.empty())
+				return;
+			clip = saves.back().first;
+			filter = saves.back().second;
+			saves.pop_back();
+		}
+		void see(const SkRecords::SetMatrix &op) { m = op.matrix; }
+		void see(const SkRecords::SetM44 &op) { m = op.matrix.asM33(); }
+		void see(const SkRecords::Concat &op) { m.preConcat(op.matrix); }
+		void see(const SkRecords::Concat44 &op) { m.preConcat(op.matrix.asM33()); }
+		void see(const SkRecords::Scale &op) { m.preScale(op.sx, op.sy); }
+		void see(const SkRecords::Translate &op) { m.preTranslate(op.dx, op.dy); }
+		void see(const SkRecords::ClipRect &op) { if (op.opAA.op() == SkClipOp::kIntersect) cut(op.rect); }
+		void see(const SkRecords::ClipRRect &op) { if (op.opAA.op() == SkClipOp::kIntersect) cut(op.rrect.rect()); }
+		void see(const SkRecords::ClipPath &op)
+		{
+			if (op.opAA.op() == SkClipOp::kIntersect && !op.path.isInverseFillType())
+				cut(op.path.getBounds());
+		}
+		void see(const SkRecords::ResetClip &) { clip = EVERYWHERE; }
+	};
+
+	SkRect onGetBounds() override { return EVERYWHERE; }
+
+	void onDraw(SkCanvas *k) override
+	{
+		SkRecords::Draw draw(k, nullptr, list ? list->begin() : nullptr, list ? list->count() : 0);
+		SkRect at = g_cull ? k->getLocalClipBounds() : EVERYWHERE;
+		for (int i = 0, n = rec->count(); i < n; i++)
+			if (!g_cull || SkRect::Intersects(bounds[i], at))
+				rec->visit(i, draw);
+	}
+};
+
+sk_sp<SkDrawable> finish_recording(SkPictureRecorder *r)
+{
+	sk_sp<SkDrawable> d = r->finishRecordingAsDrawable();
+	return d ? sk_make_sp<Recording>(std::move(d)) : nullptr;
+}
+
+/* the same effect made anew for every frame, as apps do with gradients and tints */
+bool same_effect(const SkFlattenable *a, const SkFlattenable *b)
+{
+	if (a == b)
+		return true;
+	if (!a || !b || !a->getTypeName() || !b->getTypeName() || strcmp(a->getTypeName(), b->getTypeName()))
+		return false;
+	sk_sp<SkData> da = a->serialize(), db = b->serialize();
+	return da && db && da->equals(db.get());
+}
+
+/* gradients only: comparing an image's bytes costs more than drawing it */
+bool is_gradient(const SkShader *s)
+{
+	if (as_SB(s)->type() == SkShaderBase::ShaderType::kLocalMatrix) {
+		sk_sp<SkShader> in = ((const SkLocalMatrixShader *)s)->wrappedShader();
+		return in && as_SB(in.get())->type() == SkShaderBase::ShaderType::kGradientBase;
+	}
+	return as_SB(s)->type() == SkShaderBase::ShaderType::kGradientBase;
+}
+
+bool same_paint(const SkPaint &a, const SkPaint &b)
+{
+	if (a == b)
+		return true;
+	SkShader *sa = a.getShader(), *sb = b.getShader();
+	if (sa != sb && (!sa || !sb || !is_gradient(sa) || !is_gradient(sb)))
+		return false;
+	SkPaint x = a, y = b;
+	for (SkPaint *p : {&x, &y}) {
+		p->setShader(nullptr);
+		p->setColorFilter(nullptr);
+		p->setMaskFilter(nullptr);
+		p->setPathEffect(nullptr);
+	}
+	return x == y && same_effect(sa, sb) && same_effect(a.getColorFilter(), b.getColorFilter()) &&
+	       same_effect(a.getMaskFilter(), b.getMaskFilter()) && same_effect(a.getPathEffect(), b.getPathEffect()) &&
+	       same_effect(a.getImageFilter(), b.getImageFilter());
+}
+
+bool same_paint(const SkPaint *a, const SkPaint *b) { return a == b || (a && b && same_paint(*a, *b)); }
+bool same_rect(const SkRect *a, const SkRect *b) { return a == b || (a && b && *a == *b); }
+
+bool same_text(const SkTextBlob *a, const SkTextBlob *b)
+{
+	if (a == b)
+		return true;
+	SkTextBlobRunIterator x(a), y(b);
+	static const int per[] = {0, 1, 2, 4}; /* numbers a glyph's position takes, by kind */
+	for (; !x.done() && !y.done(); x.next(), y.next()) {
+		uint32_t n = x.glyphCount();
+		if (n != y.glyphCount() || x.positioning() != y.positioning() || x.offset() != y.offset() || !(x.font() == y.font()) ||
+		    memcmp(x.glyphs(), y.glyphs(), n * sizeof(SkGlyphID)) ||
+		    memcmp(x.pos(), y.pos(), n * per[x.positioning()] * sizeof(SkScalar)))
+			return false;
+	}
+	return x.done() && y.done();
+}
+
+bool same_clip(const SkRecords::ClipOpAndAA &a, const SkRecords::ClipOpAndAA &b) { return a.op() == b.op() && a.aa() == b.aa(); }
+
+/* do two operations draw the same, in the same place? "No" is always safe: their area is drawn again. */
+bool same_op(const Recording &a, int i, const Recording &b, int j)
+{
+	const Recording::Op &x = a.ops[i], &y = b.ops[j];
+	if (x.type != y.type)
+		return false;
+	/* what a save, a move or a clip has an effect on is compared by itself */
+	if (x.type >= SkRecords::DrawArc_Type && a.bounds[i] != b.bounds[j])
+		return false;
+	if (x.p == y.p)
+		return true;
+#define OP(T) case SkRecords::T##_Type: { const SkRecords::T &p = *(const SkRecords::T *)x.p, &q = *(const SkRecords::T *)y.p; (void)p; (void)q; return
+	switch (x.type) {
+	OP(NoOp) true; }
+	OP(Save) true; }
+	OP(ResetClip) true; }
+	OP(Restore) p.matrix == q.matrix; }
+	OP(SaveLayer) same_rect(p.bounds, q.bounds) && same_paint(p.paint, q.paint) && p.backdrop == q.backdrop && !p.filters.size() &&
+	              !q.filters.size() && p.saveLayerFlags == q.saveLayerFlags; }
+	OP(SetMatrix) p.matrix == q.matrix; }
+	OP(SetM44) p.matrix == q.matrix; }
+	OP(Concat) p.matrix == q.matrix; }
+	OP(Concat44) p.matrix == q.matrix; }
+	OP(Translate) p.dx == q.dx && p.dy == q.dy; }
+	OP(Scale) p.sx == q.sx && p.sy == q.sy; }
+	OP(ClipRect) p.rect == q.rect && same_clip(p.opAA, q.opAA); }
+	OP(ClipRRect) p.rrect == q.rrect && same_clip(p.opAA, q.opAA); }
+	OP(ClipPath) p.path == q.path && same_clip(p.opAA, q.opAA); }
+	OP(DrawArc) p.oval == q.oval && p.startAngle == q.startAngle && p.sweepAngle == q.sweepAngle && p.useCenter == q.useCenter &&
+	            same_paint(p.paint, q.paint); }
+	OP(DrawDRRect) p.outer == q.outer && p.inner == q.inner && same_paint(p.paint, q.paint); }
+	OP(DrawDrawable) a.kids[x.kid].d == b.kids[y.kid].d && a.kids[x.kid].m == b.kids[y.kid].m; }
+	OP(DrawImage) p.image->uniqueID() == q.image->uniqueID() && p.left == q.left && p.top == q.top && p.sampling == q.sampling &&
+	              same_paint(p.paint, q.paint); }
+	OP(DrawImageRect) p.image->uniqueID() == q.image->uniqueID() && p.src == q.src && p.dst == q.dst && p.sampling == q.sampling &&
+	                  p.constraint == q.constraint && same_paint(p.paint, q.paint); }
+	OP(DrawOval) p.oval == q.oval && same_paint(p.paint, q.paint); }
+	OP(DrawPaint) same_paint(p.paint, q.paint); }
+	OP(DrawPath) p.path == q.path && same_paint(p.paint, q.paint); }
+	OP(DrawPicture) p.picture == q.picture && p.matrix == q.matrix && same_paint(p.paint, q.paint); }
+	OP(DrawPoints) p.mode == q.mode && p.count == q.count && !memcmp(p.pts.data(), q.pts.data(), p.count * sizeof(SkPoint)) &&
+	               same_paint(p.paint, q.paint); }
+	OP(DrawRRect) p.rrect == q.rrect && same_paint(p.paint, q.paint); }
+	OP(DrawRect) p.rect == q.rect && same_paint(p.paint, q.paint); }
+	OP(DrawTextBlob) p.x == q.x && p.y == q.y && same_paint(p.paint, q.paint) && same_text(p.blob.get(), q.blob.get()); }
+	default: return false;
+	}
+#undef OP
+}
+
 /* ---- render nodes: android.graphics.RenderNode, which Jetpack Compose records each graphics layer into ----
  * With ATL_SKIA=1 a node records its content with Skia, into a drawable that keeps its child nodes as live references
  * (as Android's HWUI does): a child that only moves, scales or fades is drawn with its new properties without its
@@ -1608,6 +1893,9 @@ enum { NP_LEFT, NP_TOP, NP_W, NP_H, NP_TX, NP_TY, NP_SX, NP_SY, NP_ROT, NP_PX, N
 	NP_CL, NP_CT, NP_CR, NP_CB, NP_OL, NP_OT, NP_OR, NP_OB, NP_ORAD, NP_OALPHA, NP_LEN };
 enum { NF_CLIP = 1, NF_CLIP_OUTLINE = 2, NF_OUTLINE_RRECT = 4, NF_OUTLINE_PATH = 8, NF_SHADOW = 16 };
 
+/* the node's layer reaches under a hardware video's hole in the window being drawn (atlroot.inc) */
+bool over_video_hole(const SkIRect &dev);
+
 class AtlNode final : public SkDrawable {
 public:
 	float f[NP_LEN] = {};
@@ -1615,6 +1903,53 @@ public:
 	SkColor ambient = SK_ColorBLACK, spot = SK_ColorBLACK;
 	SkPath outline_path;
 	sk_sp<SkDrawable> content;
+	std::optional<SkPaint> layer; /* RenderNode.setUseCompositingLayer: alpha, blend mode, colour filter */
+
+	/* what the window's buffer shows of it (atlroot.inc node_diff): valid while `epoch` is the buffer's */
+	struct Shown {
+		float f[NP_LEN];
+		int flags;
+		SkColor ambient, spot;
+		SkPath outline_path;
+		sk_sp<SkDrawable> content;
+		std::optional<SkPaint> layer;
+	} shown;
+	unsigned long epoch = 0, walk = 0;
+	SkRect dev = SkRect::MakeEmpty(), old = SkRect::MakeEmpty(); /* its area in the window, now and in the last frame */
+
+	const char *getTypeName() const override { return "AtlNode"; }
+	static AtlNode *of(SkDrawable *d) { return d->getTypeName() && !strcmp(d->getTypeName(), "AtlNode") ? (AtlNode *)d : nullptr; }
+
+	void keep() { memcpy(shown.f, f, sizeof f); shown.flags = flags; shown.ambient = ambient; shown.spot = spot;
+		shown.outline_path = outline_path; shown.content = content; shown.layer = layer; }
+	bool same_props() const
+	{
+		return !memcmp(shown.f, f, sizeof f) && shown.flags == flags && shown.ambient == ambient && shown.spot == spot &&
+		       shown.outline_path == outline_path && !shown.content == !content &&
+		       same_paint(shown.layer ? &*shown.layer : nullptr, layer ? &*layer : nullptr);
+	}
+	SkMatrix matrix() const
+	{
+		SkMatrix m = SkMatrix::Translate(f[NP_LEFT] + f[NP_TX], f[NP_TOP] + f[NP_TY]);
+		if (f[NP_ROT] != 0 || f[NP_SX] != 1 || f[NP_SY] != 1) {
+			m.preTranslate(f[NP_PX], f[NP_PY]);
+			m.preRotate(f[NP_ROT]);
+			m.preScale(f[NP_SX], f[NP_SY]);
+			m.preTranslate(-f[NP_PX], -f[NP_PY]);
+		}
+		return m;
+	}
+	/* what its content is cut to, in its own coordinates */
+	SkRect cut() const
+	{
+		SkRect c = EVERYWHERE;
+		if (flags & NF_CLIP)
+			c = both(c, SkRect::MakeLTRB(f[NP_CL], f[NP_CT], f[NP_CR], f[NP_CB]));
+		SkPath ol;
+		if ((flags & NF_CLIP_OUTLINE) && outline(&ol))
+			c = both(c, ol.getBounds());
+		return c;
+	}
 
 	AtlNode() { f[NP_SX] = f[NP_SY] = f[NP_ALPHA] = f[NP_DENSITY] = 1; }
 
@@ -1641,6 +1976,8 @@ private:
 		float alpha = f[NP_ALPHA];
 		if (!content || !(alpha > 0))
 			return;
+		if (g_cull && epoch == g_cull && !SkRect::Intersects(dev.makeOutset(2, 2), SkRect::Make(k->getDeviceClipBounds())))
+			return;
 		k->translate(f[NP_LEFT] + f[NP_TX], f[NP_TOP] + f[NP_TY]);
 		if (f[NP_ROT] != 0 || f[NP_SX] != 1 || f[NP_SY] != 1) {
 			k->translate(f[NP_PX], f[NP_PY]);
@@ -1651,8 +1988,15 @@ private:
 		SkPath ol;
 		if ((flags & NF_SHADOW) && f[NP_Z] > 0 && outline(&ol) && !ol.isEmpty())
 			shadow(k, ol, alpha * f[NP_OALPHA]);
-		if (alpha < 1) {
-			SkRect b = SkRect::MakeWH(f[NP_W], f[NP_H]);
+		SkRect b = SkRect::MakeWH(f[NP_W], f[NP_H]);
+		/* what the content blends with (a mask of a fading edge: DST_IN) is only the layer, as big as the node. A video
+		 * view's mark must reach the window itself, so there the content is drawn as without a layer. */
+		if (layer && !over_video_hole(k->getTotalMatrix().mapRect(b).roundOut())) {
+			SkPaint p = *layer;
+			p.setAlphaf(p.getAlphaf() * alpha);
+			k->clipRect(b, true);
+			k->saveLayer(&b, &p);
+		} else if (alpha < 1) {
 			k->saveLayerAlphaf((flags & NF_CLIP) ? &b : nullptr, alpha);
 		}
 		if (flags & NF_CLIP)
@@ -1700,6 +2044,7 @@ void n_node_props(JNIEnv *env, jclass, jlong n, jfloatArray fa, jintArray ia, jl
 	AtlNode *node = N(n);
 	if (!node || env->GetArrayLength(fa) < NP_LEN || env->GetArrayLength(ia) < 3)
 		return;
+	g_live_gen++;
 	env->GetFloatArrayRegion(fa, 0, NP_LEN, node->f);
 	jint ip[3];
 	env->GetIntArrayRegion(ia, 0, 3, ip);
@@ -1711,6 +2056,36 @@ void n_node_props(JNIEnv *env, jclass, jlong n, jfloatArray fa, jintArray ia, jl
 		node->flags &= ~(NF_OUTLINE_PATH | NF_CLIP_OUTLINE | NF_SHADOW);
 }
 
+/* a layer's paint, packed by SkiaPaint: only its alpha, blend mode and colour filter count */
+void layer_paint(SkPaint *out, const float *fp, const int *ip)
+{
+	Ctx c;
+	apply_paint(&c, fp, ip, nullptr);
+	out->setAlpha(c.paint.getAlpha());
+	out->setBlendMode(c.paint.getBlendMode_or(SkBlendMode::kSrcOver));
+	out->setColorFilter(c.paint.refColorFilter());
+}
+
+/* the node gets a layer (fp and ip: its paint, or null) or none */
+void n_node_layer(JNIEnv *env, jclass, jlong n, jboolean on, jfloatArray fpa, jintArray ipa)
+{
+	AtlNode *node = N(n);
+	if (!node || (!on && !node->layer))
+		return;
+	g_live_gen++;
+	node->layer.reset();
+	if (!on)
+		return;
+	node->layer.emplace();
+	if (!fpa || !ipa || env->GetArrayLength(fpa) < FP_LEN || env->GetArrayLength(ipa) < IP_LEN)
+		return;
+	float fp[FP_LEN];
+	int ip[IP_LEN];
+	env->GetFloatArrayRegion(fpa, 0, FP_LEN, fp);
+	env->GetIntArrayRegion(ipa, 0, IP_LEN, ip);
+	layer_paint(&*node->layer, fp, ip);
+}
+
 /* ends a node's recording (a canvas from nRecCreate): its content is the drawable; the recording canvas is done */
 void n_node_end(JNIEnv *, jclass, jlong p, jlong n)
 {
@@ -1718,7 +2093,8 @@ void n_node_end(JNIEnv *, jclass, jlong p, jlong n)
 	AtlNode *node = N(n);
 	if (!c || !c->rec || !c->canvas || !node)
 		return;
-	node->content = c->rec->finishRecordingAsDrawable();
+	node->content = finish_recording(c->rec.get());
+	g_live_gen++;
 	c->canvas = nullptr;
 	c->active = false;
 	c->stack.clear();
@@ -1726,8 +2102,10 @@ void n_node_end(JNIEnv *, jclass, jlong p, jlong n)
 
 void n_node_discard(JNIEnv *, jclass, jlong n)
 {
-	if (n)
+	if (n) {
 		N(n)->content.reset();
+		g_live_gen++;
+	}
 }
 
 /* ---- video views in recordings. A view that Compose embeds (AndroidView: a player's TextureView or SurfaceView) is
@@ -1735,13 +2113,22 @@ void n_node_discard(JNIEnv *, jclass, jlong n)
  * hole for the hardware video plane never reached the window, and the app's background covered the video. Java marks
  * such a view in the recording (SkiaCanvas.atlMarkVideo); when the recording is drawn, the mark asks ATL whether the
  * view's video plays in a hole now and, if so, clears its area there, in the drawing order (what is drawn above it
- * stays). ATL also hands the window's drawing those holes (atlskia_root_video_holes), so the window keeps its alpha and
+ * stays). Without a hole the view's frames are textures (software-decoded video, OpenGL): the mark draws the current one.
+ * An app that draws hardware video itself has both: a hole, and above it its frame, see-through where the video is.
+ * ATL also hands the window's drawing those holes (atlskia_root_video_holes), so the window keeps its alpha and
  * GTK clears below it. */
 int (*g_video_hole_fn)(void *view_widget) = nullptr; /* android_view_SurfaceView.c atl_video_view_hole, main thread */
 
 EXPORT void atlskia_set_video_hole_fn(int (*fn)(void *))
 {
 	g_video_hole_fn = fn;
+}
+
+void *(*g_video_frame_fn)(void *view_widget, int *flip) = nullptr; /* the same, atl_video_view_frame */
+
+EXPORT void atlskia_set_video_frame_fn(void *(*fn)(void *, int *))
+{
+	g_video_frame_fn = fn;
 }
 
 class VideoMark final : public SkDrawable {
@@ -1756,11 +2143,29 @@ private:
 
 	void onDraw(SkCanvas *k) override
 	{
-		if (!g_video_hole_fn || !g_video_hole_fn(widget))
+		int hole = g_video_hole_fn ? g_video_hole_fn(widget) : 0;
+		if (hole) {
+			SkPaint p;
+			p.setBlendMode(SkBlendMode::kClear);
+			k->drawRect(SkRect::MakeWH(w, h), p);
+		}
+		if (hole != 1) /* 2: what the app draws on the video goes above the hole */
+			draw_frame(k);
+	}
+
+	void draw_frame(SkCanvas *k)
+	{
+		int flip = 0;
+		void *texture = g_video_frame_fn ? g_video_frame_fn(widget, &flip) : nullptr;
+		sk_sp<SkImage> img = image_for_texture(texture);
+		if (!img)
 			return;
-		SkPaint p;
-		p.setBlendMode(SkBlendMode::kClear);
-		k->drawRect(SkRect::MakeWH(w, h), p);
+		SkAutoCanvasRestore restore(k, true);
+		if (flip) { /* OpenGL's rows are bottom-up */
+			k->translate(0, h);
+			k->scale(1, -1);
+		}
+		k->drawImageRect(img, SkRect::MakeWH(w, h), SkSamplingOptions(SkFilterMode::kLinear));
 	}
 };
 
@@ -1771,6 +2176,7 @@ void n_mark_video(JNIEnv *, jclass, jlong p, jfloat w, jfloat h, jlong widget)
 		return;
 	sk_sp<VideoMark> m = sk_make_sp<VideoMark>((void *)(intptr_t)widget, w, h);
 	c->canvas->drawDrawable(m.get());
+	c->live = g_live_video = true;
 	mark_clip(c);
 }
 
@@ -1781,6 +2187,7 @@ void n_draw_node(JNIEnv *, jclass, jlong p, jlong n)
 	if (!c || !n || !cv(c))
 		return;
 	c->canvas->drawDrawable(N(n));
+	c->live = true;
 	mark_clip(c);
 }
 
@@ -1823,6 +2230,7 @@ jboolean n_begin(JNIEnv *, jclass, jlong p, jint w, jint h)
 	c->height = h;
 	c->state = std::make_unique<SkCanvas>(w, h);
 	c->active = true;
+	c->live = false;
 	return JNI_TRUE;
 }
 
@@ -1875,6 +2283,25 @@ void tune_malloc_once()
  * must keep draw order). */
 #include "atlroot.inc"
 
+/* a child of an embedded view group as GTK draws it (View.atl_record_child) into a recording; takes the reference */
+void n_draw_gtk_node(JNIEnv *, jclass, jlong p, jlong node)
+{
+	Ctx *c = C(p);
+	if (!node || !gsk_ready())
+		return;
+	if (c && c->rec && cv(c)) {
+		Frame f;
+		f.k = c->canvas;
+		f.scale = 1;
+		f.record = true;
+		draw_node(f, (P)(intptr_t)node);
+		if (f.pictures)
+			c->live = true; /* a view's picture may hold live references */
+		mark_clip(c);
+	}
+	gsk.node_unref((P)(intptr_t)node);
+}
+
 void flush_view(Ctx *c, jlong snapshot, bool last);
 
 void n_flush(JNIEnv *, jclass, jlong p, jlong snapshot)
@@ -1892,7 +2319,8 @@ void flush_view(Ctx *c, jlong snapshot, bool last)
 			if (l.layer)
 				return;
 		SkIRect d = c->dirty;
-		sk_sp<SkPicture> pic = c->prec->finishRecordingAsPicture();
+		/* not as an SkPicture: that copies every layer below (Compose: the whole screen) into new pictures, each frame */
+		sk_sp<SkDrawable> pic = finish_recording(c->prec.get());
 		c->canvas = nullptr;
 		c->prec.reset();
 		c->dirty = SkIRect::MakeEmpty();
@@ -2236,6 +2664,8 @@ void n_draw_paint(JNIEnv *, jclass, jlong p)
 void n_draw_color(JNIEnv *, jclass, jlong p, jint color, jint blend)
 {
 	DRAW_PROLOGUE;
+	if (blend_from(blend) != SkBlendMode::kSrcOver)
+		g_blends++;
 	c->canvas->drawColor((SkColor)color, blend_from(blend));
 	mark_clip(c);
 }
@@ -2280,6 +2710,47 @@ void n_draw_text(JNIEnv *env, jclass, jlong p, jstring text, jfloat x, jfloat y)
 	}
 }
 
+/* a colour of the text's spans (r, g, b, a: 0..1) instead of the paint's, with its own alpha as on Android */
+SkPaint span_paint(const Ctx *c, const float *rgba)
+{
+	SkPaint p = c->paint;
+	if (rgba) {
+		p.setShader(nullptr);
+		p.setColor4f({rgba[0], rgba[1], rgba[2], rgba[3]});
+	}
+	return p;
+}
+
+} /* namespace */
+
+/* text a view draws, from ATL's Layout and Canvas.drawText (android_text_Layout.c atl_draw_line): a run of glyphs of a
+ * PangoFont as Pango placed them, with the canvas' current paint. The same Pango layout measured the text, so it is as
+ * wide as the space measured for it, with kerning and joined scripts. */
+EXPORT void atlskia_draw_glyphs(jlong p, void *font, const void *glyphs, int n, float x, float y, const float *rgba)
+{
+	DRAW_PROLOGUE;
+	if (!font || !glyphs || n <= 0 || !gsk_ready())
+		return;
+	sk_sp<SkTextBlob> blob = glyph_blob(font, (const PGlyph *)glyphs, (unsigned)n);
+	if (!blob)
+		return;
+	c->canvas->drawTextBlob(blob, x, y, span_paint(c, rgba));
+	mark(c, blob->bounds().makeOffset(x, y));
+}
+
+/* a line under or through text */
+EXPORT void atlskia_draw_text_line(jlong p, float x, float y, float w, float h, const float *rgba)
+{
+	DRAW_PROLOGUE;
+	SkRect r = SkRect::MakeXYWH(x, y, w, h);
+	SkPaint paint = span_paint(c, rgba);
+	paint.setStyle(SkPaint::kFill_Style);
+	c->canvas->drawRect(r, paint);
+	mark(c, r);
+}
+
+namespace {
+
 void n_draw_bitmap(JNIEnv *, jclass, jlong p, jlong tex, jint sl, jint st, jint sr, jint sb, jfloat dl, jfloat dt, jfloat dr, jfloat db)
 {
 	DRAW_PROLOGUE;
@@ -2307,6 +2778,7 @@ JNINativeMethod METHODS[] = {
     {"nDestroy", "(J)V", (void *)n_destroy},
     {"nRecCreate", "(II)J", (void *)n_rec_create},
     {"nMarkVideo", "(JFFJ)V", (void *)n_mark_video},
+    {"nDrawGtkNode", "(JJ)V", (void *)n_draw_gtk_node},
     {"nRecFinish", "(J)J", (void *)n_rec_finish},
     {"nPicRef", "(J)V", (void *)n_pic_ref},
     {"nPicUnref", "(J)V", (void *)n_pic_unref},
@@ -2315,6 +2787,7 @@ JNINativeMethod METHODS[] = {
     {"nNodeCreate", "()J", (void *)n_node_create},
     {"nNodeUnref", "(J)V", (void *)n_node_unref},
     {"nNodeProps", "(J[F[IJI)V", (void *)n_node_props},
+    {"nNodeLayer", "(JZ[F[I)V", (void *)n_node_layer},
     {"nNodeEnd", "(JJ)V", (void *)n_node_end},
     {"nNodeDiscard", "(J)V", (void *)n_node_discard},
     {"nDrawNode", "(JJ)V", (void *)n_draw_node},

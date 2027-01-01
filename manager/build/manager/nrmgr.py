@@ -9,12 +9,13 @@ runtime (<manager>/rt). The IPK is built here and installed with appInstallServi
 Problem reports (report.py): each app's card has "Get report" (a zip of its last 3 runs' logs, private details
 blanked), "Copy summary" and an "Extra logging" switch (stays on until turned off); the TV window shows a QR code of the page (run/qr.png).
 """
-import glob
+import errno
 import hashlib
 import base64
+import http.client
+import io
 import struct
 import http.server
-import io
 import json
 import os
 import random
@@ -41,6 +42,14 @@ sys.path.insert(0, os.path.join(D, "bin"))
 import apkinfo  # noqa: E402
 import bundleapk  # noqa: E402
 import report  # noqa: E402
+import drm_plugins  # noqa: E402
+import jail_config  # noqa: E402
+import storage_files  # noqa: E402
+import tv_lights  # noqa: E402
+import wrapper_ipk  # noqa: E402
+from storage_files import ART_CACHE  # noqa: E402
+from manager_assets import CSS, LOGIN, PAGE, RUN_SH  # noqa: E402
+_video_outcome = tv_lights._video_outcome  # kept for the remote/diagnostics tests after the tv_lights split
 
 MANAGER_ID = os.path.basename(D)
 APPS = os.path.dirname(D)
@@ -55,6 +64,10 @@ STATUS = os.path.join(RUN, "status.txt")
 LOG = os.path.join(RUN, "nrmgr.log")
 PORT = int(os.environ.get("NRMGR_PORT", "8792"))
 MAX_APK = 400 << 20
+MAX_PLUGIN = 64 << 20
+CODE_SITE = "https://go.aftvnews.com/"  # what the Downloader app opens for a code
+WEB_PAGE = ("That link opens a web page, not an app file. Open it on your phone or PC, then upload the app here or paste "
+            "the link of its download button.")
 # The page is plain HTTP on the home network, so what a listener there could pick up is kept short-lived: the PIN
 # is new at every start of the manager (shown on the TV), and the login cookie is valid only until the manager
 # closes. PIN lockout: the PIN is 4 digits, so 5 wrong PINs in a row lock PIN entry for 10 minutes. The counter is
@@ -65,8 +78,9 @@ PIN_LOCK_SECONDS = 600
 PIN_FAILS_FILE = os.path.join(RUN, "pin-fails")
 _pin_lock = threading.Lock()
 lock = threading.Lock()
+_report_lock = threading.Lock()
 busy = {"what": ""}
-NAMES = {"self_update_install": "updating ATL WebOS", "send_log": "sending the log", "ipk_from_url": "downloading an IPK", "ipk_install": "installing an IPK", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover"}
+NAMES = {"self_update_install": "updating ATL WebOS", "send_log": "sending the log", "ipk_from_url": "downloading an IPK", "ipk_install": "installing an IPK", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover", "set_startup": "preparing an app's startup code", "install_plugin": "installing a DRM plugin", "remove_plugin": "removing a DRM plugin"}
 
 
 def log(*a):
@@ -644,11 +658,36 @@ def google_deps_cached(appid):
             _GDEPS_CACHE[key] = []
     return _GDEPS_CACHE[key]
 
+def app_there(appid):
+    """the app is installed. webOS 3 removes only the files that were in the app's package: its folder stays, with the
+    run/ of an app that was opened, and often only root may delete that"""
+    try:
+        names = os.listdir(os.path.join(APPS, appid))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True  # not known
+    return any(n in names for n in ("appinfo.json", "apk.conf", "app.apk"))
+
+
+def _run_afresh(appid):
+    """an app installed into the folder of a removed one starts without its state, which may be another user's by now"""
+    run = os.path.join(APPS, appid, "run")
+    old = "%s.old-%d" % (run, time.time())
+    try:
+        os.rename(run, old)
+        os.mkdir(run)
+        os.chmod(run, 0o777)
+    except OSError as e:
+        log("the removed %s's run folder stays in use:" % appid, repr(e))
+        return
+    shutil.rmtree(old, ignore_errors=True)  # the rest is the app's own: run.sh
+
 
 def installed():
     out = []
     for d in sorted(os.listdir(APPS)):
-        if not d.startswith(PREFIX):
+        if not d.startswith(PREFIX) or not app_there(d):
             continue
         conf = {}
         try:
@@ -669,17 +708,19 @@ def installed():
             size = 0
         out.append({"id": d, "title": title, "pkg": conf.get("PKG", ""), "leanback": conf.get("LEANBACK") == "1",
                     "dpad": st.get("DPAD") or conf.get("DPAD") or "keys",
-                    "startup": st.get("STARTUP", "normal"),
+                    "startup": startup_mode(d),
+                    "uhd": "on" if st.get("ENV_ATL_HWDEC_4K") == "1" else "off",
+                    "mic": "on" if "ENV_ATL_UGLY_ENABLE_MICROPHONE" in st else "off",
                     "buffers": "small" if st.get("ENV_ATL_SKIA_MALLOC") == "0" else "auto",
                     "cursor": st.get("SOFTCURSOR", "1") != "0", "hw": st.get("HWDEC", "1") != "0", "skia": "off" if st.get("SKIA") == "0" else "gpu",
                     "av": "old" if st.get("ENV_ATL_AV_MODE", "B").upper() != "B" else "new",
                     "mb": round(size / 1048576.0, 1),
                     "ver": app_version(d) or "",
-                    "xl": report.extra_requested(os.path.join(APPS, d, "run")),
+                    "xl": extra_requested(d),
                     "xl_once": not launcher_keeps_extra(d),
                     "gdeps": google_deps_cached(d), "sizes": app_sizes(d),
                     "usb": app_usb_state(d),
-                    "usb_cache_bad": _usb_cache_has_zero_bytes(os.path.join(APPS, d))})
+                    "usb_cache_bad": storage_files.usb_cache_has_zero_bytes(os.path.join(APPS, d))})
     return out
 
 
@@ -1122,10 +1163,68 @@ def app_version(appid):
         return None
 
 
+# Some TVs do not let the manager write into an app's folder (seen on webOS 4.10). What the page sets for the app then
+# waits in run/apps/<app>/, and the app's launcher takes it over at its next start: settings.conf, extra-logging-on or
+# -off, gpu-again. A write that works again removes what waited.
+def _waiting(appid, name=""):
+    return os.path.join(RUN, "apps", appid, name)
+
+
+def _refused(e):
+    return e.errno in (errno.EACCES, errno.EPERM, errno.EROFS)
+
+
+def folder_facts(path):
+    """owner and mode of a folder, for the log and the report"""
+    try:
+        st = os.stat(path)
+        return "%o uid %d gid %d" % (st.st_mode & 0o7777, st.st_uid, st.st_gid)
+    except OSError as e:
+        return e.strerror or str(e)
+
+
+def app_folder_facts(appid):
+    d = os.path.join(APPS, appid)
+    return "%s; run %s; bin %s; manager uid %d" % (folder_facts(d), folder_facts(os.path.join(d, "run")),
+                                                   folder_facts(os.path.join(d, "bin")), os.getuid())
+
+
+def _wait(appid, name, data, e):
+    """keep what the app's folder refused (e)"""
+    log("%s: %s not written (%s), it waits for the app's next start. Folder: %s" % (appid, name, e, app_folder_facts(appid)))
+    d = _waiting(appid)
+    if not os.path.isdir(d):
+        os.makedirs(d)
+        os.chmod(d, 0o777)  # the app, another uid, removes gpu-again
+    _publish(_waiting(appid, name), data, 0o644)
+
+
+def _waited(appid, *names):
+    """these no longer wait; without names: nothing does"""
+    if not names:
+        shutil.rmtree(_waiting(appid), ignore_errors=True)
+    for name in names:
+        try:
+            os.remove(_waiting(appid, name))
+            os.rmdir(_waiting(appid))
+        except OSError:  # it did not wait, or something else still does
+            pass
+
+
+def _saved(appid, text):
+    """the page's message for something saved. An app whose launcher does not look into run/apps needs a new one"""
+    if os.path.isdir(_waiting(appid)) and not launcher_takes_over(appid):
+        upgrade_launcher_stamp(appid)
+        if not launcher_takes_over(appid):
+            return "saved. This TV does not let ATL WebOS change the app's files: tap Reinstall on the app once, then it applies"
+    return text
+
+
 def read_settings(appid):
     st = {}
+    p = _waiting(appid, "settings.conf")
     try:
-        for line in open(os.path.join(APPS, appid, "run", "settings.conf")):
+        for line in open(p if os.path.exists(p) else os.path.join(APPS, appid, "run", "settings.conf")):
             if "=" in line:
                 k, v = line.rstrip("\n").split("=", 1)
                 st[k] = v
@@ -1134,12 +1233,28 @@ def read_settings(appid):
     return st
 
 
-def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, startup=None, buffers=None):
+_settings_lock = threading.RLock()  # the page's requests and an install's preparation write the same file
+
+
+def set_settings(*args, **changes):
+    with _settings_lock:
+        return _set_settings(*args, **changes)
+
+
+def _set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, startup=None, buffers=None, mic=None, uhd=None):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
         return False, "unknown app"
     st = read_settings(appid)
     if startup in ("normal", "speed"):
         st["STARTUP"] = startup
+    if uhd == "on":  # sizes above 1080p on the TV's decoder: more memory, too much for some 1.2 GB TVs (AtlHwCaps)
+        st["ENV_ATL_HWDEC_4K"] = "1"
+    elif uhd == "off":
+        st.pop("ENV_ATL_HWDEC_4K", None)
+    if mic == "on":  # a USB or the TV's microphone, through the TV's sound server: off unless the user turns it on here
+        st["ENV_ATL_UGLY_ENABLE_MICROPHONE"] = "1"
+    elif mic == "off":
+        st.pop("ENV_ATL_UGLY_ENABLE_MICROPHONE", None)
     if buffers == "small":
         st["ENV_ATL_SKIA_MALLOC"] = "0"
     elif buffers == "auto":
@@ -1160,21 +1275,25 @@ def set_settings(appid, dpad=None, cursor=None, hw=None, skia=None, av=None, sta
     elif av == "old":
         st["ENV_ATL_AV_MODE"] = "A"
     st.pop("WEBVIEW", None)  # the old per-app WebView setting: WebViews always run on the TV's engine now
-    p = os.path.join(APPS, appid, "run", "settings.conf")
+    text = "".join("%s=%s\n" % kv for kv in sorted(st.items()))
     try:
-        _publish(p, "".join("%s=%s\n" % kv for kv in sorted(st.items())), 0o644)
+        try:
+            _publish(os.path.join(APPS, appid, "run", "settings.conf"), text, 0o644)
+            _waited(appid, "settings.conf")
+        except OSError as e:
+            if not _refused(e):
+                raise
+            _wait(appid, "settings.conf", text, e)
     except OSError as e:
         return False, "cannot save (%s)" % e
     if skia == "gpu":
-        # An explicit GPU selection retries a previous per-app crash fallback once.
-        off = os.path.join(APPS, appid, "run", "gpu-off")
+        # An explicit GPU selection retries a previous per-app crash fallback.
         try:
-            if os.path.isfile(off):
-                os.remove(off)
-                return True, "GPU drawing will retry on the next launch"
+            if gpu_again(appid):
+                return True, _saved(appid, "GPU drawing will retry on the next launch")
         except OSError:
             return False, "Cannot clear the previous GPU failure"
-    return True, "saved: applies the next time the app starts"
+    return True, _saved(appid, "saved: applies the next time the app starts")
 
 
 # ---------------------------------------------------------------- general settings (all apps)
@@ -1299,6 +1418,7 @@ def rebuild_app(appid):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.exists(apk):
         return False, "unknown app"
     on_usb, ok, drive = app_usb_state(appid)
+    on_usb = on_usb and os.path.islink(apk)  # only a link of the ART cache left: install_apk drops it
     if on_usb and not ok:
         return False, "this app's data is on the USB drive %s, which is not connected — reconnect it to reinstall" % (drive or "?")
     if on_usb and not helper_moved(appid):
@@ -1306,15 +1426,6 @@ def rebuild_app(appid):
         if not good:
             return False, "cannot rebuild: the app's data could not be moved back from USB (%s)" % msg
     os.makedirs(WORK, exist_ok=True)
-    # Reinstall gives the GPU another try: run/gpu-off (set when the app ended within a minute on the GPU) stayed
-    # after a reinstall, and only removing the app (and its data) cleared it (issue #17)
-    gpu_off = os.path.join(APPS, appid, "run", "gpu-off")
-    if os.path.exists(gpu_off):
-        try:
-            os.remove(gpu_off)
-            log("rebuild %s: GPU on again (run/gpu-off removed)" % appid)
-        except OSError:
-            pass
     return install_apk(apk, appid, installed_density_split(appid))
 
 
@@ -1326,17 +1437,23 @@ def free_mb():
         return None
 
 
+def _need_mb(apk, resource_size, nlib, compiled, stored_dex):
+    """MB to install and prepare an app. Counted: the IPK in run/work and the app folder (twice the APK; dex stored in it
+    is at least two fifths smaller in the IPK), the native libraries and the verified dex the preparation writes
+    (prepare_app: what the first start used to add), the shared runtime cache once, and a margin."""
+    shared = 0 if _shared_dir_ok(os.path.join(SHARED, _stamp_key(prep_stamp()))) else 10 << 20
+    return ((2 * (apk + resource_size) - stored_dex * 2 // 5 + nlib + compiled + shared) >> 20) + 20
+
+
 def room_for(apk_path, resource_size=0):
-    """None if the TV has room to build, install and prepare this APK, else the message for the page. Counted: the
-    IPK in run/work and the app folder (twice the APK), the native libraries and the verified dex the preparation
-    writes (prepare_app: what the first start used to add), the shared runtime cache once, and a margin."""
+    """None if the TV has room to build, install and prepare this APK, else the message for the page"""
     apk = os.path.getsize(apk_path)
     try:
         _libs, nlib, ndex = _apk_parts(apk_path)
+        stored = bundleapk.stored_dex(apk_path)
     except Exception:
-        nlib, ndex = 0, apk
-    shared = 0 if _shared_dir_ok(os.path.join(SHARED, _stamp_key(prep_stamp()))) else 10 << 20
-    need = ((2 * (apk + resource_size) + nlib + ndex + shared) >> 20) + 20
+        nlib, ndex, stored = 0, apk, 0
+    need = _need_mb(apk, resource_size, nlib, ndex, stored)
     free = free_mb()
     if free is not None and free < need:
         return ("not enough free space on the TV: this app needs about %d MB once installed and prepared, %d MB free. "
@@ -1395,7 +1512,7 @@ def _art_name(dex_path, ext):
 def _apk_parts(apk_path):
     """the native libraries ATL unpacks from the APK as (zip entry, target under the data dir) - armeabi-v7a, then
     armeabi ones not already there, as main.c's two extract_from_apk calls - and the bytes of those libraries and
-    of the APK's dex files (a verify-only vdex holds about the dex)"""
+    of the compiled code: a verify-only vdex holds the APK's dex, or a small part of that for dex ART maps from the APK"""
     import zipfile
     libs, seen, nlib = [], set(), 0
     with zipfile.ZipFile(apk_path) as z:
@@ -1411,7 +1528,8 @@ def _apk_parts(apk_path):
                         libs.append((i.filename, t))
                         nlib += i.file_size
         ndex = sum(i.file_size for i in infos if re.match(r"classes\d*\.dex$", i.filename))
-    return libs, nlib, ndex
+    stored = bundleapk.stored_dex(apk_path)
+    return libs, nlib, ndex - stored + stored // 20
 
 
 def _mkdirs_world(path):
@@ -1502,6 +1620,19 @@ def _baseline_profile(apk_path, speed=False):
     with open(p, "wb") as f:
         f.write(data)
     return p
+
+
+def startup_mode(appid):
+    """what the user chose; else "speed" on a TV with 2 GB of RAM or more: the profile's methods compiled ahead (13 MB for
+    a 42 MB APK). Without it they run in the interpreter first, a late frame here and there in the first half minute"""
+    mode = read_settings(appid).get("STARTUP")
+    if mode in ("normal", "speed"):
+        return mode
+    try:
+        with open("/proc/meminfo") as f:
+            return "speed" if int(f.readline().split()[1]) >= 1800000 else "normal"
+    except (OSError, ValueError, IndexError):
+        return "normal"
 
 
 def set_startup(appid, mode):
@@ -1610,13 +1741,13 @@ def _shared_rt(stamp):
         os.makedirs(SHARED, exist_ok=True)
         for n in os.listdir(SHARED):
             if n != key:
-                _remove_tree(os.path.join(SHARED, n))
+                storage_files.remove_tree(os.path.join(SHARED, n))
         tmp = d + ".tmp"
-        _remove_tree(tmp)
+        storage_files.remove_tree(tmp)
         os.makedirs(tmp)
         for j in RT_JARS:
             if not _dex2oat(RT_DEX_DIR + "/" + j, tmp):
-                _remove_tree(tmp)
+                storage_files.remove_tree(tmp)
                 return None
         os.chmod(tmp, 0o755)
         os.rename(tmp, d)
@@ -1700,7 +1831,7 @@ def prepare_app(appid):
             _mkdirs_world(cache)
             # the start's code compiled ahead (baseline profile): Flow's main thread ran its start 12 s in the
             # interpreter on a 1.2 GB TV. Without a profile, or if dex2oat rejects it, verify-only as before.
-            speed = read_settings(appid).get("STARTUP") == "speed"
+            speed = startup_mode(appid) == "speed"
             prof = _baseline_profile(apk, True) if speed and (free_mb() or 0) >= (_ndex >> 20) + 64 else None
             if not prof:
                 if speed:
@@ -1742,9 +1873,11 @@ def _app_running(appid):
     """True while the app's last start in run/runs.log has no end line (the launcher writes both)"""
     try:
         with open(os.path.join(APPS, appid, "run", "runs.log")) as f:
-            last = [l for l in f.read().splitlines() if l.strip()][-1]
-        return '"ev": "start"' in last
-    except (OSError, IndexError):
+            last = json.loads([l for l in f.read().splitlines() if l.strip()][-1])
+        # a start from before the TV was restarted (power cut) never got its end line
+        boot = time.time() - report._uptime()
+        return last.get("ev") == "start" and last.get("t", boot) > boot - 600
+    except (OSError, IndexError, ValueError, AttributeError, TypeError):
         return False
 
 
@@ -1796,6 +1929,10 @@ def refresh_stale_caches():
         status("оновлення застосунків після оновлення менеджера: %d, кожен один раз"%len(todo))
     for idx,a in enumerate(todo,1):
         appid = a["id"]
+        # The launcher checks the runtime stamp and ART validates dex checksums.
+        # With a companion link prepare_app cannot rebuild what we delete here.
+        if helper_moved(appid) or not _cache_stale(appid, stamp) or _app_running(appid):
+            continue
         if not lock.acquire(timeout=600):
             return
         try:
@@ -1844,8 +1981,6 @@ def refresh_stale_caches():
 # If the drive is missing the links dangle, and the manager refuses to start or rebuild the app
 # rather than run it on an empty data dir.
 USB_ROOT = "/tmp/usb"
-# the ART cache inside an app folder (relative to the app dir)
-ART_CACHE = os.path.join("run", "home", ".cache", "art", "arm")
 USB_DIR = "webosatl"
 USB_ID_FILE = ".webosatl-id"
 USB_CONF = os.path.join(RUN, "usb.conf")
@@ -2021,606 +2156,36 @@ def claim_usb_drive(mount):
     cleanup_helper_sync()  # the uninstall helper now expects USB data
     return True, "USB drive %s is now used for app data" % mount
 
-# LG's signed jail configs (developer.lge.com, the files Developer Mode apps use), per webOS major.minor release:
-# (size in bytes, md5). Every one carries mountusbdir (USB sticks in the app jail). Taken from LG on 2026-12-05 for
-# webOS 3.0 to 12.9, each signature verified (openssl smime); releases with the same file share a row's values.
-# A pair is used only when it matches its release's row: never edit the files, any change breaks LG's signature.
-KNOWN_JAIL_FILES = {
-    "3.0": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.1": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.2": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.3": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.4": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.5": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.6": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.7": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.8": (12711, "410cb71a593449bcaccf000134592c87"),
-    "3.9": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.0": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.1": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.2": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.3": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.4": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.5": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.6": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.7": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.8": (12711, "410cb71a593449bcaccf000134592c87"),
-    "4.9": (12711, "410cb71a593449bcaccf000134592c87"),
-    "5.0": (12711, "410cb71a593449bcaccf000134592c87"),
-    "5.1": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.2": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.3": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.4": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.5": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.6": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.7": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.8": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "5.9": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "6.0": (12706, "5d7600be24998f1fb2d07fc52add55f9"),
-    "6.1": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.2": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.3": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.4": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.5": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.6": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.7": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.8": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "6.9": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "7.0": (13218, "c3e565cd828ab97ab9957c5252f34b55"),
-    "7.1": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.2": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.3": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.4": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.5": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.6": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.7": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.8": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "7.9": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.0": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.1": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.2": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.3": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.4": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.5": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.6": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.7": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.8": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "8.9": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "9.0": (13658, "032f5777ec3a35db01d64e43678c03e5"),
-    "9.1": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.2": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.3": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.4": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.5": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.6": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.7": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.8": (13755, "2458053fabeb8110a066951fd254f975"),
-    "9.9": (13755, "2458053fabeb8110a066951fd254f975"),
-    "10.0": (12711, "410cb71a593449bcaccf000134592c87"),
-    "10.1": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.2": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.3": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.4": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.5": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.6": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.7": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.8": (14199, "46922cc48f679ff69b49a34978279570"),
-    "10.9": (14199, "46922cc48f679ff69b49a34978279570"),
-    "11.0": (14199, "46922cc48f679ff69b49a34978279570"),
-    "11.1": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.2": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.3": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.4": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.5": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.6": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.7": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.8": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "11.9": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "12.0": (14457, "7a7e166c4752c1f6af59530c54e74515"),
-    "12.1": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.2": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.3": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.4": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.5": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.6": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.7": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.8": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-    "12.9": (14477, "b88268487d8428a29abdbfd4aa70f7f8"),
-}
-
-
-def jail_key(release):
-    """the KNOWN_JAIL_FILES key of a webOS release ("5.6.2" -> "5.6", "10.3.2" -> "10.3"), or None"""
-    parts = (release or "").split(".")
-    if len(parts) < 2 or not parts[0].isdigit() or not parts[1].isdigit():
-        return None
-    k = "%d.%d" % (int(parts[0]), int(parts[1]))
-    return k if k in KNOWN_JAIL_FILES else None
-
-
-JAIL_URL = "https://developer.lge.com/common/file/DownloadFile.dev?sdkVersion=%s&fileType=%s"
-_jail_cache = {"at": 0.0}
-
-
-NYX_OS_INFO = "/var/run/nyx/os_info.json"
-OS_RELEASE = "/etc/os-release"
-
-
-def webos_release():
-    """this TV's webOS release (e.g. "10.3.2"): /var/run/nyx/os_info.json first, falling back to
-    /etc/os-release VERSION_ID (twin2 has no nyx file, but os-release says 10.3.1; a real TV has
-    both). None only when neither source can be read — jail_files() then keeps the move feature
-    off and the page says why."""
-    try:
-        info = json.load(open(NYX_OS_INFO))
-        rel = info.get("webos_release") or info.get("webos_version") or ""
-        if rel.strip():
-            return rel.strip()
-    except (OSError, ValueError):
-        pass
-    try:
-        for line in open(OS_RELEASE):
-            key, _sep, val = line.strip().partition("=")
-            if key == "VERSION_ID":
-                val = val.strip().strip('"').strip("'")
-                if val:
-                    return val
-    except OSError:
-        pass
-    return None
-
-
-def _file_md5(path):
-    import hashlib
-    h = hashlib.md5()
-    with open(path, "rb") as f:
-        while True:
-            b = f.read(1 << 20)
-            if not b:
-                break
-            h.update(b)
-    return h.hexdigest()
-
-
-def _jail_sig_ok(conf_path, sig_path):
-    """openssl smime check of LG's PKCS#7 signature. True/False when openssl runs, None when it
-    cannot (no openssl in the jail): the caller then relies on the size+md5 check alone."""
-    try:
-        r = subprocess.run(["openssl", "smime", "-verify", "-noverify", "-inform", "pem",
-                            "-in", sig_path, "-content", conf_path],
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return None
-
-
-def _jail_pair_ok(conf_path, sig_path, release):
-    """True if the pair is LG's known signed file for this release (size + md5), and its signature
-    also verifies when openssl is available to check it. Never edit the files: any change breaks
-    the signature and jailer ignores them."""
-    known = KNOWN_JAIL_FILES.get(jail_key(release) or "")
-    if not known:
-        return False
-    try:
-        if os.path.getsize(conf_path) != known[0]:
-            return False
-        if _file_md5(conf_path) != known[1]:
-            return False
-        if not os.path.isfile(sig_path):
-            return False
-    except OSError:
-        return False
-    return _jail_sig_ok(conf_path, sig_path) is not False
-
-
-# The jail files ATL apps were tested with on a TV (LG's file for webOS 10.0 to 11.0). Every other release's file
-# stays out of the apps until it is tested: webOS 11.2's made LG's jailer fail ("SETUP_JAIL_FAIL copyFile failed",
-# issue #10), so the app went back to Home at once and never started. Without the files an app runs, only the move
-# to USB is off.
-TESTED_JAIL_MD5 = ("46922cc48f679ff69b49a34978279570",)
-
 
 def jail_files():
-    """(conf_path, sig_path) of LG's signed jail config for this TV's webOS release when ATL apps were tested with
-    that file (TESTED_JAIL_MD5), or (None, reason)"""
-    conf, sig = lg_jail_files()
-    if conf and _file_md5(conf) not in TESTED_JAIL_MD5:
-        return None, ("LG's jail file for webOS %s is not tested with ATL apps yet (on webOS 11.2 it stopped apps "
-                      "from starting), so apps are built without it" % webos_release())
-    return conf, sig
-
-
-def lg_jail_files():
-    """(conf_path, sig_path) of LG's signed jail config for this TV's webOS release, or (None, reason).
-    Order: the cached pair in run/ (verified), else the pair build.sh shipped in the manager's own
-    folder (LG's 10.3 file) when it is this release's file, else a fresh download from LG
-    (verified, throttled to once an hour). A pair that cannot be verified is never used: the move
-    feature stays off and the page says why."""
-    release = webos_release()
-    cached_conf = os.path.join(RUN, "jail_app.conf")
-    cached_sig = os.path.join(RUN, "jail_app.conf.sig")
-    if os.path.isfile(cached_conf) and os.path.isfile(cached_sig) and _jail_pair_ok(cached_conf, cached_sig, release):
-        return cached_conf, cached_sig
-    bundled_conf = os.path.join(D, "jail_app.conf")
-    bundled_sig = os.path.join(D, "jail_app.conf.sig")
-    if jail_key(release) and _jail_pair_ok(bundled_conf, bundled_sig, release):
-        return bundled_conf, bundled_sig
-    if release and time.time() - _jail_cache["at"] > 3600:
-        _jail_cache["at"] = time.time()
-        try:
-            for kind, path in (("conf", cached_conf), ("sig", cached_sig)):
-                req = urllib.request.Request(JAIL_URL % (urllib.parse.quote(release), kind),
-                                            headers={"User-Agent": "webOS-ATL"})
-                with urllib.request.urlopen(req, timeout=20) as r, open(path + ".tmp", "wb") as f:
-                    shutil.copyfileobj(r, f)
-                os.replace(path + ".tmp", path)
-            if _jail_pair_ok(cached_conf, cached_sig, release):
-                return cached_conf, cached_sig
-            log("jail files: download for", release, "did not match the known file; ignoring it")
-        except Exception as e:
-            log("jail files: download for", release, "failed:", repr(e))
-    if not release:
-        return None, "cannot read this TV's webOS release, so no jail files can be checked"
-    if not jail_key(release):
-        return None, "no known LG jail files for webOS %s" % release
-    return None, "no verified jail files for webOS %s (the LG download failed; tried again within an hour)" % release
-
-
-def _rt_identity():
-    """the shared runtime's identity: the rt/IMAGE name plus the sha256 of the boot image
-    (rt/atl/lib/java/dex/art/oat/arm/boot.art and boot.oat). Two builds can share the IMAGE
-    name while differing in boot.art/boot.oat, and that difference invalidates every ART
-    cache (D3: the broken and fixed 0.2.100 slims shared a name but differed in exactly
-    those two files, and the startup move-home check stayed silent). A boot file that is
-    absent or unreadable contributes an empty slot (name-only for that file) — the
-    identity never fails. Old name-only records won't match, which safely triggers one
-    move-home. "" if the IMAGE name itself is unreadable."""
-    try:
-        name = open(os.path.join(D, "rt", "IMAGE")).read().strip()
-    except OSError:
-        return ""
-    parts = [name]
-    for rel in ("atl/lib/java/dex/art/oat/arm/boot.art",
-                "atl/lib/java/dex/art/oat/arm/boot.oat"):
-        try:
-            parts.append(_file_sha256(os.path.join(D, "rt", rel)))
-        except OSError:
-            parts.append("")
-    return "|".join(parts)
-
-
-def _art_cache_complete(d):
-    """True if the app folder d holds a complete ART cache that is safe to move (rule 1): the app has
-    launched at least once since its last install or rebuild (run/runs.log exists), classes.vdex for
-    app.apk exists and is not empty, and no cache file is 0 bytes (ART writing straight onto USB
-    makes 0-byte files — never move that). A cache that is already a symlink is not complete here.
-    ART names the vdex with the full @-escaped APK path
-    (media@developer@apps@usr@palm@applications@<appid>@app.apk@classes.vdex); the literal
-    "app.apk@classes.vdex" never exists, so matching it refused every real cache (D1)."""
-    cache = os.path.join(d, ART_CACHE)
-    if os.path.islink(cache) or not os.path.isdir(cache):
-        return False
-    # the vdex file is <full-@-escaped-apk-path>@app.apk@classes.vdex; match *@app.apk@classes.vdex
-    # (the glob also matches the bare literal name) and require the match to be non-empty
-    try:
-        vdex = [n for n in os.listdir(cache) if n.endswith("@app.apk@classes.vdex")]
-    except OSError:
-        return False
-    if not vdex:
-        return False
-    try:
-        if any(os.path.getsize(os.path.join(cache, n)) <= 0 for n in vdex):
-            return False
-    except OSError:
-        return False
-    try:
-        if os.path.getsize(os.path.join(d, "run", "runs.log")) <= 0:
-            return False
-    except OSError:
-        return False
-    for root, _dirs, files in os.walk(cache):
-        for name in files:
-            try:
-                if os.path.getsize(os.path.join(root, name)) == 0:
-                    return False
-            except OSError:
-                return False
-    return True
-
-
-def _usb_cache_has_zero_bytes(d):
-    """True if the app folder d has its ART cache on USB (a symlink) and any file in it is 0 bytes:
-    the cache ART wrote straight onto the drive, unusable (rule 2 safety net)."""
-    cache = os.path.join(d, ART_CACHE)
-    if not os.path.islink(cache):
-        return False
-    target = os.path.realpath(cache)
-    for root, _dirs, files in os.walk(target):
-        for name in files:
-            try:
-                if os.path.getsize(os.path.join(root, name)) == 0:
-                    return True
-            except OSError:
-                pass
-    return False
-
-
-def _tree_stats(path):
-    """(file count, total bytes) under a path (a single file counts as 1)"""
-    if os.path.isfile(path) and not os.path.islink(path):
-        return 1, os.path.getsize(path)
-    n = total = 0
-    for root, _dirs, files in os.walk(path):
-        for name in files:
-            try:
-                total += os.path.getsize(os.path.join(root, name))
-                n += 1
-            except OSError:
-                pass
-    return n, total
-
-
-def _file_sha256(path):
-    import hashlib
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        while True:
-            b = f.read(1 << 20)
-            if not b:
-                break
-            h.update(b)
-    return h.hexdigest()
-
-
-def _copy_file_best_effort(src, dst):
-    """copy one file's content to dst, mode best-effort (D2, second half): shutil.copy
-    is copyfile + copymode, and copymode's chmod EPERMs on FAT32/exFAT/NTFS for the
-    unprivileged manager (proven live on twin2 as uid 6107) — so a plain shutil.copy
-    to USB raises even though the content copied fine, and the caller records the entry
-    as skipped and aborts the move. Content is what the move verifies, not metadata."""
-    shutil.copyfile(src, dst)
-    try:
-        shutil.copymode(src, dst)
-    except OSError:
-        pass
-
-
-def _copytree_tolerant(src, dst, skipped):
-    """copytree that never dies on one unreadable entry: entries the manager cannot read (e.g. an app-owned
-    0700 tree under run/home) are skipped and recorded in `skipped` as (path, reason) instead of aborting the
-    whole copy with a bare EACCES. Symlinks are re-created as symlinks, FIFOs are re-created, sockets and
-    device nodes are skipped (they cannot live on the drive). The caller must NOT treat a copy with skipped
-    entries as complete — _move_one refuses to switch to it (see below); the list exists so the failure can
-    name the exact paths and the remedy instead of failing blind."""
-    try:
-        os.makedirs(dst, exist_ok=True)
-    except OSError as e:
-        skipped.append((src, str(e)))
-        return
-    try:
-        names = os.listdir(src)
-    except OSError as e:
-        skipped.append((src, str(e)))
-        return
-    for name in names:
-        s = os.path.join(src, name)
-        d = os.path.join(dst, name)
-        try:
-            st = os.lstat(s)
-        except OSError as e:
-            skipped.append((s, str(e)))
-            continue
-        try:
-            if stat.S_ISLNK(st.st_mode):
-                os.symlink(os.readlink(s), d)
-            elif stat.S_ISDIR(st.st_mode):
-                _copytree_tolerant(s, d, skipped)
-            elif stat.S_ISREG(st.st_mode):
-                # copy content, not copy2: FAT/exFAT/NTFS cannot take ownership or
-                # timestamps, and copystat fails there; the mode copy is best-effort
-                # (shutil.copy's copymode chmod EPERMs on these filesystems — D2)
-                _copy_file_best_effort(s, d)
-            elif stat.S_ISFIFO(st.st_mode):
-                os.mkfifo(d)
-            else:
-                skipped.append((s, "unsupported file type"))
-        except OSError as e:
-            skipped.append((s, str(e)))
-
-
-def _copy_to_usb(src, dst):
-    """copy a file or dir to dst (which must not exist yet); returns (file count, bytes, skipped).
-    `skipped` lists entries that could not be read (see _copytree_tolerant) — a non-empty list means the
-    copy is partial and the caller must not switch to it. Never raises for an unreadable entry."""
-    skipped = []
-    if os.path.isdir(src) and not os.path.islink(src):
-        _copytree_tolerant(src, dst, skipped)
-    elif os.path.islink(src):
-        try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            os.symlink(os.readlink(src), dst)
-        except OSError as e:
-            skipped.append((src, str(e)))
-    else:
-        try:
-            os.makedirs(os.path.dirname(dst), exist_ok=True)
-            _copy_file_best_effort(src, dst)  # copy, not copy2: see _copytree_tolerant
-        except OSError as e:
-            skipped.append((src, str(e)))
-    return _tree_stats(dst) + (skipped,)
-
-
-def _remove_tree(path):
-    """best-effort removal of a file, symlink or dir tree (a partial USB copy left by a failed move, or the
-    renamed-aside backup after a successful switch). Retries an entry after chmod'ing it writable: a tree the
-    manager itself copied can hold mode-000 files, which rmtree would otherwise fail to unlink. Entries
-    owned by another uid stay behind (only the owner can chmod them) — callers must not assume success."""
-    if os.path.islink(path) or not os.path.isdir(path):
-        try:
-            os.remove(path)
-        except OSError:
-            pass
-        return
-
-    def _onerr(fn, p, _exc):
-        try:
-            os.chmod(p, 0o700)
-            fn(p)
-        except OSError:
-            pass
-
-    try:
-        shutil.rmtree(path, onerror=_onerr)
-    except OSError:
-        pass
-
-
-def _chmod_tree_world(path):
-    """make a USB tree usable by every app user (each wrapper runs as its own uid): dirs 0777, files keep their
-    execute bits and gain read+write for everyone"""
-    if os.path.isfile(path) and not os.path.islink(path):
-        try:
-            mode = os.stat(path).st_mode
-            os.chmod(path, (mode & 0o777) | 0o666)
-        except OSError:
-            pass
-        return
-    for root, _dirs, files in os.walk(path):
-        try:
-            os.chmod(root, 0o777)
-        except OSError:
-            pass
-        for name in files:
-            p = os.path.join(root, name)
-            try:
-                mode = os.stat(p).st_mode
-                os.chmod(p, (mode & 0o777) | 0o666)
-            except OSError:
-                pass
-
-
-def _move_one(src, dst):
-    """move one file/dir to dst (on USB) and leave a symlink at src: copy, verify, switch, delete the old copy.
-    Returns (ok, message). Never deletes the original before the copy is verified, and never leaves a partial
-    USB copy behind: any failure after the copy removes dst, so a retry can work (0.1.8 left the copy and the
-    retry died on "already exists on the USB drive"). A symlink whose target is gone is reported as missing,
-    not as "already on USB" (0.1.8 compared realpaths without checking the target exists)."""
-    if os.path.islink(src):
-        if os.path.realpath(src) == os.path.realpath(dst):
-            if os.path.exists(dst):
-                return True, "already on USB"
-            return False, ("%s is already on USB but its USB copy is missing — "
-                           "reinstall the app to repair it" % os.path.basename(src))
-        return False, "%s is already a symlink somewhere else" % os.path.basename(src)
-    if not os.path.exists(src) and not os.path.islink(src):
-        # a previous switch died after renaming src aside and before restoring it: the data sits in the
-        # leftover .usb-bak — put it back instead of reporting "nothing to move". The newest backup holds
-        # the data (an older one is a stale duplicate snapshot from a switch whose cleanup failed).
-        bak0 = src + ".usb-bak"
-        cands = [c for c in [bak0] + sorted(glob.glob(bak0 + ".*")) if os.path.lexists(c)]
-        if cands:
-            cands.sort(key=lambda p: os.path.getmtime(p))
-            try:
-                os.rename(cands[-1], src)
-                log("move: restored leftover", cands[-1])
-            except OSError:
-                pass
-    if not os.path.exists(src):
-        return True, "nothing to move"
-    if os.path.lexists(dst):
-        # a stale copy from an earlier failed move: the original is intact at src, so drop it and retry
-        log("move: removing stale USB copy", dst)
-        _remove_tree(dst)
-    n0, b0 = _tree_stats(src)
-    sha0 = _file_sha256(src) if os.path.isfile(src) else None
-    try:
-        n1, b1, skipped = _copy_to_usb(src, dst)
-    except OSError as e:
-        return False, "copy failed (%s)" % e
-    if skipped:
-        _remove_tree(dst)
-        shown = ", ".join(p for p, _e in skipped[:3])
-        if len(skipped) > 3:
-            shown += " (+%d more)" % (len(skipped) - 3)
-        return False, ("copy skipped %d unreadable entries (%s): the app made them private to itself — "
-                       "launch the app once so its launcher can make its data readable, then retry"
-                       % (len(skipped), shown))
-    if (n0, b0) != (n1, b1) or (sha0 and _file_sha256(dst) != sha0):
-        _remove_tree(dst)
-        return False, "copy did not verify (%d files/%d bytes -> %d files/%d bytes)" % (n0, b0, n1, b1)
-    bak = src + ".usb-bak"
-    if os.path.lexists(bak):
-        # a stale backup from a switch whose cleanup failed (its tree holds dirs the manager could not
-        # write): drop it if possible; if it cannot be dropped, use a fresh name so the switch cannot
-        # fail with ENOTEMPTY — the stale copy is a duplicate snapshot, src is the live data
-        _remove_tree(bak)
-        if os.path.lexists(bak):
-            bak = "%s.%d" % (bak, os.getpid())
-    try:
-        os.rename(src, bak)
-        os.symlink(dst, src)
-        if not os.path.exists(src):
-            raise OSError("symlink does not resolve")
-        _chmod_tree_world(dst)
-    except OSError as e:
-        try:
-            if os.path.islink(src):
-                os.remove(src)
-            os.rename(bak, src)
-        except OSError:
-            pass
-        _remove_tree(dst)
-        return False, "switch failed (%s); the original is back" % e
-    _remove_tree(bak)
-    return True, "moved (%d files, %.1f MB)" % (n1, b1 / 1048576.0)
-
-
-def _move_back(link, target):
-    """reverse of _move_one: copy the USB content back to link's location and remove the USB copy.
-    Like _move_one, a failed attempt leaves nothing behind: a stale .usb-back temp is dropped at entry and
-    the temp is removed on copy/verify/switch failure, so a retry can work."""
-    tmp = link + ".usb-back"
-    if os.path.lexists(tmp):
-        # a stale temp from an earlier failed move-back: link and target are intact, so dropping it is safe
-        log("move-back: removing stale temp", tmp)
-        _remove_tree(tmp)
-    n0, b0 = _tree_stats(target)
-    sha0 = _file_sha256(target) if os.path.isfile(target) else None
-    try:
-        n1, b1, skipped = _copy_to_usb(target, tmp)
-    except OSError as e:
-        return False, "copy failed (%s)" % e
-    if skipped:
-        _remove_tree(tmp)
-        shown = ", ".join(p for p, _e in skipped[:3])
-        if len(skipped) > 3:
-            shown += " (+%d more)" % (len(skipped) - 3)
-        return False, ("copy skipped %d unreadable entries (%s): the USB copy has entries the manager "
-                       "cannot read — the copy stays on the USB drive" % (len(skipped), shown))
-    if (n0, b0) != (n1, b1) or (sha0 and _file_sha256(tmp) != sha0):
-        _remove_tree(tmp)
-        return False, "copy did not verify"
-    linkbak = link + ".usb-link"
-    try:
-        os.rename(link, linkbak)  # the symlink aside (rename works on symlinks, target untouched)
-        os.rename(tmp, link)
-    except OSError as e:
-        try:
-            os.rename(linkbak, link)
-        except OSError:
-            pass
-        _remove_tree(tmp)
-        return False, "switch failed (%s)" % e
-    try:
-        os.remove(linkbak)
-    except OSError:
-        pass
-    _remove_tree(target)
-    return True, "moved back (%d files, %.1f MB)" % (n1, b1 / 1048576.0)
+    return jail_config.jail_files(D, RUN, log)
 
 
 def _usb_app_dir(drive, appid):
     return os.path.join(drive["mount"], USB_DIR, appid)
+
+
+def _relink_usb(d):
+    """a stick plugged in again can get another device name (sda1 -> sdb1): the app's links follow it when the
+    claimed drive holds the same path"""
+    root = USB_ROOT.rstrip("/") + "/"
+    for p in (os.path.join(d, "app.apk"), os.path.join(d, ART_CACHE)):
+        try:
+            if not os.path.islink(p) or os.path.exists(p):
+                continue
+            rest = os.readlink(p)
+            if not rest.startswith(root):
+                continue
+            drive = atl_usb_drive()
+            new = drive and os.path.join(drive["mount"], *rest[len(root):].split("/")[2:])
+            if not new or not os.path.exists(new):
+                continue
+            tmp = "%s.relink-%d" % (p, threading.get_ident())
+            os.symlink(new, tmp)
+            os.replace(tmp, p)
+            log("USB drive has a new name:", p, "->", new)
+        except OSError as e:
+            log("relink", p, repr(e))
 
 
 def app_usb_state(appid):
@@ -2628,6 +2193,7 @@ def app_usb_state(appid):
     ok if every such symlink still resolves (the drive is connected), drive is the
     <USB_ROOT>/<dev>/<part> mount or None."""
     d = os.path.join(APPS, appid)
+    _relink_usb(d)
     on_usb, ok, drive = False, True, None
     root_parts = [p for p in USB_ROOT.split(os.sep) if p]
     for p in (os.path.join(d, "app.apk"), os.path.join(d, ART_CACHE)):
@@ -2664,7 +2230,7 @@ def move_app_to_usb(appid):
         # halfway through the move.
         return False, ("cannot move: this app's folder is not writable by the manager (installed before "
                        "0.1.9) — rebuild the app from its card first, then retry the move")
-    if not _art_cache_complete(d):
+    if not storage_files.art_cache_complete(d):
         return False, ("cannot move yet: launch the app once first so its ART cache is built on internal "
                        "storage (the cache must hold a non-empty classes.vdex)")
     udir = _usb_app_dir(drive, appid)
@@ -2679,23 +2245,31 @@ def move_app_to_usb(appid):
         need += os.path.getsize(apk)
     cache = os.path.join(d, ART_CACHE)
     if os.path.isdir(cache) and not os.path.islink(cache):
-        need += _tree_stats(cache)[1]
+        need += storage_files.tree_stats(cache)[1]
     free = _usb_free_mb(drive["mount"])
     if free is not None and (need >> 20) + 5 > free:
         return False, "not enough room on the USB drive (needs about %d MB, %d MB free)" % ((need >> 20) + 5, free)
-    msgs, ok = [], True
-    for label, srcp, dst in (("app.apk", apk, os.path.join(udir, "app.apk")),
-                             ("ART cache", cache, os.path.join(udir, "art-arm"))):
-        good, msg = _move_one(srcp, dst)
-        msgs.append("%s: %s" % (label, msg))
-        if not good:
-            ok = False
-            break
+    msgs, staged = [], []
+    try:
+        for label, srcp, dst in (("app.apk", apk, os.path.join(udir, "app.apk")),
+                                 ("ART cache", cache, os.path.join(udir, "art-arm"))):
+            good, msg = storage_files.stage_move(srcp, dst, staged, log)
+            msgs.append("%s: %s" % (label, msg))
+            if not good:
+                return False, "; ".join(msgs)
+        ok, reason = storage_files.switch_moves(staged)
+        if not ok:
+            msgs.append(reason)
+            cleanup_helper_sync()
+    finally:
+        for original, copy in staged:
+            if not os.path.islink(original) and os.path.exists(original):
+                storage_files.remove_tree(copy)
     if ok:
         # record which runtime this cache was built against: a manager update replaces rt/ and
         # invalidates it, and the startup check moves the app home first (rule 2)
         try:
-            ident = _rt_identity()
+            ident = storage_files.runtime_identity(D)
             if ident:
                 with open(os.path.join(d, "run", "usb-rt-identity"), "w") as f:
                     f.write(ident + "\n")
@@ -2781,7 +2355,7 @@ def _repair_restored_cache(cache_dir, appid):
                     n_dex += 1
             except OSError:
                 pass
-    _chmod_tree_world(cache_dir)
+    storage_files.chmod_tree_world(cache_dir)
     log("move-back: repaired restored ART cache %s for %s (removed %d 0-byte files and %d .dex "
         "outputs; .vdex files kept; cache directories made world-writable so ART rebuilds the "
         "outputs as the app on next launch)" % (cache_dir, appid, n_zero, n_dex))
@@ -2816,11 +2390,15 @@ def move_app_to_internal(appid):
             msgs.append("%s: already internal" % label)
             continue
         target = os.path.realpath(srcp)
+        if not os.path.exists(target) and label == "ART cache" and ok:  # the APK is here: ART makes the cache again
+            os.unlink(srcp)
+            msgs.append("ART cache: the USB copy is gone, made again at the next start")
+            continue
         if not os.path.exists(target):
             msgs.append("%s: the USB copy is gone (is the drive connected?)" % label)
             ok = False
             continue
-        good, msg = _move_back(srcp, target)
+        good, msg = storage_files.move_back(srcp, target, log)
         msgs.append("%s: %s" % (label, msg))
         if not good:
             ok = False
@@ -2904,7 +2482,7 @@ def storage_status():
     for a in installed():
         on_usb, ok, drv = app_usb_state(a["id"])
         apps.append({"id": a["id"], "title": a["title"], "on_usb": on_usb, "usb_ok": ok, "usb_drive": drv,
-                     "usb_cache_bad": _usb_cache_has_zero_bytes(os.path.join(APPS, a["id"]))})
+                     "usb_cache_bad": storage_files.usb_cache_has_zero_bytes(os.path.join(APPS, a["id"]))})
     return {"internal_free_mb": free_mb(), "drives": drives,
             "atl_drive": drive["mount"] if drive else None,
             "jail": {"ok": jail_conf is not None, "reason": jail_reason or ""},
@@ -2939,23 +2517,27 @@ def problem_report(appid):
     fields = [("Build", "ATL WebOS Non-Rooted, manager %s" % mv), ("Runtime", rtv)] + gpu_fields()
     if appid == "all":
         apps = [(a["id"], os.path.join(APPS, a["id"])) for a in installed()]
+        fields += [("App folder", "%s: %s" % (i, app_folder_facts(i))) for i, _d in apps]
         files = [("manager/%s" % n, os.path.join(RUN, n))
                  for n in ("manager.log", "nrmgr.log", "nrmgr.out", "nrui.log", "shim.log")]
         files.append(("manager/gpu.txt", gpu_check().get("_raw", "").encode()))
-        # each app's last run too (the end of each log), so one report covers every app
-        for a in installed():
+        # each app's last run too (the start and end of each log), so one report covers every app
+        listed = installed()
+        titles = [report.safe_name(a["title"]) for a in listed]  # two apps can have the same title: then its id too
+        names = {a["id"]: t if titles.count(t) == 1 else "%s-%s" % (t, a["id"][len(PREFIX):]) for a, t in zip(listed, titles)}
+        for a in listed:
             r = os.path.join(APPS, a["id"], "run")
             for n in ("nr.log", "app.log", "shim.log", "vdec.log"):
-                data = _log_tail(os.path.join(r, n), 393216)
+                data = report.read_log(os.path.join(r, n), 393216)
                 if data:
-                    files.append(("apps/%s/%s" % (report.safe_name(a["title"]), n), data))
-            files += webview_files(r, "apps/%s/" % report.safe_name(a["title"]))
+                    files.append(("apps/%s/%s" % (names[a["id"]], n), data))
+            files += webview_files(r, "apps/%s/" % names[a["id"]])
         lay = engine_layout() if os.path.isfile("/usr/lib/libcbe.so") else None
         if lay:
             files.append(("webview-engine-layout.txt", lay))
         return report.tv_report(apps, fields, files)
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid)):
-        raise ValueError("unknown app")
+        raise LookupError("unknown app")
     d = os.path.join(APPS, appid)
     r = os.path.join(d, "run")
     logs = [("app.log", r + "/app.log"), ("shim.log", r + "/shim.log"), ("vdec.log", r + "/vdec.log"),
@@ -2963,6 +2545,10 @@ def problem_report(appid):
     # the TV web engine of the app's WebViews: the helper's own log (steps, crash report), the engine's output and,
     # once the app has used it, the engine's class layouts read from this TV's libraries (engdump.py)
     files = [("manager-activity.log", report.lines_about(LOG, appid))] + webview_files(r)
+    # the manager's own last two starts: how its window ended ("ATL closed" while the app kept running)
+    files += [("manager/%s.log%s" % (n, prev), os.path.join(RUN, "%s.log%s" % (n, prev)))
+              for n in ("manager", "nrui", "shim") for prev in ("", ".prev")]
+    fields.append(("App folder", app_folder_facts(appid)))
     return report.app_report(appid, d, logs, fields, files, settings=read_settings(appid))
 
 
@@ -3047,9 +2633,26 @@ CAPS_RUN = [
 
 
 # launchers made before 0.2.222 do not read the manager's General settings (run/general.conf): the line that collects
-# the app's ENV_ settings reads that file first. Rewritten like the stamp.
+# the app's ENV_ settings reads that file first. The current launcher reads the DRM plugin activation before both.
 GENERAL_RUN = (b"""EXTRA=$( (sed -n 's/^ENV_//p' "$D/apk.conf"; """,
-               b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
+               b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/drm/active.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """)
+GENERAL_RUN_PREV = b"""EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; """
+DRM_STORAGE_RUN = b"""# per-app private storage for DRM provider persistent data (licences/certificates); no /tmp paths
+mkdir -p "$P/data/drm" 2>/dev/null
+chmod 700 "$P/data/drm" 2>/dev/null
+DRMENV="ATL_DRM_STORAGE_DIR=$P/data/drm"
+"""
+DRM_GMP_RUN = b"""# webOS 4's Widevine CDM (libwvcdm_shared) needs libgmp.so.3, which asks for an executable
+# stack. When the app starts without the GPU path (ATL_GL=sw, run/gpu-off), the loader has
+# not made the stack executable early and dlopen(libwvcdm) fails (EINVAL). Preload it with
+# the app whenever a DRM provider is configured.
+case " $EXTRA " in
+*" ATL_DRM_PROVIDER="*)
+	[ -f /usr/lib/libgmp.so.3 ] && PRELOAD="${PRELOAD:+$PRELOAD:}/usr/lib/libgmp.so.3" ;;
+esac
+"""
+DRM_ENV_RUN = ((b'GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA $LOCENV \\\n',
+                b'GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $DRMENV $EXTRA $LOCENV \\\n'),)
 
 
 INPUT_RUN = (
@@ -3057,6 +2660,53 @@ INPUT_RUN = (
     (b'ATL_IS_TELEVISION=1 ATL_DENSITY=320 ', b'ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 '),
     (b'DP=$(cv DPAD); [ "$DP" = mouse ]', b'DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ]'),
 )
+SOCKET_RUN = ((b'''S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
+''', b'''S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
+rm -f "$S"  # the last run's: it stays, and the wait below would take it for the new bridge's (app without a display)
+'''),)
+# when an app draws on the CPU instead of the GPU: the choice at the start, the minute after which a failure is
+# forgotten, and the rule at the end (the rest of the script). They only work together, so all are replaced or none
+GPU_PARTS = (rb'(?s)(?<=\nGPUENV=ATL_GPU_WL=1\n).*?(?=# ATL accepts multiple APKs)',
+             rb'(?m)^\( while sleep 60; do .*$',
+             rb'(?s)(?<=\n)# a crash or failure within a minute on the GPU.*')
+
+
+# launchers made before 0.2.255 do not look for what waits in run/apps/<app>/: RUN_SH's lines for it go before the same
+# line of theirs
+UP_RUN = b"up() { cut -d' ' -f1 /proc/uptime; }\n"
+WAIT_DIR = b"W=$M/run/apps/$ID\n"
+WAIT_RUN = RUN_SH.encode()[RUN_SH.encode().index(b"# Some TVs do not let the manager write"):RUN_SH.encode().index(UP_RUN)]
+
+
+def launcher_takes_over(appid):
+    return WAIT_DIR in _launcher(appid)[1]
+
+
+def _gpu_rule(script):
+    """an app's launcher with the GPU rule of RUN_SH"""
+    now = [re.findall(part, RUN_SH.encode()) for part in GPU_PARTS]
+    if any(len(n) != 1 or len(re.findall(part, script)) != 1 for part, n in zip(GPU_PARTS, now)):
+        return script
+    for part, (text,) in zip(GPU_PARTS, now):
+        script = re.sub(part, lambda _m: text, script)
+    return script
+
+
+def gpu_again(appid):
+    """forget that an app failed on the GPU; True if it was off"""
+    off = False
+    for name in ("gpu-failed", "gpu-off"):
+        try:
+            os.remove(os.path.join(APPS, appid, "run", name))
+            off = name == "gpu-off"
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            if not _refused(e):
+                raise
+            _wait(appid, "gpu-again", "", e)
+            off = name == "gpu-off"
+    return off
 
 
 # 285: every launcher carries a version marker. upgrade_launcher_stamp
@@ -3067,7 +2717,7 @@ INPUT_RUN = (
 # launcher unless it also happened to be pre-0.2.248, so e.g. HD VideoBox
 # kept forgetting its session on a launcher without the snapshot block.
 # Bump this marker whenever RUN_SH changes in a way installed apps need.
-LAUNCHER_MARKER = b"# atl-launcher-version: 285"
+LAUNCHER_MARKER = b"# atl-launcher-version: 288"
 
 
 def upgrade_launcher_stamp(appid):
@@ -3085,11 +2735,32 @@ def upgrade_launcher_stamp(appid):
     if all(o in new for o, _n in CAPS_RUN) and all(n.decode() in RUN_SH for _o, n in CAPS_RUN):
         for o, n in CAPS_RUN:
             new = new.replace(o, n, 1)
-    if GENERAL_RUN[0] in new and GENERAL_RUN[1].decode() in RUN_SH:
+    if GENERAL_RUN[0] in new:
         new = new.replace(GENERAL_RUN[0], GENERAL_RUN[1], 1)
-    for old, changed in INPUT_RUN:
+    elif GENERAL_RUN_PREV in new:
+        new = new.replace(GENERAL_RUN_PREV, GENERAL_RUN[1], 1)
+    if GENERAL_RUN[1] in new:
+        new = new.replace(b") | tr '\\n' ' ')\n", b") | tr '\\n' ' ' )\n", 1)
+    if DRM_STORAGE_RUN not in new and GENERAL_RUN[1] in new:
+        at = new.find(GENERAL_RUN[1])
+        end = new.find(b'\n', at)
+        if end >= 0:
+            new = new[:end + 1] + DRM_STORAGE_RUN + new[end + 1:]
+    if DRM_GMP_RUN not in new:
+        at = new.find(b"# sound goes to the TV's PulseAudio;")
+        if at >= 0:
+            new = new[:at] + DRM_GMP_RUN + new[at:]
+    for old, changed in DRM_ENV_RUN:
+        if old in new and changed not in new:
+            new = new.replace(old, changed, 1)
+    for old, changed in INPUT_RUN + SOCKET_RUN:
         if old in new and changed not in new and changed.decode() in RUN_SH:
             new = new.replace(old, changed, 1)
+    if WAIT_DIR not in new and new.count(UP_RUN) == 1:
+        new = new.replace(UP_RUN, WAIT_RUN + UP_RUN)
+    new = _gpu_rule(new)
+    # Upgrade both the legacy launcher and the first private launcher,
+    # which refused to start after the developer-mode boot permission reset.
     # 285: a missing/different version marker regenerates the launcher whole
     # from the current RUN_SH, for every app - crucially including launchers
     # that have machine-id but predate a later block such as the 283
@@ -3152,17 +2823,34 @@ def upgrade_app_helpers(appid):
     return done
 
 
+def extra_requested(appid):
+    for name, on in (("extra-logging-on", True), ("extra-logging-off", False)):
+        if os.path.exists(_waiting(appid, name)):
+            return on
+    return report.extra_requested(os.path.join(APPS, appid, "run"))
+
+
 def extra_logging(appid, on=True):
     if not appid.startswith(PREFIX) or "/" in appid or not os.path.isdir(os.path.join(APPS, appid, "run")):
         return False, "unknown app"
+    names = ("extra-logging-on", "extra-logging-off")
     try:
-        report.request_extra(os.path.join(APPS, appid, "run"), on)
+        try:
+            report.request_extra(os.path.join(APPS, appid, "run"), on)
+            _waited(appid, *names)
+        except OSError as e:
+            if not _refused(e):
+                raise
+            _waited(appid, names[on])
+            _wait(appid, names[not on], "", e)
     except OSError as e:
         return False, "cannot save (%s)" % e
     if not on:
-        return True, "extra logging is off from the next start of the app"
+        return True, _saved(appid, "extra logging is off from the next start of the app")
     if not helper_moved(appid) and not launcher_keeps_extra(appid):
         upgrade_launcher_extra(appid)
+    if os.path.exists(_waiting(appid, names[0])) and not launcher_takes_over(appid):
+        return True, _saved(appid, "")
     if not launcher_keeps_extra(appid):
         return True, ("extra logging is on for the next start only: this app was installed by an older ATL WebOS, "
                       "tap Reinstall once so it stays on. Open the app on the TV, make the problem happen, then tap Get report")
@@ -3171,621 +2859,36 @@ def extra_logging(appid, on=True):
 
 
 def app_id_for(pkg):
+    """Preserve existing wrapper IDs even after another colliding app is removed."""
     slug = re.sub(r"[^a-z0-9]", "", (pkg or "app").lower())[-40:] or "app"
-    return PREFIX + slug
-
-
-RUN_SH = r"""#!/bin/sh
-# atl-launcher-version: 285
-# bin/run.sh of a ATL WebOS no-root app (made by the manager io.github.sarahahzub.webosatl): starts the manager's shared ATL runtime
-# with this app's APK. Data and logs are in this app's run/ folder. bin/run is atlvdec (the hardware video helper):
-# started by SAM it execs this script; started here with a socket path it is the helper. LG's media pipeline only
-# accepts (and shows the picture of) a player whose exe is the app's bin/run, the exe of the app's luna role.
-D=$(cd "$(dirname "$0")/.." && pwd)
-ID=$(basename "$D")
-M=$(dirname "$D")/@MANAGER@
-R=$D/run
-ulimit -c 0
-umask 022  # manager reads the launcher logs
-# Application state belongs to the app UID. Only the ART cache stays at the
-# manager-visible path for startup optimization, runtime updates and USB moves.
-P=$R/private
-private_state() (
-	set -e
-	umask 077
-	[ ! -L "$R" ] && [ ! -L "$P" ] || exit 1
-	if [ ! -d "$P" ]; then mkdir "$P"; fi
-	cd -P "$P"
-	# Some firmware resets all of /media/developer to 0777 at boot.
-	# Work on the directory we entered. Never chmod a foreign directory.
-	owner=$(id -u)
-	[ "$(stat -c %u .)" = "$owner" ] || exit 1
-	[ ! -L .ready ] || exit 1
-	if [ "$(stat -c %a .)" != 700 ]; then
-		chmod 700 . || exit 1
-		[ "$(stat -c %a .)" = 700 ] || exit 1
-	fi
-	if [ ! -f .ready ]; then
-		# Rename on the same filesystem. Never copy databases or replace
-		# existing state. An interrupted migration resumes on the next start.
-		for path in "$R/data" "$R/home" "$R/home/.cache" "$R/home/.cache/art" data home home/.cache; do
-			[ ! -L "$path" ] || exit 1
-		done
-		if [ -d "$R/data" ]; then
-			[ ! -e data ] || exit 1
-			mv "$R/data" data
-		fi
-		mkdir -p data home/.cache
-		# Move hidden preferences too. Leave the compiled code in place.
-		for from in "$R/home" "$R/home/.cache"; do
-			for src in "$from"/* "$from"/.[!.]* "$from"/..?*; do
-				[ -e "$src" ] || [ -L "$src" ] || continue
-				case "$src" in "$R/home/.cache"|"$R/home/.cache/art") continue;; esac
-				dst=${src#"$R/"}
-				[ ! -e "$dst" ] && [ ! -L "$dst" ] || exit 1
-				mv "$src" "$dst"
-			done
-		done
-		(umask 022; mkdir -p "$R/home/.cache/art")
-		if [ ! -L home/.cache/art ]; then ln -s "$R/home/.cache/art" home/.cache/art; fi
-		(set -C; : > .ready)
-	fi
-	# WebView stores cookies here. Keep its log files outside the profile
-	# so the manager can still produce reports.
-	[ ! -L "$R/cbe" ] && [ ! -L "$R/cbe/user-data" ] || exit 1
-	if [ -d "$R/cbe/user-data" ]; then
-		(cd -P "$R/cbe/user-data"; [ "$(stat -c %u .)" = "$owner" ] || exit 1; chmod 700 .)
-	fi
-	[ -d data ] && [ ! -L data ] && [ -d home ] && [ ! -L home ]
-)
-private_state
-if [ "$?" -ne 0 ]; then echo "ATL: cannot open private app storage" >&2; exit 1; fi
-# problem reports (manager page "Get report", report.py): the last 3 runs' logs are kept (<log>, .run1, .run2) and
-# run/runs.log records each start and how it ended
-rot() {
-	[ -f "$1.run1" ] && mv -f "$1.run1" "$1.run2"
-	if [ ! -f "$1" ]; then rm -f "$1.run1"; return; fi
-	cat "$1.1" "$1" > "$1.t" 2>/dev/null; rm -f "$1" "$1.1"
-	if [ "$(wc -c < "$1.t")" -gt 1048576 ]; then  # like report.rotate: the first 256 KB and the last 768 KB
-		{ dd if="$1.t" bs=262144 count=1 2>/dev/null; printf '\n[... ATL WebOS: the middle of this run left out ...]\n'; tail -c 786432 "$1.t"; } > "$1.run1"
-		rm -f "$1.t"
-	else
-		mv -f "$1.t" "$1.run1"
-	fi
-}
-for f in nr app shim vdec; do [ -f "$R/$f.log.prev" ] && [ ! -f "$R/$f.log.run1" ] && mv -f "$R/$f.log.prev" "$R/$f.log.run1"; rot "$R/$f.log"; done
-# the TV web engine helper's logs (run/cbe) get every run appended (each starts with a "---- helper start" line):
-# their last 256 KB stay, rewritten in place (the engine appends to cbe.log while it runs)
-cbetrim() { for f in "$R/cbe/cbe.log" "$R/cbe/atlcbe.log"; do
-	[ -f "$f" ] && [ "$(wc -c < "$f")" -gt 262144 ] && tail -c 262144 "$f" > "$f.t" && cat "$f.t" > "$f"
-	rm -f "$f.t"
-done; }
-up() { cut -d' ' -f1 /proc/uptime; }
-rec() { [ -f "$R/runs.log" ] && tail -n 29 "$R/runs.log" > "$R/runs.log.tmp" && mv -f "$R/runs.log.tmp" "$R/runs.log"; echo "$1" >> "$R/runs.log"; }
-# extra logging (the page's switch: extra-logging-on stays until it is turned off; extra-logging-next is an older
-# page's request for one start): debug logs only, no behaviour change; logs may grow 4x before they are trimmed
-LIM=524288; XENV=; XL=false
-if [ -f "$R/extra-logging-on" ] || [ -f "$R/extra-logging-next" ]; then
-	rm -f "$R/extra-logging-next"; : > "$R/extra-logging"; LIM=2097152; XL=true
-	XENV="XDGSHIM_DEBUG=1 ATL_KEY_TRACE=4000 ATL_DPAD_DEBUG=1 ATL_SKIA_ROOT_STATS=1 ATL_TOUCH_DEBUG=1 ATL_HWDEC_DEBUG=1 ATLVDEC_SF_DEBUG=1 ATL_SWAPDIAG=1 ATLCBE_DEBUG=1"
-else
-	rm -f "$R/extra-logging"
-fi
-L=$R/nr.log
-o() { echo "$(up) $*" >> "$L"; }
-o "start $ID uid $(id -u) $(awk '/MemAvailable/{printf "avail=%dMB", $2/1024}' /proc/meminfo)${XENV:+ extra logging}"
-rec "{\"ev\": \"start\", \"t\": $(date +%s), \"up\": $(up), \"extra\": $XL}"
-# a toast names the problem on the TV (best effort: luna-send may be absent in the jail); the log line stays either way
-toast() { for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.notification/createToast "{\"sourceId\":\"$ID\",\"message\":\"$1\"}" >/dev/null 2>&1 && return 0; done; return 0; }
-title() { T=$(sed -n 's/.*"title"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$D/appinfo.json" 2>/dev/null | head -1); [ -n "$T" ] || T="$ID"; printf '%s' "$T" | tr -d '"\'; }
-if [ ! -x "$M/rt/AppRun" ]; then
-	o "the ATL WebOS manager (@MANAGER@) with the runtime is not installed"
-	toast "ATL WebOS: $(title) needs the manager — reinstall ATL WebOS to use it"
-	exit 1
-fi
-# the shared runtime link is a singleton in sticky /tmp: a removed manager can leave it dangling at a deleted rt,
-# and this app's user cannot unlink another user's link. AppRun would fail on a missing ld-linux; say so instead.
-if [ -L /tmp/atlnr/atl ] && [ ! -e /tmp/atlnr/atl ]; then
-	rm -f /tmp/atlnr/atl 2>/dev/null
-	if [ -L /tmp/atlnr/atl ]; then
-		o "/tmp/atlnr/atl is dangling (a removed manager's runtime link) and cannot be replaced — restart the TV"
-		toast "ATL WebOS: $(title) cannot start — restart the TV, then open ATL WebOS"
-		exit 1
-	fi
-fi
-# USB storage (rules 2 and 3): app.apk and the ART cache may live on a USB stick, as symlinks to it.
-# The drive must be mounted before the app starts — a drive plugged in while the TV booted may be
-# listed but not mounted. Refuse with a toast instead of letting ATL fail with "file doesn't seem
-# to exist".
-if [ -L "$D/app.apk" ] && [ ! -e "$D/app.apk" ]; then
-	o "app.apk is a dangling symlink (the USB drive is not mounted)"
-	toast "ATL WebOS: $(title) is on a USB drive — plug the USB drive in again"
-	exit 1
-fi
-# Rule 2 safety net: ART writing straight onto USB makes 0-byte cache files. If the USB cache holds
-# any, the cache is unusable — refuse so the manager page can offer the move back to internal.
-if [ -L "$R/home/.cache/art/arm" ]; then
-	ZERO=$(find -L "$R/home/.cache/art/arm" -type f -size 0c 2>/dev/null | head -1)
-	if [ -n "$ZERO" ]; then
-		o "USB ART cache holds 0-byte files ($ZERO) — refusing to start; move the app back to internal storage"
-		toast "ATL WebOS: $(title) needs moving back to internal storage — open ATL WebOS"
-		exit 1
-	fi
-fi
-# install-time preparation: the manager compiled this app's code at install (run/home/.cache/art/arm/.atl-prep names
-# the runtime). After a manager update those files belong to another runtime: drop them, ART compiles again now.
-C=$R/home/.cache/art/arm
-if [ -f "$C/.atl-prep" ]; then
-	B=$M/rt/atl/lib/java/dex/art/oat/arm
-	# stat, not wc -c: busybox wc reads the whole file (boot.oat is 19 MB), 0.39 s of every start on a 1.2 GB TV
-	NOW="$(stat -c %s "$B/boot.art" 2>/dev/null) $(stat -c %s "$B/boot.oat" 2>/dev/null)"
-	OLD="$(cat "$C/.atl-prep" 2>/dev/null)"
-	case "$OLD" in "$NOW"|*" $NOW") OLD="$NOW";; esac
-	if [ "$OLD" != "$NOW" ]; then
-		o "prepared ART cache is for another runtime: removed, ART compiles again"
-		rm -f "$C"/* "$C/.atl-prep" 2>/dev/null
-	fi
-fi
-# the install also unpacked the native libraries (run/private/data/app.apk_/.atl-libs, before the move into
-# run/private: run/data/app.apk_/.atl-libs; app.apk's size and mtime, the number of libraries). While app.apk is that file and the libraries are there, ATL skips its walk through the APK.
-SKIPLIB=
-LB=$P/data/app.apk_
-if [ -f "$LB/.atl-libs" ] && [ ! -L "$D/app.apk" ]; then
-	read -r LS LT LN < "$LB/.atl-libs"
-	HAVE=$(ls "$LB/lib" 2>/dev/null | grep -v '\.atl-tmp$' | wc -l)
-	AS=$(stat -c %s "$D/app.apk" 2>/dev/null); AM=$(stat -c %Y "$D/app.apk" 2>/dev/null)
-	# size + the install's libraries present is the match: mtime changes on every reinstall/copy, and a
-	# packer app extracts its own random-named .so files into lib/ at run time (HD AlfaBox), which only
-	# raises HAVE. Requiring the exact mtime made every such start re-walk the APK for nothing.
-	if [ "$LS" = "$AS" ] && [ "${LN:-x}" -le "$HAVE" ] 2>/dev/null; then
-		SKIPLIB=1
-		o "native libraries: unpacked at install ($LN, $HAVE in lib/ incl. any the app extracted), ATL does not look through the APK"
-	else
-		o "native libraries: the install's list does not match (marker size=$LS mtime=$LT libs=$LN; app.apk size=$AS mtime=$AM; lib/ has $HAVE); ATL looks through the APK"
-	fi
-fi
-# room to start: ATL writes caches, logs and app data from its first second; a full flash fails the start half way
-FREE=$(df -k "$R" 2>/dev/null | awk 'NR==2 {print int($4/1024)}')
-if [ -n "$FREE" ] && [ "$FREE" -lt 8 ]; then
-	o "only $FREE MB free on the app storage: not starting"
-	toast "ATL WebOS: not enough free space to start $(title) ($FREE MB free) - remove an app in ATL WebOS"
-	exit 1
-fi
-# settings: run/settings.conf (written by the manager's page) over the defaults in apk.conf
-cv() { v=$(sed -n "s/^$1=//p" "$R/settings.conf" 2>/dev/null | head -1); [ -n "$v" ] || v=$(sed -n "s/^$1=//p" "$D/apk.conf" 2>/dev/null | head -1); echo "$v"; }
-DP=$(cv DPAD); [ -n "$DP" ] || DP=keys; [ "$DP" = mouse ] && DP=
-SC=$(cv SOFTCURSOR)
-HW=$(cv HWDEC)
-# An app's views draw through Skia (libatlskia.so) on the GPU unless its settings say otherwise: SKIA=0 for GTK's own
-# drawing. SKIA=1 (Skia on the CPU, from before the two Skia choices were merged) draws as the default now. GTK's
-# renderer asks the driver for a fresh full-screen texture about every frame while an app redraws (a 1.2 GB TV,
-# scrolling a React Native app: 88.4 MB/s of GPU memory, and the app closed for low memory within 16-25 s); Skia
-# draws a window whole into one surface it reuses (5.4 MB/s on the same path, and it ran for over six minutes).
-# On a TV whose GTK does not render with GL, ATL_SKIA_GPU falls back to Skia on the CPU.
-SKIAENV="ATL_SKIA=1 ATL_SKIA_GPU=1"
-if [ "$(cv SKIA)" = 0 ]; then SKIAENV=; fi
-mkdir -p /tmp/xdg 2>/dev/null
-S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
-# hardware video (HWDEC=0 in the app's settings: software decoding): atlvdec = this app's bin/run, socket V; the
-# window is exported (XDGSHIM_EXPORT) so the helper can place the video plane under it and xdgshim cuts the hole
-V=/tmp/xdg/atlvdec-$(echo "$ID" | tr . -)
-VDEC=
-if [ "$HW" != 0 ] && [ -x "$D/bin/run" ] && [ -f "$D/bin/run.sh" ] && [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
-	rm -f "$V.winid" "$V.winid.region"
-	# what the TV's decoder takes (codecs, sizes, HDR/Dolby Vision/DTS flags): the helper writes it at every start,
-	# keeping the TV's flags from the last start on the same firmware; ATL advertises from it (AtlHwCaps)
-	env $XENV APPID=$ID SDL_WEBOS_ACCESS_POLICY_KEYS_BACK=true ATLVDEC_SDL=1 ATLVDEC_WINID_FILE="$V.winid" ATLVDEC_CAPS="$R/hwcaps.json" \
-		"$D/bin/run" "$V" 2>> "$R/vdec.log" &
-	VDEC=$!
-	o "hardware video helper pid $VDEC"
-	HWENV="ATL_HWDEC=1 ATL_HWDEC_SOCK=$V ATL_HWDEC_CAPS=$R/hwcaps.json"
-	SHENV="XDGSHIM_EXPORT=$V.winid XDGSHIM_NOOPAQUE=1"
-	if grep -q '^video-hole=clear' "$M/rt/atl/FEATURES" 2>/dev/null; then SHENV="$SHENV XDGSHIM_HOLE=clear"; fi
-else
-	HWENV=; SHENV=
-	o "hardware video off"
-fi
-# WebViews on the TV's own web engine (LG's libcbe.so, the Chromium webOS runs its web apps on): the app's bin/run
-# with libatlcbe.so next to it is the engine helper, started by ATL at the first WebView (android.webkit.CbeEngine);
-# its window joins the surface group xdgshim makes this window own. Every WebView of every app uses it.
-CBEENV=
-cbetrim
-if [ -f /usr/lib/libcbe.so ] && [ -f "$D/bin/libatlcbe.so" ] && \
-   [ "$(head -c 4 "$D/bin/run")" = "$(printf '\177ELF')" ]; then
-	mkdir -p "$R/cbe" || exit 1
-	if [ ! -d "$R/cbe/user-data" ]; then
-		(umask 077; mkdir "$R/cbe/user-data") || exit 1
-	fi
-	CBEENV="ATL_WEBVIEW_ENGINE=lg ATL_CBE_EXE=$D/bin/run ATL_CBE_DATA=$R/cbe ATL_CBE_GROUP=$ID ATL_CBE_LDPATH=/mnt/bsppart/bsp/lib:/mnt/bsppart/bsp/usr/lib:/mnt/license/usr/lib"
-	# the engine shows its window only once this ATL window is on screen (xdgshim writes the file then)
-	CBEENV="$CBEENV ATLCBE_SHOWN=$R/cbe/owner.shown"
-	SHENV="$SHENV XDGSHIM_GROUP=$ID XDGSHIM_SHOWN=$R/cbe/owner.shown"
-	o "WebView engine: the TV's (LG)"
-fi
-# extractNativeLibs="false" (apk.conf LIBS_IN_APK=lib/<abi>/): Android loads the libraries from the APK and dladdr
-# names them "<apk>!/lib/<abi>/<name>"; bionic's dladdr does the same for the unpacked ones (runtime 0.2.141+)
-LIBENV=
-LA=$(sed -n 's/^LIBS_IN_APK=//p' "$D/apk.conf" 2>/dev/null | head -1)
-[ -n "$LA" ] && LIBENV="ATL_NATIVE_LIB_DIR=$P/data/app.apk_/lib ATL_NATIVE_LIB_APK=$D/app.apk!/$LA"
-# the start splash (runtime compat17+, ATL zzz93533): LG's launch picture stays in the window until the app has
-# drawn its content (LG removes its own at the window's first frame, often seconds before the app draws)
-SPENV=
-[ -f "$D/splash.png" ] && SPENV="ATL_START_SPLASH=$D/splash.png"
-# XDGSHIM_TI: run/ti.in takes phone typing and test keys ("k <evdev code> <1|0>": no LG input, the screen can stay off)
-env $XENV XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID XDGSHIM_TI="$R/ti" $SHENV ${DP:+XDGSHIM_DPAD=$DP} ${SC:+XDGSHIM_SOFTCURSOR=$SC} "$M/bin/xdgshim" -1 "$S" 2>> "$R/shim.log" &
-SHIM=$!
-# the bridge makes its socket at once, but on a TV short of memory (apps in swap) its start can take more than the
-# 4 s this waited (the manager failed that way), and the app then started without a display: up to 20 s while it runs
-i=0; while [ ! -S "$S" ] && [ $i -lt 1000 ] && kill -0 $SHIM 2>/dev/null; do sleep 0.02; i=$((i+1)); done
-o "wayland socket $( [ -S "$S" ] && echo ok || echo missing) after $i polls"
-# the manager's General settings (run/general.conf) first: the app's own ENV_ lines, later, win
-EXTRA=$( (sed -n 's/^ENV_//p' "$M/run/general.conf" 2>/dev/null; sed -n 's/^ENV_//p' "$D/apk.conf"; sed -n 's/^ENV_//p' "$R/settings.conf" 2>/dev/null) | tr '\n' ' ')
-# the chosen app locale (uk_UA.UTF-8) is usually not in the TV's C library: GTK then warns "Locale not
-# supported by C library. Using the fallback 'C' locale" on every start (HD AlfaBox log). Keep ATL_LOCALE
-# for the app, but give the C library a locale it has. Later env assignments win, so LOCENV goes after $EXTRA.
-LOCENV=
-WANTLOC=$(sed -n 's/^ENV_LANG=//p' "$M/run/general.conf" 2>/dev/null | head -1)
-if [ -n "$WANTLOC" ] && [ ! -d "/usr/lib/locale/$WANTLOC" ] && [ ! -d "/usr/lib/locale/${WANTLOC%%.*}" ]; then
-	LOCENV="LANG=C.UTF-8 LC_ALL=C.UTF-8"
-	o "locale $WANTLOC is not in the TV C library: C.UTF-8 for GTK, ATL_LOCALE stays for the app"
-fi
-# atlfix32.so is optional. If the TV's loader can't load a preload (e.g. a symbol version is missing),
-# the process dies at exec, so test it with /bin/true first and leave it out if it fails.
-PRELOAD=
-if [ -f "$M/bin/atlfix32.so" ] && LD_PRELOAD="$M/bin/atlfix32.so" /bin/true 2>/dev/null; then
-	PRELOAD="$M/bin/atlfix32.so"
-else
-	o "atlfix32.so does not load under this TV's loader; starting without the preload (LG PulseAudio fix + crash backtrace off)"
-fi
-# sound goes to the TV's PulseAudio; without its socket ALSA's default falls back to a hardware device that takes the
-# audio without playing it (no sound, an underrun at every write). Where the socket is differs between webOS versions.
-PS=
-for ps_s in /var/run/pulse/native /run/pulse/native /tmp/pulse/native /var/run/pulse-system/native /tmp/pulseaudio/native \
-	/var/run/user/*/pulse/native /run/user/*/pulse/native; do
-	[ -S "$ps_s" ] && { PS=$ps_s; break; }
-done
-if [ -n "$PS" ]; then
-	o "sound: PulseAudio at $PS"
-else
-	o "sound: no PulseAudio socket found ($(ls -d /var/run/pulse* /run/pulse* /tmp/pulse* /var/run/user/*/pulse* 2>/dev/null | tr '\n' ' ')); ALSA plays on the hardware device"
-	PS=/var/run/pulse/native
-fi
-# the GPU through the Wayland window (Mali TVs, see AppRun): off for this app after it ended within a minute on it
-GPUENV=ATL_GPU_WL=1
-[ -f "$R/gpu-off" ] && GPUENV=ATL_GPU_WL=0
-# ATL accepts multiple APKs. Keep app.apk first for data and native libraries.
-RESAPK=
-if grep -qx 'DENSITY_SPLIT=1' "$D/apk.conf"; then
-    RESAPK="$D/density.apk"
-fi
-# external-player bridge: the runtime writes a peer launch request (key=value lines: package, class,
-# action, data, type, extras) to $R/launch.req (ATL_LAUNCH_REQ); the watcher below hands the intent to
-# the peer app through /tmp/atlnr (shared, sticky) and starts it with Luna. A request left for this app
-# by a peer becomes ATL_START_INTENT for this start. Discovery data: $M/run/installed-apps.json.
-rm -f "$R/launch.req" "$R/install.req"
-# SharedPreferences repair (HD VideoBox logs ATL-6AF9C9/ATL-F6B55B: XmlPullParserException
-# "Map value without name attribute: long/int"): an element without name= makes the whole prefs
-# file unreadable, so session/search state is lost and search can hang on a broken prefs read.
-# Real prefs live under data/app.apk_/shared_prefs (not data/shared_prefs); repair every typed
-# element there and in the old location, with unique recovered names, keep a .bak, log it.
-# Session persistence (HD VideoBox forgot its session after close): a prefs
-# snapshot is kept in run/prefs-snapshot while the app runs (watcher below)
-# and on exit; restore any missing/empty prefs file from it before start.
-# 285: snapshot and restore are atomic and validated. Before, a plain cp -f
-# could copy a prefs file while the app was rewriting it (or be killed
-# mid-copy), leaving a truncated snapshot that then overwrote the good one -
-# and the session was lost anyway. Now: copy to a tmp file in the same
-# folder, validate the XML (SharedPreferences <map>...</map>, non-empty),
-# then mv over the target; an invalid/truncated file never replaces the
-# previous snapshot, and every file + byte size is logged. Scope is
-# shared_prefs only; databases/WebView storage are not snapshotted (known
-# remaining gap, not in this pass).
-xml_ok() {
-	[ -s "$1" ] || return 1
-	head -c 512 "$1" 2>/dev/null | grep -q '<map' || return 1
-	tail -c 64 "$1" 2>/dev/null | grep -q '</map>' || return 1
-	return 0
-}
-snap_prefs() {
-	mkdir -p "$R/prefs-snapshot" 2>/dev/null
-	for pf in "$P"/data/app.apk_/shared_prefs/*.xml; do
-		[ -f "$pf" ] || continue
-		bn=$(basename "$pf"); dst="$R/prefs-snapshot/$bn"; tmp="$dst.tmp.$$"
-		if xml_ok "$pf" && cp -f "$pf" "$tmp" 2>/dev/null && xml_ok "$tmp" && mv -f "$tmp" "$dst" 2>/dev/null; then
-			o "shared_prefs snapshot ($1): $bn $(stat -c %s "$dst" 2>/dev/null) bytes"
-		else
-			rm -f "$tmp" 2>/dev/null
-			o "shared_prefs snapshot ($1) skipped $bn: invalid/truncated XML or copy failed, previous snapshot kept"
-		fi
-	done
-	sync 2>/dev/null
-}
-mkdir -p "$R/prefs-snapshot" "$P/data/app.apk_/shared_prefs" 2>/dev/null
-for sf in "$R"/prefs-snapshot/*.xml; do
-	[ -f "$sf" ] || continue
-	df="$P/data/app.apk_/shared_prefs/$(basename "$sf")"
-	if [ ! -s "$df" ]; then
-		tmp="$df.tmp.$$"
-		if xml_ok "$sf" && cp -f "$sf" "$tmp" 2>/dev/null && xml_ok "$tmp" && mv -f "$tmp" "$df" 2>/dev/null; then
-			o "shared_prefs restored from snapshot: $(basename "$sf") $(stat -c %s "$df" 2>/dev/null) bytes (session kept)"
-		else
-			rm -f "$tmp" 2>/dev/null
-			o "shared_prefs restore skipped $(basename "$sf"): snapshot invalid/truncated XML, not restored"
-		fi
-	fi
-done
-for pf in "$P"/data/app.apk_/shared_prefs/*.xml "$P"/data/shared_prefs/*.xml; do
-	[ -f "$pf" ] || continue
-	if grep -qE '<(long|int|float|boolean|string|set) (value=|>)' "$pf" 2>/dev/null; then
-		cp -f "$pf" "$pf.bak-long" 2>/dev/null
-		for t in long int float boolean string set; do
-			sed -i "s/<$t value=/<$t name=\"atl_recovered_$t\" value=/g; s/<$t>/<$t name=\"atl_recovered_$t\">/g" "$pf" 2>/dev/null
-		done
-		o "shared_prefs repaired: $pf had typed element without name (backup $pf.bak-long)"
-	fi
-done
-# stable machine-id for apps/portals that refuse to start without one (HD AlfaBox log:
-# xdp_portal "Cannot spawn a message bus without a machine-id"); per-app, generated once
-if ! grep -qE '^[0-9a-f]{32}$' "$R/machine-id" 2>/dev/null; then head -c 16 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' > "$R/machine-id" 2>/dev/null; echo >> "$R/machine-id"; fi
-o "machine-id: per-app id ready (atlfix redirects /etc/machine-id and /var/lib/dbus/machine-id to it)"
-STARTENV=
-if [ -f "/tmp/atlnr/launch-$ID.intent" ]; then
-	mv -f "/tmp/atlnr/launch-$ID.intent" "$R/start-intent" 2>/dev/null && STARTENV="ATL_START_INTENT=$R/start-intent"
-	o "start intent from a peer app: $(head -c 200 "$R/start-intent" 2>/dev/null | tr '\n' ' ')"
-fi
-GT0=$(up)
-env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
-	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS \
-	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
-	GLIBC_TUNABLES="glibc.malloc.tcache_count=0${GLIBC_TUNABLES:+:$GLIBC_TUNABLES}" \
-	ATL_INPUT_FIFO="$R/ti.in" ATL_IS_TELEVISION=1 ATL_DENSITY=320 WEBOSATL_RUNTIME="$M/rt" ${SKIPLIB:+ATL_SKIP_NATIVES_EXTRACTION=1} \
-	DBUS_MACHINE_ID_FILE="$R/machine-id" ATL_MACHINE_ID_FILE="$R/machine-id" ATL_LAUNCH_REQ="$R/launch.req" ATL_INSTALLED_REGISTRY="$M/run/installed-apps.json" ATL_PEER_APPS="$M/run/peer-apps.txt" $STARTENV \
-	GIO_EXTRA_MODULES= $HWENV $SKIAENV $CBEENV $SPENV $LIBENV $EXTRA $LOCENV \
-	sh "$M/rt/AppRun" "$D/app.apk" ${RESAPK:+"$RESAPK"} >> "$R/app.log" 2>&1 &
-ATL=$!
-o "ATL pid $ATL (kernel $(uname -r))"
-# launch-bridge watcher: every decision lands in nr.log AND the manager's launch-bridge.log, so a
-# silent external-player failure is diagnosable from send-log even if the app then crashes (ATL-6AF9C9:
-# no launch lines at all). tcache_count=0 above: HD VideoBox died in tcache_thread_shutdown
-# (unaligned tcache chunk, OkHttp Dispatch thread) - no per-thread cache, no shutdown abort.
-blog() { o "launch bridge: $*"; mkdir -p "$M/run" 2>/dev/null; echo "$(date '+%F %T' 2>/dev/null) $ID $*" >> "$M/run/launch-bridge.log" 2>/dev/null; }
-blog "watcher started pid=$$ atl=$ATL req=$R/launch.req"
-( SELF=$(sed -n 's/^PKG=//p' "$D/apk.conf" | head -1); PRE=${ID%"$SELF"}; SNAP=0
-  while kill -0 $ATL 2>/dev/null; do
-	SNAP=$((SNAP+1)); if [ $((SNAP % 30)) -eq 0 ]; then snap_prefs running; fi
-	if [ -f "$R/install.req" ]; then
-		mkdir -p /tmp/atlnr 2>/dev/null
-		mv -f "$R/install.req" "/tmp/atlnr/install-$ID.req" 2>/dev/null
-		o "in-app install request handed to the manager (confirm on the manager page)"
-	fi
-	if [ -f "$R/launch.req" ]; then
-		mv -f "$R/launch.req" "$R/launch.done" 2>/dev/null
-		blog "request seen: $(head -c 300 "$R/launch.done" 2>/dev/null | tr '\n' ' ')"
-		PKG=$(sed -n 's/^package=//p' "$R/launch.done" | head -1)
-		case "$PKG" in *[!A-Za-z0-9_.]*|"") blog "request refused (bad package: $PKG)"; toast "ATL WebOS: не вдалося відкрити зовнішній плеєр (поганий пакет $PKG)" ;;
-		*)
-			mkdir -p /tmp/atlnr 2>/dev/null
-			# package -> webOS app id from the manager registry (authoritative). The old code
-			# built $PRE$PKG where PRE=${ID%$SELF}: app ids carry the package WITHOUT dots
-			# (...app.dkcvideo...), so PRE stayed the whole own id and Luna was asked to launch
-			# a nonexistent id - selecting MPV in HD VideoBox silently did nothing (2026-12-18).
-			TARGET=$(sed -n "s/.*\"package\": \"$PKG\", \"appid\": \"\([A-Za-z0-9._-]*\)\".*/\1/p" "$M/run/installed-apps.json" 2>/dev/null | head -1)
-			if [ -z "$TARGET" ]; then
-				BASE=${ID%%.app.*}.app.
-				TARGET=$BASE$(printf '%s' "$PKG" | tr -d '.')
-			fi
-			cp -f "$R/launch.done" "/tmp/atlnr/launch-$TARGET.intent" 2>/dev/null
-			blog "launching peer app $TARGET (package $PKG, external player bridge)"
-			OUT=""; RC=1
-			for b in luna-send-pub luna-send; do
-				command -v $b >/dev/null 2>&1 || continue
-				OUT=$($b -n 1 luna://com.webos.applicationManager/launch "{\"id\":\"$TARGET\"}" 2>&1); RC=$?
-				case "$OUT" in *'"returnValue":true'*|*'"returnValue": true'*) RC=0; break;; esac
-				[ $RC -eq 0 ] && break
-			done
-			if [ $RC -ne 0 ]; then
-				blog "launch peer FAILED rc=$RC target=$TARGET package=$PKG luna: $(printf '%s' "$OUT" | head -c 300 | tr '\n' ' ')"
-				toast "ATL WebOS: плеєр $PKG не відкрився (ціль $TARGET). Деталі у логі застосунку"
-			else
-				blog "launch peer ok target=$TARGET package=$PKG luna: $(printf '%s' "$OUT" | head -c 200 | tr '\n' ' ')"
-			fi
-			;;
-		esac
-	fi
-	sleep 1
-  done; blog "watcher ended (app exited)" ) < /dev/null >> "$R/watcher.log" 2>&1 &
-WATCH=$!
-# extra logging: where the app stands 20 s after its start (AppRun execs the loader, so $ATL is the app). An app that
-# never writes to app.log and never shows a window (webOS 3.9, issue 19) is then caught in the act: its state, the
-# kernel call each thread waits in (first number of syscall), sandbox flags, and what app.log holds by then.
-if [ "$XL" = true ]; then
-	( sleep 20
-	  kill -0 $ATL 2>/dev/null || exit 0
-	  {
-		echo "$(up) app at 20 s: app.log $(wc -c < "$R/app.log" 2>/dev/null) bytes"
-		grep -E '^(Name|State|Threads|VmRSS|Seccomp|NoNewPrivs|CapEff):' /proc/$ATL/status 2>&1 | tr '\n\t' '  '; echo
-		for t in /proc/$ATL/task/*; do
-			echo "  thread ${t##*/} $(cat $t/comm 2>/dev/null) wchan=$(cat $t/wchan 2>/dev/null) syscall=$(cut -d' ' -f1 $t/syscall 2>/dev/null)"
-		done | head -40
-		echo "  exe $(readlink /proc/$ATL/exe 2>/dev/null); maps: $(grep -c . /proc/$ATL/maps 2>/dev/null) lines, $(grep -o '[^/ ]*\.so[.0-9]*$' /proc/$ATL/maps 2>/dev/null | sort -u | wc -l) libraries"
-	  } >> "$L" 2>&1 ) < /dev/null > /dev/null 2>&1 &
-fi
-# logs stay bounded while the app runs: above LIM (512 KB, 2 MB with extra logging) the last LIM go to <log>.1 and
-# the log is emptied in place (the writers append, so they go on at its start)
-trim() { for f in "$R/app.log" "$R/shim.log" "$R/vdec.log"; do
-	[ -f "$f" ] && [ "$(wc -c < "$f")" -gt "${LIM:-524288}" ] && tail -c "${LIM:-524288}" "$f" > "$f.1" && : > "$f"
-done; }
-( while sleep 60; do trim; cbetrim; done ) < /dev/null > /dev/null 2>&1 &
-TRIM=$!
-# the helper must not outlive the app: one stuck in NDL holds the TV's only video decoder
-vstop() { [ -n "$VDEC" ] || return; kill $VDEC 2>/dev/null; i=0; while kill -0 $VDEC 2>/dev/null && [ $i -lt 30 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $VDEC 2>/dev/null; rm -f "$V" "$V.winid" "$V.winid.region"; }
-stop() { kill $WATCH 2>/dev/null; o "$1"; rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"closed (stopped by webOS: $1)\"}"; kill $TRIM 2>/dev/null; kill $ATL 2>/dev/null; i=0; while kill -0 $ATL 2>/dev/null && [ $i -lt 25 ]; do sleep 0.2; i=$((i+1)); done; kill -9 $ATL 2>/dev/null; snap_prefs close; o "shared_prefs snapshot saved on close (session kept)"; kill $SHIM 2>/dev/null; vstop; exit 0; }
-trap 'stop TERM' TERM
-trap 'stop INT' INT
-trap 'stop HUP' HUP
-wait $SHIM
-o "shim exited rc=$?"
-if kill -0 $ATL 2>/dev/null; then
-	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"how\": \"the window helper (xdgshim) ended first\"}"
-	BADEND=1
-	kill $ATL 2>/dev/null
-	wait $ATL 2>/dev/null
-	o "ATL exited rc=$?"
-else
-	wait $ATL 2>/dev/null
-	RC=$?
-	[ $RC -ne 0 ] && BADEND=1
-	o "ATL exited rc=$RC"
-	rec "{\"ev\": \"end\", \"t\": $(date +%s), \"up\": $(up), \"rc\": $RC}"
-fi
-# exit diagnostics (HD AlfaBox: rc=255 after 2 s with no Java exception and no crash line): what the app
-# last said, and which native libraries its packer had extracted by then, straight into nr.log
-if [ -n "${BADEND:-}" ]; then
-	o "exit diagnostics: last lines of app.log:"
-	tail -n 30 "$R/app.log" 2>/dev/null | sed 's/^/  app| /' >> "$L"
-	o "exit diagnostics: native libraries in lib/ now: $(ls "$P/data/app.apk_/lib" 2>/dev/null | tr '\n' ' ')"
-fi
-kill $TRIM 2>/dev/null; kill $WATCH 2>/dev/null
-vstop
-# 285: final atomic prefs snapshot on normal exit too (before, only the
-# 30 s watcher and the trap stop() saved one, so a clean close could lose
-# up to 30 s of session state). Runs before the autotry/GPU restarts below.
-snap_prefs exit
-# ATL closed the app itself because the TV was about to run out of memory (ATLMemoryGuard): webOS would have restarted
-# the whole TV. Say so, the app just disappeared otherwise
-if tail -n 200 "$R/app.log" 2>/dev/null | grep -a -q "ATLMemory: closing the app"; then
-	o "closed by ATL: the TV was out of memory"
-	toast "ATL WebOS: $(title) was closed because the TV ran out of memory. Closing other apps leaves it more room."
-fi
-# the web engine's automatic window test (webOS 11.2 hides the app when the page's window joins it; native/atlcbe
-# autotry): the helper wrote "shown <n> <uptime> <name>" to run/cbe/autotry.txt. Hidden by webOS within 8 s of that
-# -> "result <n> hidden" and the app starts again with the next setting (up to 8 times per open); on screen for
-# 15 s -> "result <n> ok", which the helper keeps from then on
-AT=$R/cbe/autotry.txt
-if [ -f "$AT" ]; then
-	LS=$(grep '^shown ' "$AT" | tail -n 1)
-	TI=$(echo "$LS" | cut -d' ' -f2); TT=$(echo "$LS" | cut -d' ' -f3); TN=$(echo "$LS" | cut -d' ' -f4-)
-	if [ -n "$TI" ] && ! grep -q "^result $TI " "$AT"; then
-		MIN=$(awk -v t="$TT" '/ window minimized/ { if ($2 + 0 >= t - 1 && $2 + 0 <= t + 8) { print $2; exit } }' "$R/shim.log" 2>/dev/null)
-		if [ -n "$MIN" ]; then
-			echo "result $TI hidden" >> "$AT"
-			o "web engine window test: setting $TI ($TN) hidden by webOS after $(awk -v a="$TT" -v b="$MIN" 'BEGIN { printf "%.1f", b - a }') s"
-			if [ "${ATL_AUTOTRY_N:-0}" -lt 8 ]; then
-				ATL_AUTOTRY_N=$((${ATL_AUTOTRY_N:-0} + 1)); export ATL_AUTOTRY_N
-				o "web engine window test: starting again with the next setting"
-				exec sh "$0" "$@"
-			fi
-		elif awk -v a="$TT" -v b="$(up)" 'BEGIN { exit !(b - a >= 15) }'; then
-			echo "result $TI ok" >> "$AT"
-			o "web engine window test: setting $TI ($TN) stayed on screen: kept for this app"
-		fi
-	fi
-fi
-# a crash or failure within a minute on the GPU: the next start draws on the CPU (run/gpu-off; Reinstall or adding
-# the app again clears it). The Wayland-window GPU path (Mali), or any GPU start where GTK lost the display at its
-# first GL flush (LG C1, webOS 6.5.3: "Error flushing display: Invalid argument"). Not when the app's own code failed:
-# a missing ATL native (UnsatisfiedLinkError) or a JNI abort ends the app on the CPU too (issue #17)
-if [ -n "${BADEND:-}" ] && [ ! -f "$R/gpu-off" ] && grep -a -q -E "GPU through the Wayland window|Error flushing display" "$R/app.log" 2>/dev/null &&
-   ! grep -a -q -E "ATL: root cause .*UnsatisfiedLinkError|JNI DETECTED ERROR|Failed anonymous mmap|heap.cc:[0-9]+\] Check failed" "$R/app.log" 2>/dev/null &&
-   awk -v a="$GT0" -v b="$(up)" 'BEGIN { exit !(b - a < 60) }'; then
-	: > "$R/gpu-off"
-	o "ended within a minute on the GPU: GPU off for this app, starting it again on the CPU"
-	toast "ATL WebOS: $(title) could not draw with the TV's GPU. Starting it again without the GPU."
-	exec sh "$0" "$@"
-fi
-"""
-
-
-def _ti(name, mode, size=0, kind=tarfile.REGTYPE, uid=0, gid=0):
-    ti = tarfile.TarInfo(name)
-    ti.type, ti.mode, ti.size = kind, mode, size
-    ti.uid, ti.gid = uid, gid
-    # no name exists for an app uid (app users are not in /etc/passwd): an empty name makes a name-based
-    # extractor fall back to the numeric uid instead of resolving "root" to 0
-    ti.uname = ti.gname = "" if uid else "root"
-    ti.mtime = int(time.time())
-    return ti
+    primary = PREFIX + slug
+    suffix = hashlib.sha256(pkg.encode()).hexdigest()[:16]
+    alternate = PREFIX + slug[:24] + suffix
+    available = None
+    for name in (primary, alternate):
+        folder = os.path.join(APPS, name)
+        if not os.path.lexists(folder) or not app_there(name):
+            available = available or name
+            continue
+        try:
+            with open(os.path.join(folder, "apk.conf")) as conf:
+                if next((line[4:].strip() for line in conf if line.startswith("PKG=")), None) == pkg:
+                    return name
+        except (OSError, UnicodeError):
+            continue  # Unreadable wrappers are occupied.
+    if available is None:
+        raise ValueError("Cannot safely identify the existing app")
+    return available
 
 
 def build_ipk(appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png=None, gl=None, resources=None):
-    base = "./usr/palm/applications/" + appid
-    appinfo = {"id": appid, "version": "1.0.%d" % (int(time.time()) % 60000), "vendor": "ATL WebOS (no root)",
-               "type": "native", "main": "bin/run", "title": title, "icon": "icon.png", "largeIcon": "icon.png",
-               "iconColor": "#1b1d22", "noSplashOnLaunch": True, "disableBackHistoryAPI": True, "useAllMouseButtons": True}
-    if splash_png:
-        appinfo["noSplashOnLaunch"] = False
-        appinfo["splashBackground"] = "splash.png"
-    conf = "PKG=%s\nAPK=app.apk\n%s" % (pkg, "LEANBACK=1\nDPAD=keys\n" if leanback else "DPAD=keys\n")
-    if resources:
-        conf += "DENSITY_SPLIT=1\n"
-    if gl:  # draws only with OpenGL (Flutter, Unity ...): LG's GPU driver (the runtime has no software GL)
-        conf += "ENV_ATL_GL=lg\n"
-    # extractNativeLibs="false": Android names the libraries "<apk>!/lib/<abi>/<name>" (run.sh, bionic's dladdr)
-    libs_in_apk = apkinfo.native_libs_in_apk(apk_path)
-    if libs_in_apk:
-        conf += "LIBS_IN_APK=%s\n" % libs_in_apk
-    files = [("appinfo.json", json.dumps(appinfo, indent=1).encode(), 0o644),
-             ("apk.conf", conf.encode(), 0o644),
-             ("icon.png", icon_png, 0o644),
-             ("bin/run.sh", RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(), 0o755)]
-    if resources:
-        files.append(("density.apk", resources, 0o644))
-    # rule 5: every app gets LG's signed jail files (next to appinfo.json, mode 0644), whether or not
-    # it is on USB now, so a later move needs no reinstall. Without a verified pair the app is still
-    # built — it just cannot use USB storage until the files are available.
-    _jail = jail_files()
-    if _jail[0]:
-        files.append(("jail_app.conf", open(_jail[0], "rb").read(), 0o644))
-        files.append(("jail_app.conf.sig", open(_jail[1], "rb").read(), 0o644))
-    else:
-        log("build_ipk: no verified jail files (%s) — built without them, USB move stays off" % _jail[1])
-    vdec = os.path.join(D, "bin", "atlvdec")
-    if os.path.isfile(vdec):  # bin/run = the hardware video helper (a copy: the luna role names the real exe)
-        files.append(("bin/run", open(vdec, "rb").read(), 0o755))
-        cbe = os.path.join(D, "bin", "libatlcbe.so")
-        if os.path.isfile(cbe):  # the web engine helper bin/run loads for --atlcbe (WebViews on the TV's engine)
-            files.append(("bin/libatlcbe.so", open(cbe, "rb").read(), 0o644))
-    else:  # an older manager without atlvdec: the script is bin/run, software video
-        files.append(("bin/run", RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(), 0o755))
-    if splash_png:
-        files.append(("splash.png", splash_png, 0o644))
-    data = io.BytesIO()
-    size = 0
-    # the app folder is 0777 and owned by the manager's uid, so the manager can rename app.apk in it
-    # later whatever ownership the installer applies (some create it root-owned 0755)
-    mgr_uid, mgr_gid = os.getuid(), os.getgid()
-    # plain USTAR, no PAX headers: webOS 3's installer drops the files of paths over 100 characters that PAX
-    # names (issue 19: the bin/py3 modules); USTAR stores them as prefix + name, up to 255
-    with tarfile.open(fileobj=data, mode="w:gz", format=tarfile.USTAR_FORMAT, compresslevel=1) as tf:
-        for dname in ("./usr", "./usr/palm", "./usr/palm/applications"):
-            tf.addfile(_ti(dname, 0o755, kind=tarfile.DIRTYPE))
-        # bin/ 0777 as run/: the installer makes the app's files root's, and the manager replaces bin/run (the video
-        # helper) there when it updates (upgrade_app_helpers); with 0755 apps it installed never got a new helper
-        tf.addfile(_ti(base + "/bin", 0o777, kind=tarfile.DIRTYPE))
-        tf.addfile(_ti(base, 0o777, kind=tarfile.DIRTYPE, uid=mgr_uid, gid=mgr_gid))
-        tf.addfile(_ti(base + "/run", 0o777, kind=tarfile.DIRTYPE))
-        for name, b, mode in files:
-            tf.addfile(_ti(base + "/" + name, mode, len(b)), io.BytesIO(b))
-            size += len(b)
-        st = os.stat(apk_path)
-        with open(apk_path, "rb") as f:
-            tf.addfile(_ti(base + "/app.apk", 0o644, st.st_size), f)
-        size += st.st_size
-    control = ("Package: %s\nVersion: %s\nSection: misc\nPriority: optional\nArchitecture: arm\nInstalled-Size: %d\n"
-               "Maintainer: ATL WebOS\nDescription: %s (ATL WebOS, no root)\nwebOS-Package-Format-Version: 2\n"
-               "webOS-Packager-Version: x.y.x\n" % (appid, appinfo["version"], size // 1024, title)).encode()
-    ctl = io.BytesIO()
-    with tarfile.open(fileobj=ctl, mode="w:gz", format=tarfile.USTAR_FORMAT) as tf:
-        tf.addfile(_ti("./control", 0o644, len(control)), io.BytesIO(control))
-
-    def member(name, b):
-        h = ("%-16s%-12d%-6d%-6d%-8s%-10d`\n" % (name, int(time.time()), 0, 0, "100644", len(b))).encode()
-        return h + b + (b"\n" if len(b) % 2 else b"")
-
-    with open(out_path, "wb") as f:
-        f.write(b"!<arch>\n" + member("debian-binary", b"2.0\n") + member("control.tar.gz", ctl.getvalue()))
-        f.write(member("data.tar.gz", data.getvalue()))
-    return appinfo["version"]
+    jail = jail_files()
+    if not jail[0]:
+        log("build_ipk: no verified jail files (%s) — built without them, USB move stays off" % jail[1])
+    return wrapper_ipk.write_ipk(
+        appid, title, apk_path, icon_png, pkg, leanback, out_path, splash_png, gl, resources,
+        manager=D, launcher=RUN_SH.replace("@MANAGER@", MANAGER_ID).encode(),
+        previous_version=app_version(appid), jail=jail)
 
 
 # The TV's GL driver as rt/AppRun checks it before each app (bin/atlglprobe): its key=value result, run once per
@@ -3843,165 +2946,10 @@ def gpu_check(fresh=False):
 #   <ok|warn|bad|none>\t<label>\t<detail>   (six lights)   and   line\t<summary>
 TVSTATUS = os.path.join(RUN, "tvstatus.txt")
 RECHECK = os.path.join(RUN, "recheck")  # nrui's "Check again" makes it; removed when the check is done
-_scan_cache = {}
-
-
-def _log_text(path):
-    """a log's text (cached by size and time); "" when missing"""
-    try:
-        st = os.stat(path)
-    except OSError:
-        return ""
-    key = (st.st_size, st.st_mtime)
-    c = _scan_cache.get(path)
-    if c and c[0] == key:
-        return c[1]
-    try:
-        with open(path, "rb") as f:
-            t = f.read().decode("utf-8", "replace")
-    except OSError:
-        t = ""
-    _scan_cache[path] = (key, t)
-    return t
-
-
-def _app_runs(appid):
-    """the app's runs, newest first: (time, app.log text, vdec.log text); a run's trimmed earlier part included"""
-    r = os.path.join(APPS, appid, "run")
-    out = []
-    for suf in ("", ".run1", ".run2"):
-        a = _log_text(os.path.join(r, "app.log" + suf))
-        if not suf:
-            a = _log_text(os.path.join(r, "app.log.1")) + a
-        v = _log_text(os.path.join(r, "vdec.log" + suf)) if suf else _log_text(os.path.join(r, "vdec.log.1")) + _log_text(os.path.join(r, "vdec.log"))
-        try:
-            t = max(os.path.getmtime(os.path.join(r, n + suf)) for n in ("app.log", "nr.log") if os.path.exists(os.path.join(r, n + suf)))
-        except ValueError:
-            continue
-        if a or v:
-            out.append((t, a, v))
-    return out
-
-
-def _video_outcome(v):
-    """the last video session in a vdec.log: (state, codec, details) or None when the app played no video"""
-    sess = re.split(r"\] atlvdec: OPEN codec=", v)
-    if len(sess) < 2:
-        return None
-    last = sess[-1]
-    codec = last.split(" ", 1)[0]
-    if "first frame presented" in last:
-        return "ok", codec, "shown by the TV's decoder (Starfish)"
-    m = re.search(r"NDL_DirectMediaUnload\(\) = \d+ \(fed (\d+), failed (\d+)\)", last)
-    if m and int(m.group(1)) > 0 and int(m.group(2)) * 10 < int(m.group(1)):
-        return "ok", codec, "shown by the TV's decoder (NDL)"
-    for pat in (r"NDL refused: ([^\n]*)", r"NDL unavailable: ([^\n]*)", r"Starfish failed: ([^\n]*)",
-                r"(\S+ needs the Starfish pipeline); refused"):
-        m = re.search(pat, last)
-        if m:
-            return "bad", codec, m.group(1)[:80]
-    return "warn", codec, "decoder opened but no frame was shown (stream/player handoff, not GPU)"
 
 
 def tv_status():
-    """the six lights: [(state, label, detail)] and the summary line"""
-    apps = []
-    ids = sorted(d for d in os.listdir(APPS) if d.startswith(PREFIX) and os.path.isdir(os.path.join(APPS, d, "run")))
-    for appid in ids:
-        try:
-            title = json.load(open(os.path.join(APPS, appid, "appinfo.json"))).get("title", appid)
-        except (OSError, ValueError):
-            title = appid
-        for t, a, v in _app_runs(appid):
-            apps.append((t, title, appid, a, v))
-    apps.sort(key=lambda x: -x[0])  # newest run first
-    when = lambda t: time.strftime("%d %b %H:%M", time.localtime(t))
-
-    # 1. the screen on the GPU: the probe drew a red pixel and read it back; apps the manager moved off the GPU
-    g = gpu_check()
-    dec = g.get("decision", "")
-    px = g.get("pixel") or (g.get("wl_pixel") if g.get("wl_result") == "ok" else None)
-    off = [x[1] for x in {(y[2], y[1]) for y in apps} if os.path.exists(os.path.join(APPS, x[0], "run", "gpu-off"))]
-    # a driver with no display without a window (Mali): the newest app start's own window check decides
-    app_gl = next(((t, title, m.group(0)) for t, title, appid, a, v in apps
-                   for m in [re.search(r"AppRun: TV GL driver [^\n]*", a)] if m), None)
-    needs_window = g.get("egl_load") == "ok" and not g.get("pixel") and "wl_result" not in g
-    if needs_window:
-        if not app_gl:
-            gpu = ("none", "Screen on GPU", "not tested yet: open an app")
-        elif "GPU through the Wayland window (" in app_gl[2]:
-            if off:
-                gpu = ("warn", "Screen on GPU", "works; off for %s (it failed on the GPU)" % ", ".join(off[:2]))
-            else:
-                gpu = ("ok", "Screen on GPU", "%s drew on the GPU through its window (%s)" % (app_gl[1], when(app_gl[0])))
-        else:
-            gpu = ("bad", "Screen on GPU", "%s: the GPU window check failed, apps draw on the CPU (%s)" % (app_gl[1], when(app_gl[0])))
-    elif "ATL_GL=sw" in dec or g.get("result") not in ("ok", "skipped", None) and g.get("wl_result") != "ok":
-        gpu = ("bad", "Screen on GPU", "the GPU driver failed its check (%s): apps draw on the CPU" % (g.get("wl_result") or g.get("result")))
-    elif not px:
-        gpu = ("none", "Screen on GPU", "not tested yet")
-    elif px.lower() != "ff0000ff":
-        gpu = ("bad", "Screen on GPU", "the GPU drew a wrong colour (%s)" % px)
-    elif "GSK=cairo" in dec:
-        gpu = ("warn", "Screen on GPU", "the GPU draws, but its OpenGL ES is too old for GTK: screens drawn on the CPU")
-    elif off:
-        gpu = ("warn", "Screen on GPU", "works; off for %s (it failed on the GPU)" % ", ".join(off[:2]))
-    else:
-        gpu = ("ok", "Screen on GPU", "a test frame was drawn and read back")
-
-    # 2.-6. from the apps' own runs, newest first
-    skia = video = sound = av = dolby = None
-    for t, title, appid, a, v in apps:
-        if not skia:
-            i, j = a.rfind("atlskia: GPU drawing on"), a.rfind("atlskia: GPU drawing off (")
-            if j > i:
-                why = a[j + 26:a.find(")", j + 26)]
-                skia = ("warn", "Skia on GPU", "%s drew on the CPU: %s (%s)" % (title, why[:60], when(t)))
-            elif i >= 0:
-                skia = ("ok", "Skia on GPU", "%s drew with Skia on the GPU (%s)" % (title, when(t)))
-        vo = _video_outcome(v) if v else None
-        if not video and vo:
-            video = (vo[0], "HW video", "%s: %s %s (%s)" % (title, vo[1].upper(), vo[2], when(t)))
-        if not av and vo and vo[0] == "warn":
-            av = ("warn", "A/V pipeline", "%s: video opened, no frame shown yet (%s)" % (title, when(t)))
-        if not av and vo and vo[0] == "ok":
-            last = v[v.rfind("] atlvdec: OPEN codec="):]
-            if "Mode B: loaded with the app's audio" in last:
-                av = ("ok", "A/V: new pipeline", "%s: sound and picture in the TV's pipeline, one clock (%s)" % (title, when(t)))
-            elif "Mode B:" in last:
-                av = ("warn", "A/V: old pipeline", "%s asked for the new pipeline but used the old one (%s)" % (title, when(t)))
-            else:
-                av = ("warn", "A/V: old pipeline", "%s: sound through PulseAudio next to the video (%s)" % (title, when(t)))
-        if not dolby:
-            m = re.search(r"Mode B: loaded with the app's audio \((E-AC-3|AC-3)", v)
-            if m:
-                dolby = ("ok", "Dolby passthrough", "%s: %s went to the TV as it is (%s)" % (title, m.group(1), when(t)))
-            elif re.search(r"Mode B: the Load with audio failed \(AC-3", v):
-                dolby = ("bad", "Dolby passthrough", "%s: the TV refused AC-3 / E-AC-3 (%s)" % (title, when(t)))
-        if not sound:
-            m = re.search(r"AudioTrack: [\d.]+ s playing: wrote (\d+) ms", a)
-            if (m and int(m.group(1)) > 0) or "Mode B: loaded with the app's audio" in v:
-                sound = ("ok", "App sound", "%s played sound (%s)" % (title, when(t)))
-    lights = [gpu,
-              skia or ("none", "Skia on GPU", "not tested yet: open an app with Drawing set to Skia"),
-              video or ("none", "HW video", "not tested yet: play a video in an app"),
-              sound or ("none", "App sound", "not tested yet: play sound in an app"),
-              av or ("none", "A/V pipeline", "not tested yet: play a video in an app"),
-              dolby or ("none", "Dolby passthrough", "not tried yet: needs a Dolby (AC-3) video with the new A/V pipeline")]
-    n = sum(1 for x in lights if x[0] == "ok")
-    tested = sum(1 for x in lights if x[0] != "none")
-    gname = (g.get("wl_gl_renderer") or g.get("gl_renderer") or "").split(",")[0].strip()
-    if not gname and app_gl:
-        m = re.search(r"GPU through the Wayland window \(([^,)]+)", app_gl[2])
-        gname = m.group(1).strip() if m else ""
-    try:
-        o = json.load(open("/var/run/nyx/os_info.json"))
-        wv = "webOS " + o.get("webos_release", "?")
-    except (OSError, ValueError):
-        wv = ""
-    line = " \u00b7 ".join(x for x in ("%d of %d work" % (n, tested) if tested else "nothing tested yet",
-                                       "checked " + time.strftime("%H:%M"), gname, wv) if x)
-    return lights, line
+    return tv_lights.read(APPS, PREFIX, gpu_check())
 
 
 def tv_status_loop():
@@ -4098,6 +3046,7 @@ def needs_gl(apk_path):
 
 
 COMPANION = "/tmp/usb/atl-store"
+COMPANION_ID = "io.github.sarahahzub.atlstorage"
 
 
 def helper_moved(appid):
@@ -4115,8 +3064,11 @@ def queue_usb_apk(appid, apk_path, resources):
     if resources or os.path.lexists(os.path.join(APPS, appid, "density.apk")):
         return False, "Restore this split app internally before updating it"
     try:
-        if not os.path.isfile(os.path.join(APPS, appid, "app.apk")) or not os.path.isdir(inbox):
+        live = os.path.join(APPS, appid, "app.apk")
+        if not os.path.isfile(live) or not os.path.isdir(inbox):
             return False, "Connect USB and enable updates in ATL USB Storage first"
+        if bundleapk.is_compact(live):  # the helper would refuse it at every sync, before the other apps' updates
+            return False, "Restore this app to internal storage in ATL USB Storage before updating it"
         with tempfile.NamedTemporaryFile(dir=inbox, delete=False) as tmp:
             try:
                 with open(apk_path, "rb") as source:
@@ -4133,8 +3085,52 @@ def queue_usb_apk(appid, apk_path, resources):
     return True, "Queued on USB. Close ATL and open ATL USB Storage to verify and apply."
 
 
-def install_apk(apk_path, src, resources=None):
-    """APK file -> webOS app; returns (ok, message)"""
+def _size(path):
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return -1
+
+
+def _unlink_usb_cache(appid):
+    """an install over an app on USB: its ART cache there belongs to the old APK, and the install puts app.apk back on
+    internal storage. The link goes (also a dangling one: the drive can be gone for good), so the cache is made again
+    internally. Returns the app's folder on the drive, to remove once the new APK is installed, or None."""
+    on_usb, _ok, drive = app_usb_state(appid)
+    if not on_usb:
+        return None
+    cache = os.path.join(APPS, appid, ART_CACHE)
+    try:
+        if os.path.islink(cache):
+            os.unlink(cache)
+    except OSError as e:
+        log("install over USB: cannot drop the old ART cache link:", repr(e))
+    return _usb_app_dir({"mount": drive}, appid) if drive else None
+
+
+def _compact(apk_path, title, resource_size=0):
+    """An APK of our own (an upload, a download, a merged bundle) stores its code once on the TV, if there is room for the
+    larger file. ATL USB Storage updates an app it moved only if both APKs have an intact signature, so where it is in
+    use the APK stays as it came."""
+    if os.path.isdir(COMPANION) or os.path.isdir(os.path.join(APPS, COMPANION_ID)):
+        return
+    try:
+        status("preparing %s" % title)
+        free, before, nlib = free_mb(), os.path.getsize(apk_path), _apk_parts(apk_path)[1]
+
+        def fits(size, dex):
+            if free is None:
+                return True
+            need = _need_mb(size, resource_size, nlib, dex // 20, dex)
+            return size >> 20 < free - 20 and need << 20 <= (free << 20) + before - size
+        if bundleapk.compact_apk(apk_path, fits):
+            log("install: %s stored once: APK %d -> %d bytes" % (title, before, os.path.getsize(apk_path)))
+    except Exception as e:  # installed as it came
+        log("install: APK kept as it came:", repr(e))
+
+
+def install_apk(apk_path, src, resources=None, compact=False):
+    """APK file -> webOS app; returns (ok, message). compact: the file may be rewritten"""
     if not runtime_available():
         _on, target = runtime_on_usb()
         return False, ("the shared runtime is on the USB drive %s, which is not connected — reconnect it to install apps"
@@ -4147,7 +3143,7 @@ def install_apk(apk_path, src, resources=None):
     pkg = info.get("package")
     if not pkg:
         return False, "not an APK (no package name)"
-    title = (info.get("label") or pkg).strip()[:40]
+    title = (info.get("label") or pkg).strip()[:40].replace('"', "'").replace("\\", " ")  # run.sh reads it with sed
     icon = info.get("icon_png")
     if not icon:
         icon = open(os.path.join(D, "bin", "default-icon.png"), "rb").read()
@@ -4160,12 +3156,26 @@ def install_apk(apk_path, src, resources=None):
     except Exception as e:
         log("badge/splash failed", repr(e))
     appid = app_id_for(pkg)
+    # another try for the GPU: run/gpu-off (set when the app ended within a minute on the GPU) stays after an
+    # install over the app, and only removing the app (and its data) cleared it (issue #17)
+    try:
+        if gpu_again(appid):
+            log("install %s: GPU on again (run/gpu-off removed)" % appid)
+    except OSError:
+        pass
+    left = os.path.isdir(os.path.join(APPS, appid)) and not app_there(appid)
+    if left or not os.path.isdir(os.path.join(APPS, appid)):
+        _waited(appid)  # of an earlier install that was removed on the TV's home screen
     if helper_moved(appid):
         return queue_usb_apk(appid, apk_path, resources)
+    if compact:
+        _compact(apk_path, title, len(resources) if resources else 0)
     full = room_for(apk_path, len(resources) if resources else 0)
     if full:
         status("%s: %s" % (title, full))
         return False, full
+    old_usb = _unlink_usb_cache(appid)
+    apk_size = os.path.getsize(apk_path)  # now: a rebuild installs over this very file
     ipk = os.path.join(WORK, appid + ".ipk")
     try:  # the IPK goes in any case (also a partial one after an error, e.g. the flash got full)
         status("building %s (%s)" % (title, appid))
@@ -4177,15 +3187,20 @@ def install_apk(apk_path, src, resources=None):
         fin = lambda t: re.search(r'"state"\s*:\s*"(installed|install failed|failed|.*fail.*)"', t) or '"errorText"' in t
         out = lunapub_until("luna://com.webos.appInstallService/dev/install",
                             {"id": appid, "ipkUrl": ipk, "subscribe": True}, fin, timeout=600,
-                            poll=lambda: app_version(appid) == ver)
+                            poll=lambda: app_version(appid) == ver and _size(os.path.join(APPS, appid, "app.apk")) == apk_size)
     finally:
         try:
             os.remove(ipk)
         except OSError:
             pass
     log("dev/install", appid, out.replace("\n", " ")[-600:])
-    ok = app_version(appid) == ver or re.search(r'"state"\s*:\s*"installed"', out) is not None
+    failed = re.search(r'"state"\s*:\s*"[^"]*fail[^"]*"|"errorText"\s*:\s*"[^"]+|"returnValue"\s*:\s*false', out, re.I)
+    ok = not failed and (app_version(appid) == ver or re.search(r'"state"\s*:\s*"installed"', out))
     if ok:
+        if left:
+            _run_afresh(appid)
+        if old_usb and not os.path.islink(os.path.join(APPS, appid, "app.apk")):
+            storage_files.remove_tree(old_usb)
         status("preparing %s (native libraries, compiled code)" % title)
         prepare_app(appid)
         cleanup_helper_sync()
@@ -4291,10 +3306,12 @@ def remove_app(appid, allow_legacy=False):
     lunapub("luna://com.webos.applicationManager/dev/closeByAppId", {"id": appid}, timeout=20)
     fin = lambda t: re.search(r'"state"\s*:\s*"(removed|.*fail.*)"', t) or '"errorText"' in t
     out = lunapub_until("luna://com.webos.appInstallService/dev/remove", {"id": appid, "subscribe": True}, fin,
-                        timeout=180, poll=lambda: not os.path.isdir(os.path.join(APPS, appid)))
+                        timeout=180, poll=lambda: not app_there(appid))
     log("dev/remove", appid, out.replace("\n", " ")[-400:])
     for _ in range(20):
-        if not os.path.isdir(os.path.join(APPS, appid)):
+        if not app_there(appid):
+            shutil.rmtree(os.path.join(APPS, appid), ignore_errors=True)  # what webOS 3 leaves, as far as it may
+            _waited(appid)
             _rm, left = _remove_usb_trees(appid)
             cleanup_helper_sync()
             status("removed %s" % appid)
@@ -4326,7 +3343,7 @@ def _remove_usb_trees(appid):
     removed, left = [], []
     for p in _usb_tree_paths(appid):
         try:
-            _remove_tree(p)
+            storage_files.remove_tree(p)
             if os.path.lexists(p):
                 left.append(p)
             else:
@@ -4374,7 +3391,7 @@ def legacy_items():
             except (OSError, ValueError):
                 pass
             try:
-                mb = round(_tree_stats(os.path.join(APPS, d))[1] / 1048576.0, 1)
+                mb = round(storage_files.tree_stats(os.path.join(APPS, d))[1] / 1048576.0, 1)
             except OSError:
                 mb = 0
             out.append({"id": d, "title": title, "mb": mb, "drive": "",
@@ -4398,7 +3415,7 @@ def legacy_items():
             if e == "rt":
                 if not rt_on_usb and os.path.isdir(p):
                     try:
-                        mb = round(_tree_stats(p)[1] / 1048576.0, 1)
+                        mb = round(storage_files.tree_stats(p)[1] / 1048576.0, 1)
                     except OSError:
                         mb = 0
                     out.append({"id": "rt", "title": "Shared runtime on USB (%s)" % drv["mount"],
@@ -4410,7 +3427,7 @@ def legacy_items():
                 if not os.path.lexists(p):
                     continue
                 try:
-                    mb = round(_tree_stats(p)[1] / 1048576.0, 1)
+                    mb = round(storage_files.tree_stats(p)[1] / 1048576.0, 1)
                 except OSError:
                     mb = 0
                 out.append({"id": e, "title": e, "mb": mb, "drive": drv["mount"], "kind": "usb"})
@@ -4451,7 +3468,7 @@ def remove_legacy(appid, drive, kind):
         if not os.path.lexists(p):
             return False, "already gone"
         try:
-            _remove_tree(p)
+            storage_files.remove_tree(p)
         except OSError as e:
             return False, "could not remove (%s)" % e
         if os.path.lexists(p):
@@ -4493,10 +3510,10 @@ def _install_file(path, name):
                 return False, str(e)
             if entry:
                 rep["picked"].append(entry)
-            ok, msg = install_apk(out, name, resources)
+            ok, msg = install_apk(out, name, resources, compact=True)
             if ok:
-                picked = ", ".join(rep.get("picked") or []) or "armeabi-v7a"
-                msg = "%s (bundle: base + %s)" % (msg, picked)
+                picked = ", ".join(rep.get("picked") or []) or "base only"
+                msg = "%s (bundle: %s)" % (msg, picked)
             return ok, msg
         finally:
             try:
@@ -4510,7 +3527,7 @@ def _install_file(path, name):
     if abis and not abis & {"armeabi-v7a", "armeabi"}:
         return False, ("This APK is for %s only, and the TV needs 32-bit ARM. Download the armeabi-v7a "
                        "(or universal) version of the app." % ", ".join(sorted(abis)))
-    return install_apk(path, name)
+    return install_apk(path, name, compact=True)
 
 
 def _apk_abis(path):
@@ -4542,16 +3559,18 @@ def from_url(url, mirrors=(), label=""):
         status("завантажую %s%s" % (name, " (резервне дзеркало)" if i else ""))
         log("download", u)
         try:
-            # shared downloader: browser UA, redirects, progress, DNS/network retries with
-            # backoff, resume; catalog entries may name an official fallback mirror
-            _download_file(u, tmp, MAX_APK, name)
-        except ValueError as e:
-            errors.append(str(e))
-            log("download failed", u, str(e))
-            if i + 1 < len(urls):
-                status("не вийшло з %s, пробую резервне дзеркало…" % urllib.parse.urlparse(u).netloc)
-            continue
-        try:
+            try:
+                # shared downloader: browser UA, redirects, progress, DNS/network retries with
+                # backoff, resume; catalog entries may name an official fallback mirror
+                _download_file(u, tmp, MAX_APK, name)
+            except ValueError as e:
+                if str(e) == WEB_PAGE:
+                    return False, WEB_PAGE
+                errors.append(str(e))
+                log("download failed", u, str(e))
+                if i + 1 < len(urls):
+                    status("не вийшло з %s, пробую резервне дзеркало…" % urllib.parse.urlparse(u).netloc)
+                continue
             return _install_file(tmp, urllib.parse.unquote(u.rsplit("/", 1)[-1].split("?")[0])[:80])
         finally:
             try:
@@ -4560,14 +3579,52 @@ def from_url(url, mirrors=(), label=""):
                 pass
     return False, "не вдалося завантажити APK: " + " | ".join(errors)
 
-def from_upload(path, name):
+
+def _receive(source, dest, length):
+    """For HTTP uploads read exactly the body, never the following request."""
+    if length is not None and not 0 < length <= MAX_APK:
+        raise ValueError("file too big or empty")
+    received = 0
+    while length is None or received < length:
+        block = source.read(65536 if length is None else min(65536, length - received))
+        if not block:
+            if not received or length is not None:
+                raise ValueError("incomplete transfer")
+            break
+        received += len(block)
+        if received > MAX_APK:
+            raise ValueError("file too big")
+        dest.write(block)
+    dest.flush()
+
+
+def _open_url(url, timeout):
+    """GET url; spaces and letters outside ASCII in its path are encoded the way a browser does it"""
+    parts = urllib.parse.urlsplit(url)
+    safe = "%/:=&?~+!$,;'@()*[]"
+    url = parts._replace(path=urllib.parse.quote(parts.path, safe), query=urllib.parse.quote(parts.query, safe)).geturl()
+    return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "webosatl-nr/1"}), timeout=timeout)
+
+
+def code_link(code):
+    """(ok, link or message) for a Downloader code: a number in AFTVnews' public link shortener. Its page names the link
+    and then goes there. Nothing is downloaded here: the page shows the link first, one wrong digit is another app."""
+    if not re.fullmatch(r"[0-9]{1,12}", code):
+        return False, "A Downloader code has only numbers"
     try:
-        return _install_file(path, name)
-    finally:
-        try:
-            os.remove(path)
-        except OSError:
-            pass
+        with _open_url(CODE_SITE + code, 20) as response:
+            text = response.read(1 << 20).decode("utf-8", "replace")
+        link = re.search(r'window\.location\s*=\s*("https?:(?:[^"\\\n]|\\.)+")', text)
+        if link:
+            return True, json.loads(link.group(1))
+    except (OSError, ValueError, http.client.HTTPException) as e:
+        return False, "Could not look up code %s: %s" % (code, e)
+    if "that you entered" in text:
+        return False, "Code %s does not exist. Check the number." % code
+    return False, "aftvnews.com gave no link for code %s. Try again later or paste the link." % code
+
+def from_upload(path, name):
+    return _install_file(path, name)
 
 
 # ------------------------------------------------------------------ webOS IPK install
@@ -4723,25 +3780,41 @@ class _Redirect308(urllib.request.HTTPRedirectHandler):
 
 def _download_file(url, tmp, max_bytes, label, expect_size=0):
     """Download url to tmp. Returns (bytes, sha256hex). Raises ValueError (Ukrainian) on failure."""
-    opener = urllib.request.build_opener(_Redirect308(),
-                                         urllib.request.HTTPSHandler(context=ssl.create_default_context()))
+    def _encoded(u):
+        parts = urllib.parse.urlsplit(u)
+        safe = "%/:=&?~+!$,;'@()*[]"
+        return parts._replace(path=urllib.parse.quote(parts.path, safe), query=urllib.parse.quote(parts.query, safe)).geturl()
     n, total, started, last_status = 0, expect_size or 0, time.time(), 0.0
     for attempt in range(4):
         headers = {"User-Agent": "Mozilla/5.0 (SMART-TV; Linux; Tizen) AppleWebKit/537.36 (KHTML, like Gecko) Safari/537.36",
                    "Accept": "application/octet-stream,*/*", "Accept-Encoding": "identity"}
         if n:
             headers["Range"] = "bytes=%d-" % n
-        req = urllib.request.Request(url, headers=headers)
+        req = urllib.request.Request(_encoded(url), headers=headers)
         try:
-            with opener.open(req, timeout=30) as r:
+            redirects = 0
+            while True:
+                try:
+                    response = urllib.request.urlopen(req, timeout=30)
+                    break
+                except urllib.error.HTTPError as he:
+                    loc = he.headers.get("Location") if he.headers else None
+                    if he.code in (301, 302, 303, 307, 308) and loc and redirects < 5:
+                        redirects += 1
+                        req = urllib.request.Request(urllib.parse.urljoin(req.full_url, loc), headers=headers)
+                        continue
+                    raise
+            with response as r:
                 if n and getattr(r, "status", 200) != 206:
                     n = 0  # server ignored Range: start over, do not append a second copy
-                clen = int(r.headers.get("Content-Length") or 0)
+                rh = getattr(r, "headers", None)
+                clen = int(rh.get("Content-Length") or 0) if rh else 0
                 if clen:
                     total = n + clen
                 if total and total > max_bytes:
                     raise ValueError("%s завеликий: %.0f MB (ліміт %d MB)" % (label, total / 1048576.0, max_bytes >> 20))
-                log("download", label, "host", urllib.parse.urlparse(r.geturl()).netloc,
+                final_url = r.geturl() if hasattr(r, "geturl") else req.full_url
+                log("download", label, "host", urllib.parse.urlparse(final_url).netloc,
                     "total", total or "?", "resume-at", n)
                 with open(tmp, "ab" if n else "wb") as f:
                     while True:
@@ -4783,7 +3856,14 @@ def _download_file(url, tmp, max_bytes, label, expect_size=0):
             else:
                 status("зв'язок обірвався на %.1f MB, продовжую %s…" % (n / 1048576.0, label))
             time.sleep(2 + attempt * 3)
-    if n < 1024:
+    try:
+        with open(tmp, "rb") as f:
+            head = f.read(512).lstrip(b"\xef\xbb\xbf \t\r\n")
+    except OSError:
+        head = b""
+    if head.startswith(b"<"):
+        raise ValueError(WEB_PAGE)
+    if n == 0:
         raise ValueError("сервер віддав порожній файл (%d байт) замість %s" % (n, label))
     if total and n != total:
         raise ValueError("%s скачався неповністю: %d з %d байт, спробуй ще раз" % (label, n, total))
@@ -5615,7 +4695,10 @@ def relay_exec(env):
     if cmd=="key":
         k=str(args.get("key",""))
         if dark_mode() and k not in ("wake_panel","power","wol"):
-            tv_remote("wake_panel")
+            ok_w,msg_w=tv_remote("wake_panel")
+            ok_k,msg_k=tv_remote(k,args)
+            if ok_w and not ok_k: return True,msg_w+" ("+msg_k+")"
+            return ok_k,msg_k
         return tv_remote(k,args)
     if cmd=="screenshot":
         data,err=tv_screen()
@@ -5920,347 +5003,6 @@ def dismiss_install(fname):
     return True, "запит відхилено"
 
 # ------------------------------------------------------------------ web
-CSS = """
-:root{--bg:#0b0f14;--card:#151b23;--card2:#1c2430;--line:#263142;--fg:#e8eaf0;--mut:#93a0b4;--acc:#3ddc84;--acc2:#2bb86b;--bad:#ff7a7a}
-html.light{--bg:#f2f5f9;--card:#ffffff;--card2:#e8eef5;--line:#c9d4e2;--fg:#14202e;--mut:#5a6b7d;--bad:#c0392b}html.light body{background:var(--bg)}
-*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif;background:radial-gradient(circle at 50% -20%,#1b2633,var(--bg) 60%);color:var(--fg);min-height:100vh}
-.wrap{max-width:860px;margin:0 auto;padding:20px 16px 60px}
-header{display:flex;align-items:center;gap:14px;margin:6px 0 18px}header img{width:52px;height:52px;border-radius:14px}
-h1{font-size:22px;margin:0}header small{color:var(--mut)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:18px;margin:14px 0}
-.card h2{font-size:16px;margin:0 0 12px;color:var(--mut);font-weight:600;letter-spacing:.3px;text-transform:uppercase}
-.drop{border:2px dashed var(--line);border-radius:14px;padding:26px;text-align:center;cursor:pointer;transition:.2s}
-.drop.on,.drop:hover{border-color:var(--acc);background:#13241b}.drop b{font-size:17px}.drop small{display:block;color:var(--mut);margin-top:6px}
-.or{display:flex;align-items:center;gap:10px;color:var(--mut);margin:14px 0}.or:before,.or:after{content:"";flex:1;height:1px;background:var(--line)}
-.urlrow{display:flex;gap:8px}input[type=text]{flex:1;min-width:0;font-size:16px;padding:12px 14px;border-radius:12px;border:1px solid var(--line);background:var(--card2);color:var(--fg)}
-button{font-size:15px;padding:11px 16px;border-radius:12px;border:0;font-weight:700;cursor:pointer;background:var(--acc);color:#05200f}
-button.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)}button.bad{background:#3a1b20;color:var(--bad)}
-button:disabled{opacity:.5;cursor:default}
-.prog{display:none;margin-top:14px;background:var(--card2);border-radius:12px;padding:12px 14px}.prog.on{display:block}
-.bar{height:6px;border-radius:3px;background:var(--line);overflow:hidden;margin-top:8px}.bar i{display:block;height:100%;width:40%;background:var(--acc);animation:mv 1.2s infinite ease-in-out}
-@keyframes mv{0%{margin-left:-40%}100%{margin-left:100%}}
-.msg{margin-top:10px;font-size:14px}.msg.ok{color:var(--acc)}.msg.err{color:var(--bad)}
-.app{padding:14px 0;border-top:1px solid var(--line)}.app:first-of-type{border-top:0}
-.app img{width:64px;height:64px;border-radius:14px;background:var(--card2)}.app .t{font-weight:700;font-size:17px}.app .p{color:var(--mut);font-size:13px;word-break:break-all}
-.opts{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px;align-items:center}
-.seg{display:inline-flex;background:var(--card2);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.seg button{background:none;color:var(--mut);border-radius:0;padding:8px 12px;font-weight:600}.seg button.sel{background:var(--acc);color:#05200f}
-.empty{color:var(--mut);text-align:center;padding:18px}.log{font-family:ui-monospace,monospace;font-size:12.5px;color:var(--mut);white-space:pre-wrap;overflow-wrap:anywhere;word-break:break-word}
-.card{min-width:0;overflow:hidden}
-.head{display:flex;align-items:center;gap:12px;cursor:pointer;user-select:none}.head .txt{flex:1;min-width:0}
-.chev{width:34px;height:34px;border-radius:10px;display:flex;align-items:center;justify-content:center;background:var(--card2);border:1px solid var(--line);transition:transform .2s}
-.app.open .chev,.gen.open .chev{transform:rotate(180deg)}.gen.open .more{display:block}#gmsg:empty{display:none}.more{display:none;margin-top:12px;padding:12px;border-radius:12px;background:var(--card2)}.app.open .more{display:block}
-.row2{display:grid;grid-template-columns:104px 1fr;align-items:center;gap:10px;margin:8px 0}.lbl{font-size:14px;color:var(--fg)}
-.drive{border:1px solid var(--line);border-radius:12px;padding:12px 14px;margin:10px 0;background:var(--card2);min-width:0}
-.drive-top{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px}
-.drive-name{font-weight:700;font-size:15px}
-.drive-path{font-size:13px;color:var(--mut);overflow-wrap:anywhere;word-break:break-all;margin-top:6px}
-.drive-meta{font-size:13px;margin-top:6px;overflow-wrap:anywhere}
-.drive-badge{font-size:12px;font-weight:700;color:var(--acc);white-space:nowrap}
-.seg button:disabled{opacity:1;cursor:default}
-.row2 .seg{display:flex}.row2 .seg button{flex:1}
-.sec{font-size:12px;font-weight:700;letter-spacing:.6px;text-transform:uppercase;color:var(--mut);margin:18px 0 6px;padding-top:12px;border-top:1px solid var(--line)}
-.more .sec:first-child{margin-top:0;padding-top:0;border-top:0}
-.btns{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0 2px}.btns button,.btns .btn{width:100%;text-align:center;padding:11px 8px}
-.hint{font-size:12px;color:var(--mut);margin:4px 0 0}
-.note{font-size:12.5px;color:var(--mut);margin:2px 0 8px}
-.tag{font-size:11px;padding:2px 7px;border-radius:6px;background:#203528;color:var(--acc);margin-left:6px;vertical-align:2px;white-space:nowrap}
-
-a.btn{font-size:15px;padding:11px 16px;border-radius:12px;font-weight:700;text-decoration:none;display:inline-block;background:var(--acc);color:#05200f}
-a.btn.ghost{background:var(--card2);color:var(--fg);border:1px solid var(--line)}
-.foot{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
-.foot .btn{font-size:13px;padding:8px 12px}
-.sumbar{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:12px}
-.sumbar .t{font-size:13px;font-weight:700;min-width:0;overflow-wrap:anywhere}.sumbar span{display:flex;gap:8px}
-.sumbar button{padding:7px 14px;font-size:13px}
-#tvwrap:fullscreen{display:flex;align-items:center;justify-content:center;background:#000}#tvwrap:fullscreen img{width:100%;height:100%;object-fit:contain;border-radius:0}
-#tvwrap.tvfull{position:fixed;inset:0;z-index:9999;background:#000;display:flex;align-items:center;justify-content:center;border-radius:0!important}#tvwrap.tvfull img{width:100vw;height:100dvh;object-fit:contain;border-radius:0!important}#tvclose{display:none;position:absolute;top:14px;right:14px;z-index:10000;font-size:20px;padding:12px 18px}#tvwrap.tvfull #tvclose{display:block}
-.bigbtn{font-size:24px;padding:20px 28px;border-radius:18px;width:100%}.pinbig{font-size:56px;font-weight:800;letter-spacing:10px;text-align:center;color:var(--acc);margin:12px 0}#relaytoken{font-size:15px;padding:16px;min-height:56px}
-#sumbox{width:100%;min-height:180px;margin-top:6px;background:var(--card2);color:var(--fg);border:1px solid var(--line);border-radius:12px;font:12px ui-monospace,monospace;padding:10px}
-"""
-
-PAGE = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>ATL WebOS</title><link rel=icon href=/logo.png><style>%(css)s</style></head><body><div class=wrap>
-<header><img src=/logo.png alt=""><div style="flex:1"><h1>ATL WebOS</h1><small data-uk="Android-застосунки на телевізорі" data-en="Android apps on your TV">Android-застосунки на телевізорі</small></div><button class=ghost onclick="toggleTheme()" id=themebtn>☀ Світла</button><span class=seg><button id=languk onclick="setLang('uk')">Українська</button><button id=langen onclick="setLang('en')">English</button></span></header>
-<div class=card id=selfupdcard><h2 data-uk="Оновлення ATL WebOS" data-en="ATL WebOS update">Оновлення ATL WebOS</h2><div id=autolog></div><div id=relay></div><div id=ownremote></div><div id=selfupd><div class=empty>Loading...</div></div><div class=msg id=updmsg></div></div>
-<div class=card><h2>Пульт і екран телевізора</h2>
-<div class=hint id=tvnet>MAC/IP завантажуються...</div>
-<div class=hint>Панель темна, але менеджер живий: «Увімкнути екран»: turnOnScreen ця прошивка може забороняти навіть спареному SSAP — тоді пробуються дозволені SSAP-шляхи (стан живлення, Power, запуск ATL), а якщо панель не перемкнулася, чесно скажу межу: фізичний пульт або Wake-on-LAN. Повністю вимкнений ТВ: спочатку Wake-on-LAN (у LG увімкни Wake on LAN / Mobile TV On), потім відкрий ATL. Екран на телефоні — низький fps; Перша клавіша/тап тут може показати на телевізорі запит парування ATL WebOS — дозволь його пультом один раз, далі пульт/тап ідуть через SSAP. Без парування стрілки/OK/Назад працюють тільки всередині відкритого ATL-застосунку. Картинку екрана ця прошивка може не віддавати взагалі — тоді пульт працює без картинки.</div>
-<button class=bigbtn onclick="tvRemote('sleep_panel')">Темний екран — заставка, менеджер живий</button><div class=btns><button class=ghost onclick="screenMode('black')">Чорна заставка</button><button class=ghost onclick="screenMode('clock')">Рухомий годинник-заставка</button></div><div class=btns><button onclick="tvRemote('wake_panel')">Увімкнути екран</button><button class=ghost onclick="tvRemote('sleep_panel')">Вимкнути екран</button><button onclick="tvRemote('wol')">Wake-on-LAN</button><button class=ghost onclick="tvRemote('power')">Power</button><button onclick="tvRemote('launch_atl')">Відкрити ATL</button></div>
-<div style="text-align:center;margin:10px 0"><div id=tvwrap style="background:#000;border-radius:12px"><button id=tvclose onclick="tvFullOff()">✕ Закрити</button><img id=tvscreen alt="Екран телевізора" style="max-width:100%%;border-radius:12px;background:#000;touch-action:none"></div>
-<div class=btns style="justify-content:center"><button onclick="tvScreen(true)">Показати екран</button><button onclick="tvFull()">На весь екран</button><button class=ghost onclick="tvScreen(false)">Стоп екран</button></div><div class=msg id=tvmsg></div></div>
-<div style="display:grid;grid-template-columns:repeat(3,72px);gap:8px;justify-content:center">
-<span></span><button onclick="tvRemote('up')">▲</button><span></span>
-<button onclick="tvRemote('left')">◀</button><button onclick="tvRemote('ok')">OK</button><button onclick="tvRemote('right')">▶</button>
-<span></span><button onclick="tvRemote('down')">▼</button><span></span></div>
-<div class=btns style="justify-content:center"><button class=ghost onclick="tvRemote('back')">Назад</button><button class=ghost onclick="tvRemote('home')">Home</button><button class=ghost onclick="tvRemote('menu')">Menu</button><button class=ghost onclick="tvRemote('voldown')">Гучн −</button><button class=ghost onclick="tvRemote('mute')">Mute</button><button class=ghost onclick="tvRemote('volup')">Гучн +</button></div></div>
-<div class=card><h2>Діагностика GPU / відео</h2><div id=diag><div class=empty>Loading...</div></div></div>
-<div class=card><h2 data-uk="Додати застосунок" data-en="Add an app">Додати застосунок</h2>
-<div class=drop id=drop onclick="document.getElementById('file').click()"><b data-uk="Вибери застосунок або кинь сюди" data-en="Choose an app or drop it here">Вибери застосунок або кинь сюди</b>
-<small>APK, APKS, XAPK, APKM або бекап .ab &middot; 32-bit ARM</small></div>
-<input type=file id=file accept=".apk,.apks,.xapk,.apkm,.aab,.ab,application/vnd.android.package-archive,application/zip,application/octet-stream" hidden>
-<div class=or data-uk="або за посиланням" data-en="or from a link">або за посиланням</div>
-<div class=urlrow><input type=text id=url placeholder="https://example.com/app.apk"><button id=go data-uk="Встановити" data-en="Install">Встановити</button></div>
-<div class=prog id=prog><span id=pt>Working...</span><div class=bar><i></i></div><small style="color:var(--mut)" data-uk="Тримай ATL WebOS відкритим на телевізорі." data-en="Keep ATL WebOS open on the TV.">Тримай ATL WebOS відкритим на телевізорі.</small></div>
-<div class=msg id=msg></div></div>
-<div class=card><h2 data-uk="Каталог одним тапом" data-en="One-tap catalog">Каталог одним тапом</h2><div id=catalog><div class=empty>Loading...</div></div>
-<div id=alfabox></div><div class=btns><a class=btn href="/api/backup-all" data-uk="Бекап усіх застосунків" data-en="Back up all apps">Бекап усіх застосунків</a></div>
-<div class=hint data-uk="Бекап усіх: один архів з даними кожного застосунку. Файл містить ваші дані і токени, тримайте локально." data-en="Back up all: one archive with every app data. It holds your data and tokens, keep it local.">Бекап усіх: один архів з даними кожного застосунку. Файл містить ваші дані і токени, тримайте локально.</div></div>
-<div class=card><h2 data-uk="Встановити IPK (webOS)" data-en="Install an IPK (webOS)">Встановити IPK (webOS)</h2>
-<div class=drop id=ipkdrop onclick="document.getElementById('ipkfile').click()"><b data-uk="Вибери .ipk файл або кинь сюди" data-en="Choose an .ipk file or drop it here">Вибери .ipk файл або кинь сюди</b>
-<small data-uk="застосунок самого webOS; потрібен увімкнений Developer Mode на телевізорі" data-en="a webOS app itself; Developer Mode must be on on the TV">застосунок самого webOS; потрібен увімкнений Developer Mode на телевізорі</small></div>
-<input type=file id=ipkfile accept=".ipk,application/octet-stream" hidden>
-<div class=or data-uk="або за посиланням" data-en="or from a link">або за посиланням</div>
-<div class=urlrow><input type=text id=ipkurl placeholder="https://example.com/app.ipk"><button id=ipkgo data-uk="Скачати" data-en="Download">Скачати</button></div>
-<div id=ipkstaged></div>
-<div class=hint data-uk="Нічого не ставиться само: спочатку покажу назву, версію, розмір і sha256, встановлення тільки після твого підтвердження. При оновленні дані застосунку зберігаються." data-en="Nothing installs by itself: name, version, size and sha256 first, install only after your confirmation. App data is kept on update.">Нічого не ставиться само: спочатку покажу назву, версію, розмір і sha256, встановлення тільки після твого підтвердження. При оновленні дані застосунку зберігаються.</div></div>
-<div class=card id=pendcard hidden><h2 data-uk="Запити встановлення з застосунків" data-en="Install requests from apps">Запити встановлення з застосунків</h2><div id=pending></div></div>
-<div class="card gen" id=gen><div class=head onclick="$('gen').classList.toggle('open')"><div class=txt><h2 style="margin:0" data-uk="Загальні налаштування" data-en="General settings">Загальні налаштування</h2></div><div class=chev id=genchev></div></div>
-<div class=more id=genbody></div><div class=msg id=gmsg></div></div>
-<div class=card><h2 data-uk="Встановлені застосунки" data-en="Installed apps">Встановлені застосунки</h2><div id=apps><div class=empty>Loading...</div></div>
-<div id=legacy></div>
-<div class=foot><span class=hint data-uk="Проблема із застосунком? Відтвори її і натисни звіт." data-en="Problem with an app? Make it happen, then tap Get report.">Проблема із застосунком? Відтвори її і натисни звіт.</span><a class="btn ghost" href="/api/report?id=all" data-uk="Звіт по всіх" data-en="Report for all apps">Звіт по всіх</a> <button onclick="sendLog(\'all\')" data-uk="Надіслати лог" data-en="Send log">Надіслати лог</button> <button class=bad onclick="rmAll()" data-uk="Видалити всі" data-en="Remove all apps">Видалити всі</button></div>
-<div class=msg id=rmsg></div><div id=sumwrap hidden><div class=sumbar><span class=t id=sumtitle>Summary</span><span><button id=sumcopy onclick="copyBox()">Copy</button><button class=ghost onclick="$('sumwrap').hidden=true">Hide</button></span></div><textarea id=sumbox readonly></textarea></div></div>
-<div class=card><h2 data-uk="Сховище" data-en="Storage">Сховище</h2><div id=storage><div class=empty>Loading...</div></div><div class=msg id=smsg></div>
-<div class=hint>Use a FAT32, exFAT or NTFS stick, plugged in after the TV has started. Apps moved to it need it to start.</div></div>
-<div class=card><h2 data-uk="Активність" data-en="Activity">Активність</h2><div class=log id=log></div></div>
-</div><script>
-const $=id=>document.getElementById(id);let busy=false;let LANG='uk';
-const I18N={uk:{loading:'Завантаження...',noapps:'Поки немає застосунків. Додай перший вище.',cantreach:'Не можу дістатися менеджера телевізора. ATL WebOS відкритий на телевізорі?',installed:'встановлено',install:'Встановити',reinstall:'Перевстановити',update:'Оновити до',cache:'Очистити кеш',uninstall:'Видалити',appset:'Налаштування застосунку',logging:'Логування',data:'дані',cachew:'кеш',confirmIpK:'Встановити цей IPK на телевізор?',ipkInstall:'Встановити IPK',cancel:'Скасувати',source:'Джерело',size:'Розмір',version:'Версія',nowver:'зараз на телевізорі',selfupd:'Це оновлення самого ATL WebOS: менеджер перезапуститься, сторінка тимчасово зникне.',lost:'Втрачено звязок: ATL WebOS відкритий на телевізорі?',working:'Працюю...'},
-en:{loading:'Loading...',noapps:'No apps yet. Add your first one above.',cantreach:'Cannot reach the TV manager. Is ATL WebOS still open on the TV?',installed:'installed',install:'Install',reinstall:'Reinstall',update:'Update to',cache:'Clear cache',uninstall:'Uninstall',appset:'App settings',logging:'Logging',data:'data',cachew:'cache',confirmIpK:'Install this IPK on the TV?',ipkInstall:'Install IPK',cancel:'Cancel',source:'Source',size:'Size',version:'Version',nowver:'currently on the TV',selfupd:'This updates ATL WebOS itself: the manager will restart and this page will vanish for a bit.',lost:'Lost the connection: is ATL WebOS still open on the TV?',working:'Working...'}};
-function t(k){return (I18N[LANG]||I18N.uk)[k]||k}
-function applyLang(){document.querySelectorAll('[data-uk]').forEach(e=>{e.textContent=e.dataset[LANG]||e.dataset.uk});
- $('languk').className=LANG=='uk'?'sel':'';$('langen').className=LANG=='en'?'sel':'';document.documentElement.lang=LANG}
-async function setLang(l){LANG=l;applyLang();last='';lastGen='';await api('/api/general',JSON.stringify({uilang:l}));refresh()}
-function ipkCard(m){const e=$('ipkstaged');if(!m){e.innerHTML='';return}
- e.innerHTML='<div class=more style="display:block"><div class=t style="font-weight:700;font-size:17px">'+esc(m.title)+' '+esc(m.version)+'</div>'+
- '<div class=p style="color:var(--mut);font-size:13px;word-break:break-all">'+esc(m.id)+(m.arch?' &middot; '+esc(m.arch):'')+' &middot; '+t('size')+' '+Math.round(m.size/104857.6)/10+' MB'+(m.installed_version?' &middot; '+t('nowver')+': '+esc(m.installed_version):'')+'</div>'+
- '<div class=hint>'+t('source')+': '+esc(m.source)+'</div><div class=hint style="word-break:break-all">sha256: '+esc(m.sha256)+'</div>'+
- (m.id=='io.github.sarahahzub.webosatl'?'<div class=msg err>'+t('selfupd')+'</div>':'')+
- '<div class=btns><button onclick="ipkInstall(\\''+m.sha256+'\\')">'+t('ipkInstall')+'</button><button class=bad onclick="ipkDismiss()">'+t('cancel')+'</button></div></div>'}
-function ipkInstall(sha){if(confirm(t('confirmIpK')))run('/api/ipk-install',JSON.stringify({sha256:sha}),null,t('working'))}
-function ipkDismiss(){run('/api/ipk-dismiss','{}',null,t('working'))}
-function alfaCard(a){const e=$('alfabox');if(!a||!a.latest){e.innerHTML='';return}
- const warn=LANG=='uk'?'стороннє дзеркало, не офіційне джерело':'third-party mirror, not an official source';
- let h='<div class=row2><span class=lbl>HD AlfaBox</span><span>'+(LANG=='uk'?'на дзеркалі':'on the mirror')+': '+esc(a.latest)+
- (a.installed_ver?' &middot; '+(LANG=='uk'?'у тебе':'yours')+': '+esc(a.installed_ver):'')+
- (a.update?' <span class=tag>'+(LANG=='uk'?'доступна':'available')+' '+esc(a.latest)+'</span>':'')+'</span></div>'+
- '<div class=hint>'+warn+': <a href="'+esc(a.page)+'" target=_blank style="color:var(--acc)">android-igry.ru</a></div>';
- if(a.update&&a.apk_url)h+='<div class=btns><button onclick="alfaInstall()">'+(LANG=='uk'?'Скачати і встановити':'Download and install')+' '+esc(a.latest)+'</button></div>';
- else if(a.update)h+='<div class=hint>'+(LANG=='uk'?'Прямого посилання на APK на сторінці немає: скачай зі сторінки вручну і постав файлом вище.':'No direct APK link on the page: download it manually and install the file above.')+'</div>';
- e.innerHTML=h}
-function alfaInstall(){const warn=LANG=='uk'?'Встановити HD AlfaBox зі стороннього дзеркала? Це не офіційне джерело, файл міг бути змінений. Дані застосунку збережуться.':'Install HD AlfaBox from a third-party mirror? Not an official source, the file may be modified. App data is kept.';
- if(confirm(warn))run('/api/alfabox-install',JSON.stringify({confirm:true}),null,t('working'))}
-function ipkUpload(f){if(!f)return;if(!/\\.ipk$/i.test(f.name)){msg(LANG=='uk'?'Це не .ipk файл':'That is not an .ipk file','err');return}
- run('/api/ipk-upload?name='+encodeURIComponent(f.name),f,{'Content-Type':'application/octet-stream'},t('working')+' '+f.name)}
-
-function msg(t,c){const m=$('msg');m.textContent=t||'';m.className='msg '+(c||'')}
-function prog(on,t){$('prog').className='prog'+(on?' on':'');if(t)$('pt').textContent=t;busy=on;$('go').disabled=on}
-async function api(u,body,h){const r=await fetch(u,{method:'POST',body:body,headers:h||{'Content-Type':'application/json'}});
- if(r.status==403){location.reload();return {ok:false,msg:'PIN needed'}}return r.json()}
-async function run(u,body,h,label){if(busy)return;msg('');prog(true,label);try{const j=(body instanceof File)?await uploadXhr(u,body,h):await api(u,body,h);msg(j.msg,j.ok?'ok':'err')}
- catch(e){msg(t('lost'),'err')}prog(false);refresh()}
-$('go').onclick=()=>{const u=$('url').value.trim();if(!/^https?:\\/\\//.test(u)){msg('Paste a link that starts with http(s)://','err');return}
- run('/api/url',JSON.stringify({url:u}),null,'Downloading and installing...')};
-function uploadXhr(u,f,h){return new Promise((res,rej)=>{const x=new XMLHttpRequest();x.open('POST',u);
- Object.keys(h||{}).forEach(k=>x.setRequestHeader(k,h[k]));
- x.upload.onprogress=e=>{if(e.lengthComputable)$('pt').textContent='Завантаження з телефона: '+Math.round(e.loaded*100/e.total)+'%% ('+Math.round(e.loaded/1048576)+' з '+Math.round(e.total/1048576)+' MB)'};
- x.onload=()=>{try{res(JSON.parse(x.responseText))}catch(e){rej(e)}};x.onerror=rej;x.send(f)})}
-function upload(f){if(!f)return;if(/\\.ab$/i.test(f.name)){run('/api/dev/restore-ab',f,{'Content-Type':'application/octet-stream'},'Відновлюю бекап '+f.name+'...');return}if(!/\\.(apk|apks|xapk|apkm|aab|zip)$/i.test(f.name)&&f.type!='application/vnd.android.package-archive'&&f.type!='application/zip'&&f.type!='application/octet-stream'&&f.type!=''){msg('That is not an APK or bundle (.apk, .apks, .xapk)','err');return}
- run('/api/upload?name='+encodeURIComponent(f.name),f,{'Content-Type':'application/octet-stream'},'Uploading '+f.name+' and installing...')}
-$('file').onchange=e=>upload(e.target.files[0]);const d=$('drop');
-$('ipkfile').onchange=e=>ipkUpload(e.target.files[0]);const id2=$('ipkdrop');
-['dragenter','dragover'].forEach(n=>id2.addEventListener(n,e=>{e.preventDefault();id2.classList.add('on')}));
-['dragleave','drop'].forEach(n=>id2.addEventListener(n,e=>{e.preventDefault();id2.classList.remove('on')}));
-id2.addEventListener('drop',e=>ipkUpload(e.dataTransfer.files[0]));
-$('ipkgo').onclick=()=>{const u=$('ipkurl').value.trim();if(!/^https?:\/\//.test(u)){msg(LANG=='uk'?'Встав посилання http(s):// на .ipk':'Paste an http(s):// link to an .ipk','err');return}
- run('/api/ipk-url',JSON.stringify({url:u}),null,t('working'))};
-['dragenter','dragover'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.add('on')}));
-['dragleave','drop'].forEach(n=>d.addEventListener(n,e=>{e.preventDefault();d.classList.remove('on')}));
-d.addEventListener('drop',e=>upload(e.dataTransfer.files[0]));
-function esc(t){return (t||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}
-function seg(id,key,val,opts){return '<span class=seg>'+opts.map(o=>'<button class="'+(o[0]==val?'sel':'')+'" onclick="set(\\''+id+'\\',\\''+key+'\\',\\''+o[0]+'\\')">'+o[1]+'</button>').join('')+'</span>'}
-async function set(id,k,v){const b={id:id};b[k]=(k=='cursor'||k=='hw')?v=='on':v;const j=await api('/api/settings',JSON.stringify(b));msg(j.msg,j.ok?'ok':'err');refresh()}
-function rm(id,t){if(confirm('Uninstall '+t+' from the TV?'))run('/api/remove',JSON.stringify({id:id}),null,'Uninstalling '+t+'...')}
-function rmAll(){if(confirm('Remove ALL Android apps from the TV? The manager itself stays.'))run('/api/remove-all','{}',null,'Removing all apps...')}
-function rmLegacy(b){const t=b.dataset.title;if(confirm('Remove leftover '+t+' from the TV? This deletes the app and its data.'))run('/api/legacy-remove',JSON.stringify({id:b.dataset.id,drive:b.dataset.drive,kind:b.dataset.kind}),null,'Removing '+t+'...')}
-async function rmLegacyAll(){const items=window._legacy||[];if(!items.length)return;if(!confirm('Remove all '+items.length+' leftovers from the old ATL WebOS? This deletes each app and its data.'))return;prog(true,'Removing leftovers...');let ok=0,bad=0;for(const it of items){try{const j=await api('/api/legacy-remove',JSON.stringify({id:it.id,drive:it.drive||'',kind:it.kind}));if(j.ok)ok++;else bad++}catch(e){bad++}}prog(false);msg(bad?('Removed '+ok+' leftovers, '+bad+' failed'):('Removed '+ok+' leftovers'),bad?'err':'ok');refresh()}
-function legacyCard(items){window._legacy=items||[];if(!items||!items.length)return '';let h='<div class=sec>Left over from the old ATL WebOS</div><div class=hint>Left by an older version or a removed app. Nothing is deleted until you tap Remove.</div>';items.forEach(a=>{h+='<div class=row2><span class=lbl>'+esc(a.title)+'</span><span>'+a.mb+' MB &middot; '+(a.kind=='manager'?'old manager':a.kind=='usb-runtime'?'runtime on USB':'app')+' &nbsp;<button class=bad style="padding:6px 10px;font-size:13px" data-id="'+a.id+'" data-drive="'+(a.drive||'')+'" data-kind="'+a.kind+'" data-title="'+esc(a.title)+'" onclick="rmLegacy(this)">Remove</button></span></div>'});h+='<div class=btns><button class=bad onclick="rmLegacyAll()">Remove all leftovers</button></div>';return h}
-function rb(id,t){run('/api/rebuild',JSON.stringify({id:id}),null,'Reinstalling '+t+'...')}
-function rmsg(t,c){const m=$('rmsg');m.textContent=t;m.className='msg '+(c||'');m.scrollIntoView({block:'nearest'})}
-/* the page is plain http on the home network, where browsers allow the clipboard API only on localhost; there
-   the textarea is selected and copied with execCommand, which works from a tap (the Copy button) */
-function selBox(){const b=$('sumbox');b.focus();b.select();try{b.setSelectionRange(0,b.value.length)}catch(e){}}
-function execCopy(){try{return document.execCommand('copy')}catch(e){return false}}
-function clip(t){if(navigator.clipboard&&window.isSecureContext)return navigator.clipboard.writeText(t).then(()=>true,()=>{selBox();return execCopy()});
- selBox();return Promise.resolve(execCopy())}
-function copyBox(){const btn=$('sumcopy');clip($('sumbox').value).then(ok=>{btn.textContent=ok?'Copied':'Copy failed: select the text';
- setTimeout(()=>{btn.textContent='Copy'},2500)})}
-function copyText(t,title){$('sumbox').value=t;$('sumtitle').textContent='Summary: '+(title||'app');$('sumwrap').hidden=false;
- return clip(t).then(ok=>ok?'Summary copied: paste it into your bug report. It is also shown below.':'Tap Copy below to copy the summary, then paste it into your bug report.')}
-function sum(id){const a=(window._apps||[]).find(x=>x.id==id);fetch('/api/summary?id='+id,{cache:'no-store'}).then(r=>{if(!r.ok)throw 0;return r.text()})
- .then(t=>copyText(t,a&&a.title)).then(m=>rmsg(m,'ok')).catch(()=>rmsg('Could not get the summary','err'))}
-async function xl(id,on){const j=await api('/api/extra',JSON.stringify({id:id,on:on}));rmsg(j.msg,j.ok?'ok':'err');refresh()}
-function sm(t,c){const m=$('smsg');m.textContent=t;m.className='msg '+(c||'')}
-async function useDrive(m){const j=await api('/api/storage/use',JSON.stringify({mount:m}));sm(j.msg,j.ok?'ok':'err');refresh()}
-async function mv(id,to){if(busy)return;sm('');prog(true,to=='usb'?'Moving to the USB drive...':'Moving back to internal storage...');try{const j=await api('/api/storage/move',JSON.stringify({id:id,to:to}));sm(j.msg,j.ok?'ok':'err')}catch(e){sm('Lost the connection: is ATL WebOS still open on the TV?','err')}prog(false);refresh()}
-function storageCard(s){
- if(!s)return '<div class=empty>Loading...</div>';
- let h='<div class=row2><span class=lbl>Internal storage</span><span>'+(s.internal_free_mb==null?'?':s.internal_free_mb+' MB free')+'</span></div>';
- if(s.jail&&!s.jail.ok)h+='<div class=msg err>USB move is off: '+esc(s.jail.reason||'no verified jail files for this TV')+'</div>';
- if(!s.drives.length)h+='<div class=hint>No USB stick found.</div>';
- s.drives.forEach(d=>{
-  const fs=(d.fstype&&d.fstype!='?')?esc(d.fstype):'filesystem unknown';
-  const free=d.free_mb==null?'free space unknown':d.free_mb+' MB free';
-  const where=d.mounted?'separate drive':'on internal storage';
-  h+='<div class=drive><div class=drive-top><span class=drive-name>USB drive &middot; '+esc(d.dev)+'/'+esc(d.part)+'</span>'+
-   (d.usable?(s.atl_drive==d.mount?'<span class=drive-badge>app-data drive</span>':'<button class=ghost style="padding:6px 10px;font-size:13px" onclick="useDrive(\\''+d.mount+'\\')">Use for app data</button>'):'')+
-   '</div><div class=drive-path>'+esc(d.mount)+'</div>'+
-   '<div class=drive-meta>'+fs+' &middot; '+free+' &middot; '+where+'</div>'+
-   (d.usable?'':'<div class=drive-meta style="color:var(--bad)">'+esc(d.reason||'not usable')+'</div>')+'</div>';
- });
- const blocked=s.apps.filter(a=>a.on_usb&&!a.usb_ok);
- if(blocked.length)h+='<div class=msg err>USB drive not connected — reconnect '+(blocked[0].usb_drive||'it')+' to use: '+blocked.map(a=>esc(a.title)).join(', ')+'</div>';
- return h}
-const open_={};let last='';
-function tog(id){open_[id]=!open_[id];const e=document.getElementById('a_'+id.replace(/\\./g,'_'));if(e)e.classList.toggle('open',!!open_[id])}
-const CHEV='<svg width=18 height=18 viewBox="0 0 24 24"><path d="M6 9l6 6 6-6" fill=none stroke="#e8eaf0" stroke-width=2.4 stroke-linecap=round stroke-linejoin=round></path></svg>';
-$('genchev').innerHTML=CHEV;let lastGen='';
-function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'" data-v='+v+' onclick="gset(this)">'+t+'</button>';
- const d=(v,t)=>'<button class="'+((g.devmode||'off')==v?'sel':'')+'" data-v='+v+' onclick="dset(this)">'+t+'</button>';
- const p=(v,t)=>'<button class="'+((g.pinmode||'off')==v?'sel':'')+'" data-v='+v+' onclick="pset(this)">'+t+'</button>';
- const l=(v,t)=>'<button class="'+((g.locale||'uk_UA')==v?'sel':'')+'" data-v='+v+' onclick="lset(this)">'+t+'</button>';
- const rm2=(v,t)=>'<button class="'+((g.remote||'standard')==v?'sel':'')+'" data-v='+v+' onclick="rset(this)">'+t+'</button>';
- const ab=(v,t)=>'<button class="'+((g.autobackup||'off')==v?'sel':'')+'" data-v='+v+' onclick="aset(this)">'+t+'</button>';
- const ui=(v,tx)=>'<button class="'+((g.uilang||'uk')==v?'sel':'')+'" onclick="setLang(\\''+v+'\\')">'+tx+'</button>';
- const ls=(v,t)=>'<button class="'+((g.logsend||'off')==v?'sel':'')+'" data-v='+v+' onclick="lsset(this)">'+t+'</button>';
- return '<div class=row2><span class=lbl>'+(LANG=='uk'?'Мова інтерфейсу':'Interface language')+'</span><span class=seg>'+ui('uk','Українська')+ui('en','English')+'</span></div>'+
- '<div class=row2><span class=lbl>Мова застосунків</span><span class=seg>'+l('uk_UA','Українська')+l('en_US','English')+l('de_DE','Deutsch')+'</span></div>'+
- '<div class=hint>Локаль для застосунків (LANG/LC_ALL, ATL_LOCALE). Клавіатура телевізора лишається LG; українські літери вводить пульт або телефон, якщо застосунок їх приймає. Застосовується при наступному старті застосунку.</div>'+
- '<div class=row2><span class=lbl>Автобекап даних</span><span class=seg>'+ab('off','Off')+ab('daily','Щодня')+ab('weekly','Щотижня')+'</span></div>'+
- '<div class=hint>Бекап усіх даних на USB або у менеджер, тільки поки ATL відкритий або у фоні до 30 хвилин. Зі сну телевізор не будить. Тримаються 3 останні архіви.</div>'+
- '<div class=row2><span class=lbl>Кнопки пульта</span><span class=seg>'+rm2('standard','Стандарт')+rm2('media','Медіа')+rm2('game','Гра')+'</span></div>'+
- '<div class=hint>Профіль кнопок пульта для застосунків (ATL_REMOTE_MAP): стандартний D-pad, медіа (play/pause/перемотка) або ігровий. Діє там, де runtime читає профіль; застосовується при наступному старті.</div>'+
- '<div class=row2><span class=lbl>Memory guard</span><span class=seg>'+b('off','Off')+b('on','On')+'</span></div>'+
- '<div class=hint>On (the default): an app closes itself when the TV is about to run out of memory (under 10 MB free), before webOS restarts the TV. Off: apps keep running, and webOS may restart the TV if memory runs out. Applies to every app the next time it starts.</div>'+
- '<div class=row2><span class=lbl>Developer mode</span><span class=seg>'+d('off','Off')+d('on','On')+'</span></div>'+
- '<div class=hint>Off (the default). On: the PIN session of this page gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'+
- '<div class=row2><span class=lbl>PIN code</span><span class=seg>'+p('off','Off')+p('on','On')+'</span></div>'+
- '<div class=row2><span class=lbl>Авто-лог</span><span class=seg>'+ls('off','Off')+ls('on','On')+'</span></div>'+
- '<div class=hint>Off (за замовчуванням): лог надсилається тільки кнопкою «Надіслати лог». On: при збої застосунку очищений від секретів лог надсилається сам (тимчасове посилання, код у Активності). Нічого не надсилається без цього перемикача.</div>'+
- '<div class=hint>Off (the default): no PIN, the page opens at once. On: the page asks for the PIN from the TV screen; a correct PIN is remembered on this phone for 30 days. With PIN off — anyone on your home network who opens this address can install and remove apps, and with Developer mode on also use its endpoints. Only turn it off on a network you trust.</div>'}
-async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-async function dset(e){const j=await api('/api/general',JSON.stringify({devmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-async function lset(e){const j=await api('/api/general',JSON.stringify({locale:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-async function rset(e){const j=await api('/api/general',JSON.stringify({remote:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-async function aset(e){const j=await api('/api/general',JSON.stringify({autobackup:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-async function lsset(e){const j=await api('/api/general',JSON.stringify({logsend:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
-
-
-function relayCard(r){const e=$('relay');if(!e)return;const old=$('relaytoken');if(r&&r.enabled&&old&&old.value===(r.token||''))return;
- if(r&&r.enabled){e.innerHTML='<div class=card><div class=msg ok>Керування помічником увімкнено</div><div class=pinbig>'+esc(r.pin||'')+'</div><div class=hint>PIN помічника великими цифрами на телевізорі. Вводити нічого не треба.</div>'+(r.token?'<div class=hint>Токен помічника (показується 10 хвилин після підключення):</div><div class=urlrow><input id=relaytoken readonly value="'+esc(r.token)+'"><button onclick="relayCopy()">Копіювати токен</button></div>':'<div class=hint>Токен уже показано раніше. Щоб отримати новий: відключи і підключи знову кнопкою на телевізорі.</div>')+'<div class=hint>Тільки підписані команди: лог, запуск, скріншот, тап, встановлення. Без токена ніхто не керує.</div><div class=btns><button class=bad onclick="relayRevoke()">Відкликати керування помічником</button></div><div class=msg id=relaymsg></div></div>';return}
- e.innerHTML='<div class=card><div class=lbl>Керування помічником</div><div class=hint>На телевізорі велика кнопка «Підключити помічника» — натисни OK на пульті. PIN з’явиться великими цифрами, вводити нічого не треба. Або та сама велика кнопка тут:</div><div class=btns><button class=bigbtn onclick="relayEnable()">Підключити помічника</button></div><div class=msg id=relaymsg></div></div>'}
-async function relayEnable(){const j=await api('/api/relay-enable','{}');let r={};try{r=JSON.parse(j.msg)}catch(e){}await refresh();const m=$('relaymsg');if(m)m.textContent=r.pin?('Підключено. PIN помічника: '+r.pin):(j.msg||'')}
-async function relayCopy(){const t=$('relaytoken');if(!t)return;t.focus();t.select();try{await navigator.clipboard.writeText(t.value)}catch(e){document.execCommand('copy')}const m=$('relaymsg');if(m)m.textContent='Токен скопійовано — встав його помічнику.'}
-async function relayRevoke(){await api('/api/relay-revoke','{}');refresh()}
-function autologCard(a){const e=$('autolog');if(!e)return;if(!a||!a.pending||a.asked){e.innerHTML='';return}
- e.innerHTML='<div class=card><div class=msg ok>Був '+esc(a.pending)+'. Увімкнути авто-лог?</div><div class=hint>Один раз питаю. Так: після закриття кожного застосунку і оновлень очищений лог піде сам, без кнопок і Submit, на екрані тільки номер. Ні: не надсилаю і більше не питаю.</div><div class=btns><button onclick="autologOptin(true)">Так, авто-лог</button><button class=ghost onclick="autologOptin(false)">Ні</button></div></div>'}
-async function autologOptin(v){await api('/api/autolog-optin',JSON.stringify({accept:v}));refresh()}
-function selfUpdCard(u){const e=$('selfupd');if(!u){e.innerHTML='';return}
- let h='<div class=row2><span class=lbl>'+(LANG=='uk'?'Версія':'Version')+'</span><span>'+esc(u.current||'?')+(u.latest?' &middot; '+(LANG=='uk'?'остання':'latest')+': '+esc(u.latest):'')+(u.checking?' &middot; '+(LANG=='uk'?'перевіряю...':'checking...'):'')+'</span></div>';
- if(u.update)h+='<div class=msg ok>'+(LANG=='uk'?'Доступне оновлення':'Update available')+' '+esc(u.latest)+' ('+Math.round((u.size||0)/104857.6)/10+' MB)</div><div class=btns><button onclick="selfUpdInstall()">'+(LANG=='uk'?'Оновити одним тапом':'Update in one tap')+'</button></div><div class=hint>'+(LANG=='uk'?'Скачаю IPK з GitHub, перевірю sha256 і встановлю сам. Менеджер перезапуститься, сторінка повернеться. Потрібен увімкнений Developer Mode.':'Downloads the IPK from GitHub, verifies sha256, installs itself. The manager restarts and this page returns. Developer Mode must be on.')+'</div>';
- else if(u.error)h+='<div class=hint>'+esc(u.error)+'</div>';
- else if(u.latest)h+='<div class=hint>'+(LANG=='uk'?'Оновлення немає, у тебе остання версія.':'No update, you have the latest.')+'</div>';
- h+='<div class=btns><button class=ghost onclick="selfUpdCheck()">'+(LANG=='uk'?'Перевірити оновлення':'Check for update')+'</button></div>';
- e.innerHTML=h}
-async function selfUpdCheck(){const j=await api('/api/self-update-check','{}');try{selfUpdCard(JSON.parse(j.msg))}catch(e){}refresh()}
-function selfUpdInstall(){const warn=LANG=='uk'?'Оновити ATL WebOS зараз? Менеджер перезапуститься, застосунки і дані лишаться.':'Update ATL WebOS now? The manager restarts, apps and data stay.';
- if(confirm(warn))run('/api/self-update-install',JSON.stringify({confirm:true}),null,t('working'))}
-async function sendLog(id){const m=$(id=='all'?'rmsg':'logmsg_'+id.replace(/\./g,'_'));if(m){m.textContent='Надсилаю лог...';m.className='msg'}
- try{const j=await api('/api/send-log',JSON.stringify({id:id}));let r={};try{r=JSON.parse(j.msg)}catch(e){}
-  if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+((r.urls&&r.urls.length)?r.urls.map((u,i)=>' <a href="'+esc(u)+'" target=_blank style="color:var(--acc)">частина '+(i+1)+'</a>').join(''):(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':''))+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">Створити GitHub issue (публічно, Submit)</a>':'')}}
- catch(e){if(m){m.textContent=t('lost');m.className='msg err'}}refresh()}
-function card(a){const q=esc(a.title).replace(/'/g,'');return '<div class="app'+(open_[a.id]?' open':'')+'" id="a_'+a.id.replace(/\\./g,'_')+'">'+
- '<div class=head onclick="tog(\\''+a.id+'\\')"><img src="/icon?id='+a.id+'&v='+encodeURIComponent(a.ver)+'" alt="" width=56 height=56 style="border-radius:13px">'+
- '<div class=txt><div class=t>'+esc(a.title)+(a.leanback?'<span class=tag>TV app</span>':'')+'</div><div class=p>'+esc(a.pkg)+' &middot; APK '+a.mb+' MB'+(a.sizes?' &middot; '+t('data')+' '+a.sizes.data_mb+' MB &middot; '+t('cachew')+' '+a.sizes.cache_mb+' MB':'')+'</div></div>'+
- '<div class=chev>'+CHEV+'</div></div><div class=more>'+
- '<div class=sec>'+t('appset')+'</div>'+
- '<div class=row2><span class=lbl>Movement</span>'+seg(a.id,'dpad',a.dpad,[['keys','Focus'],['mouse','Cursor']])+'</div>'+
- (a.dpad=='mouse'?'<div class=row2><span class=lbl>Cursor arrow</span>'+seg(a.id,'cursor',a.cursor?'on':'off',[['on','Show'],['off','Hide']])+'</div>':'')+
- '<div class=row2><span class=lbl>Video</span>'+seg(a.id,'hw',a.hw?'on':'off',[['on','Hardware'],['off','Software']])+'</div>'+
- (a.hw?'<div class=row2><span class=lbl>A/V pipeline</span>'+seg(a.id,'av',a.av,[['old','Old'],['new','New']])+'</div>':'')+
- '<div class=row2><span class=lbl>Drawing</span>'+seg(a.id,'skia',a.skia,[['off','Standard'],['gpu','Skia']])+'</div>'+
- '<div class=row2><span class=lbl>Startup</span>'+seg(a.id,'startup',a.startup,[['normal','Normal'],['speed','Optimize']])+'</div>'+
- '<div class=row2><span class=lbl>CPU buffers</span>'+seg(a.id,'buffers',a.buffers,[['auto','Auto'],['small','Low RAM']])+'</div>'+
- '<div class=row2><span class=lbl>Storage</span><span class=seg><button class="'+(a.usb[0]?'':'sel')+'"'+(a.usb[0]?'':' disabled')+' onclick="mv(\\''+a.id+'\\',\\'internal\\')">Internal</button><button class="'+(a.usb[0]?'sel':'')+'"'+(a.usb[0]?' disabled':'')+' onclick="mv(\\''+a.id+'\\',\\'usb\\')">USB</button></span>'+(a.usb[0]&&!a.usb[1]?' <b style="color:var(--bad)">USB drive missing</b>':'')+(a.usb_cache_bad?' <b style="color:var(--bad)">USB copy damaged: move it back to Internal</b>':'')+'</div>'+
- '<div class=btns><button class=ghost onclick="rb(\\''+a.id+'\\',\\''+q+'\\')">'+t('reinstall')+'</button><button class=ghost onclick="cacheClear(\\''+a.id+'\\',\\''+q+'\\')">'+t('cache')+'</button><button class=bad onclick="rm(\\''+a.id+'\\',\\''+q+'\\')">'+t('uninstall')+'</button></div>'+
- '<div class=sec>'+t('logging')+'</div>'+
- '<div class=row2><span class=lbl>Extra logging</span><span class=seg><button class="'+(a.xl?'':'sel')+'" onclick="xl(\\''+a.id+'\\',false)">Off</button>'+
- '<button class="'+(a.xl?'sel':'')+'" onclick="xl(\\''+a.id+'\\',true)">On</button></span></div>'+
- (a.xl&&a.xl_once?'<div class=hint>Installed by an older ATL WebOS: extra logging covers only the next start. Tap Reinstall once so it stays on.</div>':'')+
- (a.gdeps&&a.gdeps.length?'<div class=hint>Google: '+a.gdeps.map(g=>esc(g.name)+' — '+esc(g.note_ua)).join('; ')+'</div>':'')+
- '<div class=btns><a class=btn href="/api/dev/backup?id='+a.id+'">Backup</a><a class=btn href="/api/crashlog?id='+a.id+'">Crash log</a><a class=btn href="/api/report?id='+a.id+'">Get report</a>'+
- '<button class=ghost onclick="sum(\\''+a.id+'\\')">Copy summary</button><button onclick="sendLog(\\''+a.id+'\\')">Надіслати лог</button></div><div class=msg id="logmsg_'+a.id.replace(/\\./g,'_')+'"></div></div></div>'}
-function catInstall(id,t){run('/api/catalog',JSON.stringify({id:id}),null,'Встановлюю '+t+'...')}
-function cacheClear(id,t){if(confirm('Очистити кеш '+t+'? Дані і налаштування лишаться.'))run('/api/cache-clear',JSON.stringify({id:id}),null,'Чищу кеш...')}
-function updInstall(id,t){run('/api/update',JSON.stringify({id:id}),null,'Оновлюю '+t+' зі збереженням даних...')}
-function instConfirm(f){run('/api/install-confirm',JSON.stringify({file:f}),null,'Встановлюю зі збереженням даних...')}
-function instDismiss(f){run('/api/install-dismiss',JSON.stringify({file:f}),null,'Відхиляю...')}
-function catalogCard(items,updates){if(!items)return '<div class=empty>Loading...</div>';const up={};(updates||[]).forEach(u=>{if(u.update)up[u.id]=u});
- return items.map(c=>'<div class=row2><span class=lbl>'+esc(c.title)+(c.installed?' <span class=tag>'+t('installed')+' '+esc(c.ver||'')+'</span>':'')+'</span><span>'+
- (up[c.id]?'<button onclick="updInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+t('update')+' '+esc(up[c.id].latest_ver)+'</button> ':'')+
- '<button class="'+(c.installed?'ghost':'')+'" onclick="catInstall(\\''+c.id+'\\',\\''+esc(c.title)+'\\')">'+(c.installed?t('reinstall'):t('install'))+'</button></span></div><div class=hint>'+esc(c.note)+'</div>').join('')}
-function pendingCard(items){const card=$('pendcard');if(!items||!items.length){card.hidden=true;return}
- card.hidden=false;$('pending').innerHTML=items.map(p=>'<div class=row2><span class=lbl>'+esc(p.from)+'</span><span>'+(p.kind=='web'?'Сторінка оновлення: ':'')+esc(p.data)+'</span></div><div class=hint>'+esc(p.hint||'')+'</div><div class=btns><button onclick="instConfirm(\\''+p.file+'\\')">Встановити зі збереженням даних</button><button class=bad onclick="instDismiss(\\''+p.file+'\\')">Відхилити</button></div>').join('')}
-let tvTimer=null,tvTouch=null;
-function ownRemoteCard(o){const e=$('ownremote');if(!e)return;window._ownLink=(o&&o.link)||'';
- const pw=$('ownpw');if(pw&&(document.activeElement===pw||pw.value))return;
- e.innerHTML='<div class=card><h2>Мій пульт звідусіль</h2><div class=hint>'+(o&&o.enabled?'Увімкнено. Відкрий посилання з будь-якого місця і введи свій пароль:':'Задай свій пароль (мінімум 6 символів). Потім пульт, екран, тапи і клавіші працюють звідусіль за посиланням і паролем.')+'</div>'
- +(o&&o.enabled?'<div class=msg ok style="word-break:break-all">'+esc(o.link)+'</div><div class=btns><button onclick="navigator.clipboard&&navigator.clipboard.writeText(window._ownLink)">Копіювати посилання</button><button class=ghost onclick="ownRemoteOff()">Вимкнути</button></div>':'')
- +'<div class=urlrow><input type=password id=ownpw placeholder="Мій пароль" autocomplete=new-password autocapitalize=off autocorrect=off enterkeyhint=done><button onclick="ownRemoteSet()">'+(o&&o.enabled?'Змінити пароль':'Увімкнути')+'</button></div><div class=msg id=ownmsg></div></div>'}
-async function ownRemoteSet(){const v=$('ownpw').value;const j=await api('/api/own-remote',JSON.stringify({password:v}));if(j.ok)$('ownpw').value='';await refresh();const m=$('ownmsg');if(m){m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err')}}
-async function ownRemoteOff(){await api('/api/own-remote',JSON.stringify({off:true}));refresh()}
-function toggleTheme(){const l=document.documentElement.classList.toggle('light');
- try{localStorage.setItem('atl-theme',l?'light':'dark')}catch(e){}
- $('themebtn').textContent=l?'🌙 Темна':'☀ Світла';
- fetch('/api/theme',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({theme:l?'light':'dark'})}).catch(()=>{})}
-try{if(localStorage.getItem('atl-theme')=='light'){document.documentElement.classList.add('light')}}catch(e){}
-async function screenMode(m){const j=await api('/api/screen-mode',JSON.stringify({mode:m}));
- $('tvmsg').textContent=j.msg||'';$('tvmsg').className='msg '+(j.ok?'ok':'err')}
-async function tvRemote(a,extra){const m=$('tvmsg');try{const j=await (await fetch('/api/tv-remote',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign({action:a},extra||{}))})).json();m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err')}catch(e){m.textContent='менеджер недоступний';m.className='msg err'}}
-function tvScreen(on){const img=$('tvscreen');if(tvTimer){clearInterval(tvTimer);tvTimer=null}if(!on){img.removeAttribute('src');return}
- const load=()=>{img.src='/api/tv-screen?t='+Date.now()};load();tvTimer=setInterval(load,700);
- img.onerror=async()=>{let m='Екран недоступний: спочатку Wake / увімкни екран, або webOS забороняє capture.';try{const j=await (await fetch('/api/tv-screen')).json();if(j.msg)m=j.msg}catch(e){}$('tvmsg').textContent=m;$('tvmsg').className='msg err';if(tvTimer){clearInterval(tvTimer);tvTimer=null}}}
-function tvFullOff(){const w=$('tvwrap');w.classList.remove('tvfull');document.body.style.overflow='';if(document.fullscreenElement)document.exitFullscreen()}
-function tvFull(){history.pushState({tvfull:1},'');const w=$('tvwrap');tvScreen(true);const fb=()=>{w.classList.add('tvfull');document.body.style.overflow='hidden';window.scrollTo(0,0)};
- try{const r=w.requestFullscreen?w.requestFullscreen():null;if(r&&r.catch)r.catch(fb);else if(!w.requestFullscreen)fb();
- setTimeout(()=>{if(!document.fullscreenElement&&!w.classList.contains('tvfull'))fb()},400)}catch(e){fb()}}
-(function(){const img=document.getElementById('tvscreen');if(!img)return;
- const pos=e=>{const r=img.getBoundingClientRect();const t=e.touches?e.touches[0]:e;const ar=(img.naturalWidth||1920)/(img.naturalHeight||1080);const w=Math.min(r.width,r.height*ar),h=w/ar,ox=r.left+(r.width-w)/2,oy=r.top+(r.height-h)/2;return{x:Math.max(0,Math.min(1,(t.clientX-ox)/w)),y:Math.max(0,Math.min(1,(t.clientY-oy)/h))}};
- img.addEventListener('pointerdown',e=>{tvTouch=pos(e)});img.addEventListener('pointerup',e=>{if(!tvTouch)return;const p=pos(e);const d=Math.hypot(p.x-tvTouch.x,p.y-tvTouch.y);
-  if(d<0.02)tvRemote('tap',p);else tvRemote('swipe',{x:tvTouch.x,y:tvTouch.y,x2:p.x,y2:p.y});tvTouch=null})})();
-function diagCard(d){if(!d||!d.lights)return '<div class=empty>Loading...</div>';
- const icon=s=>s=='ok'?'● зелений':s=='warn'?'● жовтий':s=='bad'?'● червоний X':'● сірий';
- return '<div class=hint>'+esc(d.line||'')+'</div>'+d.lights.map(x=>'<div class=row2><span class=lbl>'+esc(x.label)+'</span><span>'+icon(x.state)+' — '+esc(x.detail)+'</span></div>').join('')+'<div class=hint>'+esc(d.explain||'')+'</div>'}
-let _ver='',_lost=false;async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){_lost=true;$('log').textContent='менеджер перезапускається, сторінка повернеться сама…';return}if(_lost||(_ver&&s.version&&s.version!=_ver)){location.reload();return}_ver=s.version||_ver;
- if(s.auth===false){location.reload();return}
- $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);autologCard(s.autolog);relayCard(s.relay);ownRemoteCard(s.own_remote);
- if(s.general&&s.general.uilang&&s.general.uilang!=LANG){LANG=s.general.uilang;applyLang();last='';lastGen=''}
- if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}
- const key=JSON.stringify(s.apps);if(key===last)return;last=key;
- $('apps').innerHTML=s.apps.length?s.apps.map(card).join(''):'<div class=empty>'+t('noapps')+'</div>'
- $('legacy').innerHTML=legacyCard(s.legacy);}
-window.addEventListener('popstate',()=>{if(document.fullscreenElement||document.querySelector('.tvfull'))tvFullOff()});applyLang();refresh();setInterval(refresh,3000);
-</script></body></html>"""
-
-LOGIN = """<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
-<title>ATL WebOS</title><link rel=icon href=/logo.png><style>%s
-.pin{max-width:380px;margin:12vh auto;text-align:center}.pin img{width:96px;border-radius:22px}
-.pin input{font-size:52px;letter-spacing:16px;text-align:center;width:min(88vw,360px);min-height:96px;padding:20px;border-radius:20px;border:3px solid var(--acc);background:var(--card2);color:var(--fg);margin:18px 0;outline:none}.pin input:focus{box-shadow:0 0 0 5px #fff}.pin button{font-size:24px;padding:18px 34px;border-radius:16px;min-height:72px}
-</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p><p style="color:var(--mut);font-size:14px">The connection is not encrypted. The PIN and the login end when ATL WebOS closes on the TV.</p>
-<form method=post action=/pin><input id=pin name=pin type=text inputmode=numeric pattern="[0-9]*" enterkeyhint=go maxlength=4 autocomplete=one-time-code autofocus aria-label=PIN><br><button>Continue</button></form><script>const p=document.getElementById("pin");p.focus();p.click();document.addEventListener("click",()=>p.focus(),{once:true})</script>%s</div></body></html>"""
 
 _session_secret = secrets.token_hex(24)
 _remembered_secret = {"v": None}
@@ -6382,9 +5124,13 @@ class H(http.server.BaseHTTPRequestHandler):
                              {"Content-Disposition": 'attachment; filename="%s"' % name})
         if u.path in ("/api/report", "/api/summary"):
             try:
-                z, summary, name = problem_report(urllib.parse.parse_qs(u.query).get("id", [""])[0])
-            except ValueError:
+                with _report_lock:  # one at a time: each takes a while on a slow TV
+                    z, summary, name = problem_report(urllib.parse.parse_qs(u.query).get("id", [""])[0])
+            except LookupError:
                 return self.send(404, "no such app", "text/plain")
+            except Exception as e:
+                log("report failed", repr(e))
+                return self.send(500, "The report could not be made: %r" % e, "text/plain; charset=utf-8")
             if u.path == "/api/summary":
                 return self.send(200, summary, "text/plain; charset=utf-8")
             return self.send(200, z, "application/zip", {"Content-Disposition": 'attachment; filename="%s"' % name})
@@ -6399,6 +5145,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "status": "\n".join(reversed(lines)),
                                               "storage": storage_status(),
                                               "general": read_general(),
+                                              "plugins": drm_plugins.installed_plugins(D, RUN),
                                               "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history(), "autolog": autolog_state(), "relay": relay_state(), "own_remote": own_remote_state()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
@@ -6416,6 +5163,7 @@ class H(http.server.BaseHTTPRequestHandler):
             return self.send(200, LOGIN % (CSS, "<p class='msg err'>Wrong PIN</p>"))
         if not self.authed():
             return self.send(403, json.dumps({"ok": False, "msg": "PIN needed (reload the page)"}), "application/json")
+        more = {}  # beside ok and msg in the reply
         if path.path == "/api/dev/restore-ab":  # owner page upload of his own .ab; no dev toggle needed
             if n <= 0 or n > MAX_APK:
                 return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
@@ -6447,24 +5195,46 @@ class H(http.server.BaseHTTPRequestHandler):
             name = urllib.parse.parse_qs(path.query).get("name", ["upload.ipk"])[0][:60]
             ok, msg = ipk_from_upload(tmp, name)
             return self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
-        if path.path == "/api/upload":
+        if path.path == "/api/drm/upload":
+            if n <= 0 or n > MAX_PLUGIN:
+                return self.send(400, json.dumps({"ok": False, "msg": "plugin file too big or empty"}), "application/json")
+            if lock.locked():
+                left = n
+                while left > 0:
+                    block = self.rfile.read(min(left, 65536))
+                    if not block:
+                        break
+                    left -= len(block)
+                return self.send(200, json.dumps({"ok": False, "msg": "busy: %s" % busy["what"]}), "application/json")
+            os.makedirs(WORK, exist_ok=True)
+            name = urllib.parse.parse_qs(path.query).get("name", ["plugin.tar.gz"])[0][:60]
+            status("receiving DRM plugin %s (%.1f MB)" % (name, n / 1048576.0))
+            try:
+                with tempfile.NamedTemporaryFile(dir=WORK, prefix="drm-", suffix=".upload") as tmp:
+                    _receive(self.rfile, tmp, n)
+                    ok, msg = work(drm_plugins.install_plugin, tmp.name, D, RUN, name)
+            except (ValueError, OSError) as exc:
+                ok, msg = False, str(exc)
+        elif path.path == "/api/upload":
             if n <= 0 or n > MAX_APK:
                 return self.send(400, json.dumps({"ok": False, "msg": "file too big or empty"}), "application/json")
             if lock.locked():
+                left = n  # read it all: a reply before the end of the body reaches the page as a lost connection
+                while left > 0:
+                    block = self.rfile.read(min(left, 65536))
+                    if not block:
+                        break
+                    left -= len(block)
                 return self.send(200, json.dumps({"ok": False, "msg": "busy: %s" % busy["what"]}), "application/json")
             os.makedirs(WORK, exist_ok=True)
-            tmp = os.path.join(WORK, "up-%d.apk" % threading.get_ident())
-            left = n
-            status("receiving %s (%.1f MB)" % (urllib.parse.parse_qs(path.query).get("name", ["file"])[0][:60], n / 1048576.0))
-            with open(tmp, "wb") as f:
-                while left > 0:
-                    b = self.rfile.read(min(left, 1 << 16))
-                    if not b:
-                        break
-                    f.write(b)
-                    left -= len(b)
             name = urllib.parse.parse_qs(path.query).get("name", ["upload.apk"])[0][:60]
-            ok, msg = work(from_upload, tmp, name)
+            status("receiving %s (%.1f MB)" % (name, n / 1048576.0))
+            try:
+                with tempfile.NamedTemporaryFile(dir=WORK, prefix="up-", suffix=".apk") as tmp:
+                    _receive(self.rfile, tmp, n)
+                    ok, msg = work(from_upload, tmp.name, name)
+            except (ValueError, OSError) as exc:
+                ok, msg = False, str(exc)
         else:
             try:
                 body = json.loads(self.rfile.read(min(n, 10000)) or b"{}")
@@ -6518,6 +5288,12 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = ipk_dismiss()
             elif path.path == "/api/url":
                 ok, msg = work(from_url, str(body.get("url", "")).strip())
+                if msg == WEB_PAGE:
+                    more["page"] = True
+            elif path.path == "/api/code":
+                ok, msg = code_link(str(body.get("code", "")))
+                if ok:
+                    more["url"], msg = msg, ""
             elif path.path == "/api/remove":
                 ok, msg = work(remove_app, str(body.get("id", "")))
             elif path.path == "/api/remove-all":
@@ -6542,6 +5318,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                   body.get("remote") if body.get("remote") in ("standard", "media", "game") else None,
                                   uilang=body.get("uilang") if body.get("uilang") in ("uk", "en") else None,
                                   logsend=body.get("logsend") if body.get("logsend") in ("on", "off") else None)
+            elif path.path == "/api/drm/remove":
+                ok, msg = work(drm_plugins.remove_plugin, D, RUN, str(body.get("name", "")))
             elif path.path == "/api/settings" and "startup" in body:
                 ok, msg = work(set_startup, str(body.get("id", "")), body.get("startup"))
             elif path.path == "/api/settings":
@@ -6549,7 +5327,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                        body.get("cursor") if isinstance(body.get("cursor"), bool) else None,
                                        body.get("hw") if isinstance(body.get("hw"), bool) else None,
                                        body.get("skia") if isinstance(body.get("skia"), bool) or body.get("skia") in ("off", "on", "gpu") else None,
-                                       body.get("av") if body.get("av") in ("old", "new") else None, buffers=body.get("buffers"))
+                                       body.get("av") if body.get("av") in ("old", "new") else None, buffers=body.get("buffers"), mic=body.get("mic"), uhd=body.get("uhd"))
             elif path.path in ("/api/dev/launch", "/api/dev/stop", "/api/dev/shell"):
                 if not dev_enabled():
                     return self.send(403, json.dumps({"ok": False, "msg": "developer mode is off (General settings)"}), "application/json")
@@ -6561,7 +5339,7 @@ class H(http.server.BaseHTTPRequestHandler):
                     ok, msg = dev_shell(str(body.get("id", "")), str(body.get("cmd", "")))
             else:
                 return self.send(404, json.dumps({"ok": False, "msg": "?"}), "application/json")
-        self.send(200, json.dumps({"ok": ok, "msg": msg}), "application/json")
+        self.send(200, json.dumps(dict(more, ok=ok, msg=msg)), "application/json")
 
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
@@ -6579,6 +5357,13 @@ def main():
     write_general(read_general())  # the General settings' file for the apps' launchers: the defaults, or kept as set
     srv = Server(("0.0.0.0", PORT), H)
     url = "http://%s:%d" % (tv_ip(), PORT)
+    # Plugin probes can take their full timeout on a broken plugin; never delay the page for them.
+    def _refresh_drm_plugins():
+        try:
+            drm_plugins.refresh(D, RUN)
+        except Exception as e:
+            log("drm_plugins refresh:", repr(e))
+    threading.Thread(target=_refresh_drm_plugins, daemon=True).start()
     # the TV window shows the QR code next to the address (written before run/url: a new address makes the window
     # load the code again). Both are best effort: with the flash full the page must still start.
     png = report.qr_png(url + "/", scale=7)
@@ -6616,7 +5401,7 @@ def main():
         # manager update (rule 2): a new runtime invalidates ART caches, so apps moved to USB under
         # an older runtime move home first — ART would otherwise recompile onto the drive and write
         # 0-byte cache files. The runtime each move was built against is in the app's run/usb-rt-identity.
-        _ident = _rt_identity()
+        _ident = storage_files.runtime_identity(D)
         if _ident:
             for _a in installed():
                 _on, _ok, _drv = _a["usb"]

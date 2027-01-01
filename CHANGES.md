@@ -2,6 +2,178 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.288
+
+Upstream `sarahahzub/WebOS-ATL` main (0.2.269 with PRs #80, #82, #83, #85) merged onto the Sideb0t fork; the fork's fixes and features are kept.
+
+- **Apps launch again on the TVs the fork was built for.** The 0.2.286 `atlcbe` change (use the engine's own Ozone platform instead of forcing Wayland) and the 0.2.287 `/dev/zero` memfd fallback for the webOS jail (HD AlfaBox rc=255) stay in the runtime.
+- **Runtime updates from upstream 0.2.240–0.2.269:** hardware video on webOS 3, OpenGL on PowerVR, WebView cookies, FrameRate/quality changes, pause and play sync, MediaCodec buffer slack and flush wait, DisplayManager null for missing displays, AudioTrack timestamps, DRM provider cut-out.
+- **Fork features kept:** external-player bridge and start intent, peer player visibility, HD VideoBox/YouTube fixes, LG C3 identity, toast fallback, log sending (index, opt-in) and log history, assistant relay, own remote, dark/clock screen, one-tap self-update, backups, IPK installer, watchdog and autostart.
+- **Manager page:** fork's Ukrainian, remote, diagnostics and update cards plus upstream's DRM plugins card and Downloader codes.
+- **CI:** runtime and package builds are now separate workflows, and pull requests run the host tests and build a test package.
+- App launchers are regenerated once on update (marker 288) so existing apps get the merged launcher.
+
+## 0.2.269
+
+A version for testing.
+
+- **Videos that change their quality.** At each change the sound was cut off for a moment, and the picture stayed one to three seconds behind it. The TV's player now goes on with the new size, and picture and sound stay together. If a TV's player does not take the new size, the video goes on as before.
+- **Pause and play.** After a pause early in a video the picture could stay up to half a second behind the sound. It no longer does.
+- **Adaptive streams.** Some streams could fail when they changed to a higher quality, because the space for a picture was too small.
+- **Apps that closed at the start.** Apps with a styled drop-down list, and apps that wait for new photos, now reach their first screen.
+- **Everything from 0.2.268**, so web pages inside apps on webOS 3 are still missing. If you need those there, stay on 0.2.267.
+
+## 0.2.268
+
+A version for testing, mainly for TVs with webOS 3.4. Its new part has run only without a TV so far, so please report how it goes.
+
+- **webOS 3.4 with a PowerVR graphics chip: Flutter, Unity and other OpenGL apps.** They showed only about two pictures a second and seemed to hang at the start, because the processor had to copy every picture. The graphics chip now does this work.
+- **Everything from 0.2.266 and 0.2.267**, except web pages inside apps on webOS 3. If you need those there, stay on 0.2.267.
+
+## 0.2.262
+
+- **webOS 3.4 with a PowerVR graphics chip.** The picture was garbled, because the graphics driver refused the programs that draw it. It should now be right, still drawn by the graphics chip. If a driver refuses them on another TV, the app starts again without the graphics chip.
+- **webOS 3: Flutter, Unity and other OpenGL apps.** They closed with their first picture and should now stay open.
+- **webOS 3: hardware video.** Videos started five seconds late and the processor decoded them. They now use LG's own player, without a switch. If it does not work on a TV, the video goes on in software. webOS 3 is still not officially supported, so reports from such TVs help.
+- **webOS 3: removing apps.** A removed app stayed in the list with "remove failed", and later could not be installed again. Both are fixed.
+- **webOS 4: small videos on TVs below full HD.** A video that does not fill the screen should now be at its right place and size.
+- **Smoother apps that need less memory.** Apps made with Jetpack Compose draw faster. Moving shapes and texts no longer take more and more memory while an app runs.
+- **The screen stays on when an app asks for it.** The TV's screen saver no longer comes up over games and slide shows.
+- **Apps know the TV better.** They see its real volume, sound output, USB devices and network connection, and they notice when the network goes away and comes back. They also get exact answers about which videos the TV can play.
+- **Two new switches on an app's page.** One allows videos above full HD, the other the microphone. Both are off by default.
+
+## 0.2.261
+
+- **webOS 7 with a PowerVR graphics chip.** Apps closed with their first picture there. They should now stay open.
+- **webOS 3.** On some TVs only the start picture came and then everything closed. ATL WebOS and its apps should now start there, and secure connections work. With hardware video switched on, the sound now plays through the app's own output. webOS 3 is still not officially supported, so reports from such TVs help.
+- **webOS 4.5: apps made of web pages.** They found no usable web engine on that version and now open.
+- **Videos.** A video opened right after another one with a different kind of sound had no picture. It now plays. A video without sound starts at once and loses fewer frames in its first seconds.
+- **Smoother apps.** Apps made with Jetpack Compose drew their whole screen again for every frame. They now draw only what changed, in step with the screen.
+- **Remote control.** Text fields, switches, sliders and drop-down lists can be reached and used with the arrow keys and OK, and the focus stays in its place when the selected item goes away.
+- **Music players.** Fixed a crash when a song starts, a leak with every song, and prepared songs that played silently.
+- **Fewer apps that wait for ever or close by themselves.** An app whose ads cannot load goes on to the video, and small memory errors that Android forgives no longer end an app.
+- **Secure connections.** Fewer servers are refused, because their certificates are checked as on Android.
+- **Less memory and faster installs.** An app's icon no longer stays in memory while the app runs, and apps with large resource files are read much faster.
+
+## 0.2.260
+
+- **A smaller download, and more free storage.** The package is about 10 MB smaller, on the TV too. Apps you install from now on take less room as well, because their code is stored once instead of twice: about a fifth less over the apps we tried. For an app you already have, install its APK again.
+- **Faster installs.** An app's icon and start picture are made about ten times faster. In our tests that saved one to two seconds for most apps, and more for apps with a very large icon.
+- **Less work and memory for pictures.** Pictures are decoded at the size an app asks for, not larger. An app that only shows a still screen no longer keeps the processor busy for the frame around the selected item.
+- **Fewer apps that close by themselves.** An app that reads the TV's ID the old way, or that uses an animation without a name, no longer closes.
+- **webOS 3: sound.** Apps were silent on TVs with the old sound server. Hardware video is prepared there but off by default. webOS 3 is still not officially supported.
+
+## 0.2.259
+
+- **Much less work for the processor while some apps play.** Apps that load over the network with Google's Cronet library kept several threads busy for nothing: a wait with a time limit ended at once and started again, about 20,000 times a second. In a video app on our test TV, playing took between one and a half and two processor cores. It now takes less than half of one.
+
+## 0.2.258
+
+- **Some apps with ads no longer close shortly after their start.** ATL WebOS prepares an app's code when you install it. For some apps this went wrong: they closed as soon as they asked for the advertising ID. Apps you have installed are prepared again after the update.
+- **Newer apps that ask for the TV's chip start.** Android answers "unknown" when there is no value, ATL WebOS gave none, and some apps closed at once.
+- **webOS 3: apps are installed completely.** The installer there left out the files that start an app. webOS 3 is still not officially supported.
+
+## 0.2.257
+
+- **Animations come to their end.** An animation that was reversed or moved while it ran stood still and kept the processor busy, and so did the one for the focused card in Android TV apps, which 0.2.256 started. They now run and stop as on Android. The card itself is not zoomed yet: ATL WebOS cannot scale views.
+
+## 0.2.256
+
+- **Animation of the focused card, not finished.** Many Android TV apps animate the card you are on. That animation now starts, but it stands still and keeps the processor busy. In 0.2.257 it runs and stops.
+- **Fewer apps that close by themselves.** Some calls in menus, dialogs, scrolling lists and password fields closed the app, although Android does nothing special there.
+- **Secure connections in more apps.** Apps that ask Android for its list of trusted certificates got an empty one, and could refuse every connection. They now get the full list.
+- **Apps on a USB drive.** Moving an app to a FAT or exFAT drive works, the original is removed only when the copy is complete, and the app is found again when the drive comes back under another name.
+- **Installing.** Bundles with a `universal.apk` are accepted, an APK that holds other APKs is no longer taken for a bundle, and an apostrophe in an app's name no longer breaks Reinstall and Uninstall.
+- **Long sessions and the Home button.** Files of old GPU pictures stayed open while an app ran; they are closed now. An app you came back to is no longer closed at once by the next press of Home.
+
+## 0.2.255
+
+- **Settings can be saved on every TV.** On a TV with webOS 4.10, changing an app's setting failed with "Permission denied", because ATL WebOS may not write into the app's folder there. The setting is now kept in its own folder, and the app takes it over at its next start. The same goes for Extra logging and for another try with the GPU. If the page asks for it, tap Reinstall on the app once.
+- **Reports show more.** A report names the owner and the permissions of an app's folders, which such a problem needs.
+
+## 0.2.254
+
+- **Less memory in apps that draw their own pictures.** Pictures an app had already dropped stayed in memory, up to 256 of them. A music visualiser grew to 690 MB within a minute; it now stays below 450 MB.
+- **Fewer crashes in apps with native code.** Android hands out memory at addresses divisible by 16, ATL only by 8. An app that relies on it could close at the start.
+- **Sound in more apps.** Native audio engines that send float samples were refused and stayed silent.
+- **Pictures that apps draw themselves appear.** Visualisers, emulators and picture filters showed an empty picture.
+- **Apps made with Jetpack Compose show more of their content.** Pictures and texts embedded in them could be missing, and fading edges and loading placeholders left see-through bands.
+- **Text is complete.** The last letters of a text could be cut off, and words lost their own colours.
+- **Bold and italic text.** Headings in many apps were shown in normal weight.
+- **Complete dialogs.** A message that opens together with the app got a quarter of the screen, and its buttons could be missing.
+- **Dialogs stay visible.** The app behind a full-screen dialog could draw over it.
+
+## 0.2.253
+
+- **Hidden animations no longer slow an app down.** A loading animation that went on behind the finished page redrew the whole screen about 70 times a second and kept one CPU core busy.
+- **Pictures fill their cards.** In apps that reuse the memory of earlier pictures, some covers filled only a corner of their card or did not appear.
+- **Smoother lists and animations.** Only the parts of the screen that changed are drawn again. On one TV a list with small animations went from 18 to 33 frames a second, with less work for the CPU.
+- **Sound and pictures take less CPU time.** Sound decodes 4 to 25 times as fast, JPEG and WebP pictures twice as fast and PNG a third faster.
+- **A smaller package:** 94 MB to download and 205 MB installed, instead of 114 and 256 MB. Files that nothing on the TV reads are left out.
+
+## 0.2.252
+
+- **Video fills the screen when a player grows.** A player that draws the video itself and goes from a small view to full screen kept the small size inside. The picture was zoomed into a corner or, with the TV's decoder, black. Other apps that draw with OpenGL and change the size of their view are fixed too.
+
+## 0.2.251
+
+- **Apps start on TVs with little free memory.** On older webOS versions (seen on webOS 4), every app could close within a second of opening. Android reserves 512 MB for each app, and the older kernel refused that when less was free, although the app never needs all of it.
+- **Get report and Copy summary answer at once.** After a crash that filled the log with one repeated line, they took so long that nothing seemed to happen, and the cause was missing. Repeated lines are now counted instead of listed, the page says that it is working, and an error names its reason.
+- **The phone page gets a second try.** When it stops right after opening ATL WebOS, it is started once more before the TV shows an error.
+- **A message instead of a silent close.** An app that cannot write to its own folder now says so on the TV and asks for a restart.
+
+## 0.2.250
+
+- **Players with their own video engine use the TV's decoder.** They decoded on the CPU: full HD stuttered, and 4K played sound without a picture. The TV now shows the video, with the player's subtitles on top.
+- **No skipped pictures in native players.** Pictures that a player shows without giving a time were treated as not shown.
+- **Dolby Vision.** On TVs that support it, apps can play Dolby Vision video (profiles 5 and 8) as Dolby Vision. Video from UHD Blu-ray (profile 7) plays as HDR10, also on HDR TVs without Dolby Vision. Profiles 5 and 7 had no picture in most players.
+
+## 0.2.249
+
+- **Closing a video no longer freezes the app.** Players that bring their own video engine could lock up together with their screen when a video was closed.
+- **Closed videos and games give their memory back.** Each one drawn with OpenGL kept up to 60 MB until the app itself was closed. On TVs with little address space the app ended after some of them.
+- **No freeze without sound output.** When the TV gave ATL no sound device, a player that sends a lot of sound at once could hang.
+- **Players with their own video engine show the picture.** With hardware decoding on, some stayed black for half a minute and then closed. They now start at once and decode such a video themselves.
+
+## 0.2.248
+
+- **Video shows without the hardware decoder.** In some apps, video that the TV decodes in software, and OpenGL content, stayed black. It is now drawn.
+- **Apps use less memory.** ATL kept a second full copy of every native library an app loaded. Apps with large libraries now need up to half as much memory of their own after the start.
+- **No false error when ATL WebOS closes.** Opening an app or pressing Back within seconds of opening ATL WebOS no longer shows "could not open: the TV closed the window at once".
+- **Players that draw video themselves no longer crash.** Some closed at the first picture of a video that the TV did not decode in hardware.
+- **Install from a Downloader code.** The link field on the phone page also takes a Downloader code. It shows where the code leads and downloads only after you confirm. A link to a web page now says so instead of failing with "not an APK".
+- **Adding apps from the phone is more reliable.** Install no longer stays off after ATL WebOS prepared apps in the background, and phones that greyed out `.apk` files in the file picker can now choose them.
+- **One bad start no longer takes the GPU away from an app.** An app that closed early was moved to drawing on the CPU for good, even when the GPU was not the cause. Now only a graphics failure counts, the next start tries the GPU again, and only a second failure in a row turns it off. An update of ATL WebOS or of the TV gives the GPU another try, so apps that were moved to the CPU earlier can recover.
+- **Large apps fit on TVs with little address space.** Some TVs (seen on webOS 6) give an app only 2 GB of addresses, and ATL reserved half of them for Java. A large app could close when it opened its own video player.
+
+## 0.2.247
+
+- **The remote reaches lists that open over a screen.** In some apps, opening a list or details panel over a grid left the remote moving through the hidden grid behind it. The new list now takes the focus.
+
+## 0.2.246
+
+- **Hardware video on webOS 4.** On webOS 4.x TVs, apps' videos now play on the TV's own decoder through LG's video plane for that version.
+- **The picture updates when a video starts or stops.** In some apps the screen kept showing the old picture, or a black area, until something else on screen changed.
+
+## 0.2.245
+
+- **Apps no longer freeze while saving pictures.** An app that saved or compressed a picture on a background thread could lock up together with its screen. Pictures are now kept where both threads can read them, which also lowers the memory peak of image-heavy apps.
+- **Sounds play to the end and restart correctly.** An app's sound position could stop short of the end, so apps waiting for a sound to finish never saw it finish, and a restarted sound kept its old position. Very short sounds (under 100 ms), which could stay silent, now play.
+
+## 0.2.244
+
+- **Installing uses much less memory.** The manager writes an app's package to storage as it builds it, instead of building it in memory first. On a 1.2 GB TV, installing a large app now peaks at about 36–76 MB instead of up to 200 MB.
+- **Installs report what really happened.** A reinstall that failed is no longer shown as installed, an upload that was cut off is refused before it is installed, and the manager no longer leaves temporary files behind after a failed or busy upload.
+- **More split bundles install.** Bundles made with bundletool (`.apks` with `splits/base-master.apk`) now use the right base package, and bundles without native code no longer count as 64-bit only.
+- **A move to USB that fails halfway is undone,** so the app stays complete on internal storage.
+- **Android TV apps start full screen.** They open at 1920×1080 from the first frame, so their first dialogs are no longer laid out for a smaller window. Reinstall an app to get this.
+- **More H.264 video plays in hardware,** and apps that decode video into memory instead of onto the screen now get their frames.
+- **Sound and video keep playing when memory runs low.** Before, a failed allocation could throw away all the audio waiting to be played.
+- **More apps with native libraries start.** Libraries with a read-only part after their data part no longer crash when they load.
+- **The Screen on GPU light is right on more Mali TVs.** On TVs whose GPU driver has only its default display, the light showed red although apps drew on the GPU.
+- An app that opens a web page with extra headers no longer closes on a TV without a web engine.
+- On rooted TVs, the manager keeps the compiled code of apps that an optional USB store has moved, so they don't compile again at every start.
+
 ## 0.2.239
 
 - **Android apps can see your USB drive.** Apps that offer to save downloads or open media on removable storage now list each USB drive the TV has mounted, next to internal storage. A read-only drive shows as read-only, and a drive plugged in later appears the next time the app looks. ATL mounts nothing and changes no permissions: an app sees only what webOS already lets it read.

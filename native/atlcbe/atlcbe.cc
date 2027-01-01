@@ -64,9 +64,11 @@ namespace {
 #define STR "NSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEE"
 struct Engine {
   void (*wvb_ctor)(void*, bool, int, int);  // Chrome 79+: WebViewBase(bool alt_storage_path, int w, int h)
-  void (*wvb_ctor_old)(void*, int, int);    // Chrome 53/68: WebViewBase(int w, int h)
+  void (*wvb_ctor_old)(void*, int, int);    // Chrome 68: WebViewBase(int w, int h)
+  void (*wvb_ctor_default)(void*);          // webOS 4.5 / Chrome 53: WebViewBase()
   void (*wvb_init)(void*, const S&, const S&, const S&, const S&, const S&, bool);
   void (*wvb_init_mode)(void*, const S&, const S&, const S&, const S&, const S&, int, int, bool, int, bool);  // 68
+  void (*wvb_init_4x)(void*, const S&, const S&, const S&, const S&, const S&, int, int, bool, bool);  // webOS 4.5 / Chrome 53
   void (*load_url)(void*, const S&);
   void (*run_js)(void*, const S&);
   void (*viewport)(void*, int, int);
@@ -75,12 +77,16 @@ struct Engine {
   void (*bg)(void*, int, int, int, int);
   void (*spatial)(void*, bool);
   void (*local_res)(void*, bool);
+  void (*multi_windows)(void*, bool);
   void* (*web_contents)(void*);
   bool (*can_go_back)(const void*);
   void (*go_back)(void*);
   void (*reload)(void*);
   void (*set_ua)(void*, const S&, bool);
   void (*set_ua_old)(void*, const S&);
+  void* (*profile)();              // WebViewProfile::GetDefaultProfile(), the one a WebViewBase uses
+  void (*profile_flush)(void*);    // its cookies to user-data/Cookies now, not within 30 s
+  void (*profile_remove)(void*, int);
   void (*ml_created)(void*, const S&, const S&, unsigned);
   void (*ml_will_destroy)(void*, const S&);
   void** wvb_vtable;
@@ -120,8 +126,10 @@ struct Sym {
 const Sym kSyms[] = {
     ONE(wvb_ctor, "_ZN5webos11WebViewBaseC2Ebii", 2),
     ONE(wvb_ctor_old, "_ZN5webos11WebViewBaseC2Eii", 2),
+    ONE(wvb_ctor_default, "_ZN5webos11WebViewBaseC2Ev", 2),
     ONE(wvb_init, "_ZN5webos11WebViewBase10InitializeERK" STR "S8_S8_S8_S8_b", 3),
     ONE(wvb_init_mode, "_ZN5webos11WebViewBase10InitializeERK" STR "S8_S8_S8_S8_iibNS0_11WebViewModeEb", 3),
+    ONE(wvb_init_4x, "_ZN5webos11WebViewBase10InitializeERK" STR "S8_S8_S8_S8_iibb", 3),
     F(load_url, "_ZN5webos11WebViewBase7LoadUrlERK" STR),
     F(run_js, "_ZN5webos11WebViewBase13RunJavaScriptERK" STR),
     F(viewport, "_ZN5webos11WebViewBase15SetViewportSizeEii"),
@@ -130,12 +138,16 @@ const Sym kSyms[] = {
     OPT(bg, "_ZN5webos11WebViewBase18SetBackgroundColorEiiii"),
     OPT(spatial, "_ZN5webos11WebViewBase27SetSpatialNavigationEnabledEb"),
     OPT(local_res, "_ZN5webos11WebViewBase25SetAllowLocalResourceLoadEb"),
+    OPT(multi_windows, "_ZN5webos11WebViewBase26SetSupportsMultipleWindowsEb"),
     F(web_contents, "_ZN5webos11WebViewBase14GetWebContentsEv"),
     OPT(can_go_back, "_ZNK5webos11WebViewBase9CanGoBackEv"),
     OPT(go_back, "_ZN5webos11WebViewBase6GoBackEv"),
     OPT(reload, "_ZN5webos11WebViewBase6ReloadEv"),
     OPT(set_ua, "_ZN5webos11WebViewBase12SetUserAgentERK" STR "b"),
     OPT(set_ua_old, "_ZN5webos11WebViewBase12SetUserAgentERK" STR),
+    OPT(profile, "_ZN5webos14WebViewProfile17GetDefaultProfileEv"),
+    OPT(profile_flush, "_ZN5webos14WebViewProfile16FlushCookieStoreEv"),
+    OPT(profile_remove, "_ZN5webos14WebViewProfile18RemoveBrowsingDataEi"),
     OPT(ml_created, "_ZN5webos11WebViewBase19OnCreatedMediaLayerERK" STR "S8_j"),
     OPT(ml_will_destroy, "_ZN5webos11WebViewBase21WillDestroyMediaLayerERK" STR),
     F(wvb_vtable, "_ZTVN5webos11WebViewBaseE"),
@@ -791,11 +803,16 @@ void layout_check() {
   stat(di.dli_fname ? di.dli_fname : "/usr/lib/libcbe.so", &st);
   int wvb = vt_words(E.wvb_vtable), waw = vt_words(E.waw_vtable);
   int del = vt_words(dlsym(RTLD_DEFAULT, "_ZTVN5webos17WebOSMainDelegateE"));
+  const char* ctor = E.wvb_ctor ? "(bool,int,int)"
+                     : E.wvb_ctor_old ? "(int,int)"
+                     : E.wvb_ctor_default ? "()" : "none";
+  const char* init = E.wvb_init ? "6 args"
+                     : E.wvb_init_mode ? "11 args (WebViewMode)"
+                     : E.wvb_init_4x ? "9 args (iibb)" : "none";
   logf("engine %s (%lld bytes, mtime %lld, at %p): vtable words WebViewBase %d (layout %d), WebAppWindowBase %d "
        "(layout %d), WebOSMainDelegate %d; constructor %s, Initialize %s, WebOSMain %s",
        di.dli_fname ? di.dli_fname : "?", (long long)st.st_size, (long long)st.st_mtime, di.dli_fbase, wvb,
-       g_layout->vt_words, waw, g_layout->win_words, del, E.wvb_ctor ? "(bool,int,int)" : "(int,int)",
-       E.wvb_init ? "6 args" : "11 args (WebViewMode)", E.wom_ctor ? "C++" : "C");
+       g_layout->vt_words, waw, g_layout->win_words, del, ctor, init, E.wom_ctor ? "C++" : "C");
   if ((wvb > 0 && wvb != g_layout->vt_words) || (waw > 0 && waw != g_layout->win_words))
     logf("WARNING: this engine's vtables differ from layout %s: this webOS version needs its own layout",
          g_layout->name);
@@ -830,8 +847,10 @@ void* new_view() {
   step("view: WebViewBase constructor");
   if (E.wvb_ctor)
     E.wvb_ctor(p, false, 1920, 1080);
-  else
+  else if (E.wvb_ctor_old)
     E.wvb_ctor_old(p, 1920, 1080);
+  else
+    E.wvb_ctor_default(p);
   step("view: our handlers into its vtable");
   memcpy(g_vt, E.wvb_vtable, g_layout->vt_words * sizeof(void*));
   for (const Slot* s = g_layout->slots; s->index >= 0; ++s)
@@ -1079,6 +1098,16 @@ int run_cmd(void* p) {
       E.set_ua(g_view, S(arg), false);
     else if (E.set_ua_old)
       E.set_ua_old(g_view, S(arg));
+  } else if (!strcmp(line, "cookies")) {
+    // cookies flush|clear: for ATL's CookieManager, which reads them from the engine's file. No cookie goes through
+    // this port: any program on the TV can connect to it.
+    void* p = E.profile ? E.profile() : nullptr;
+    if (p && !strcmp(arg, "clear") && E.profile_remove)
+      E.profile_remove(p, 1 << 2);  // REMOVE_COOKIES, in every engine version
+    if (p && E.profile_flush)
+      E.profile_flush(p);
+    else
+      logf("cookies: this engine has no call to store them");
   } else if (!strcmp(line, "quit")) {
     logf("quit");
     _exit(0);
@@ -1201,6 +1230,10 @@ void* bridge_thread(void* arg) {
       if ((hdr_end && len >= want) || (len >= cap - 1 && cap >= (16u << 20)))
         break;
     }
+    if (!hdr_end || len < want) {  // closed without a whole request (a browser's spare connection has none): no call
+      close(c);
+      continue;
+    }
     S answer;
     if (strncmp(req, "OPTIONS", 7) != 0) {
       char name[256] = "?";
@@ -1275,12 +1308,16 @@ int create_view(void*) {
   step("view: Initialize");
   if (E.wvb_init)
     E.wvb_init(g_view, S(O.appid), S(O.app_path), S("default"), S(""), S(""), false);
-  else
+  else if (E.wvb_init_mode)
     E.wvb_init_mode(g_view, S(O.appid), S(O.app_path), S("default"), S(""), S(""), 1920, 1080, false, 0, false);
+  else
+    E.wvb_init_4x(g_view, S(O.appid), S(O.app_path), S("default"), S(""), S(""), 1920, 1080, false, false);
   step("view: SetViewportSize");
   E.viewport(g_view, 1920, 1080);
   step("view: SetBackgroundColor, SetAllowLocalResourceLoad, SetSpatialNavigationEnabled");
   if (E.bg) E.bg(g_view, 255, 255, 255, 0xFF);
+  if (E.multi_windows)  // window.open and target=_blank load in this page, as in Android's WebView; a second view crashed
+    E.multi_windows(g_view, false);
   if (E.local_res) E.local_res(g_view, true);
   if (E.spatial) E.spatial(g_view, true);
   logf("view ready (%s), bridge port %d", g_layout->name, O.bridge_port);
@@ -1459,7 +1496,11 @@ extern "C" __attribute__((visibility("default"))) int atlcbe_main(int argc, char
                       "--disable-oop-rasterization", "--num-raster-threads=1", "--force-gpu-mem-available-mb=250",
                       "--ignore-gpu-blacklist", "--enable-threaded-compositing", "--enable-neva-ime",
                       "--autoplay-policy=no-user-gesture-required", "--force-low-end-device-mode",
-                      "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV"};
+                      "--enable-features=NetworkServiceInProcess2", "--user-agent-suffix=SmartTV",
+                      // no passkeys and no Bluetooth, as in Android's WebView: LG's engine offers both to pages, but
+                      // credentials.get({publicKey}) and bluetooth.getAvailability() are never answered, and Google's
+                      // sign-in page waits for the answer
+                      "--disable-blink-features=WebAuth,WebBluetooth"};
   for (const char* s : sw)
     args[na++] = s;
   static char a_oz[128];

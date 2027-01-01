@@ -1,0 +1,6 @@
+<!doctype html><html><head><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1">
+<title>ATL WebOS</title><link rel=icon href=/logo.png><style>%s
+.pin{max-width:380px;margin:12vh auto;text-align:center}.pin img{width:96px;border-radius:22px}
+.pin input{font-size:52px;letter-spacing:16px;text-align:center;width:min(88vw,360px);min-height:96px;padding:20px;border-radius:20px;border:3px solid var(--acc);background:var(--card2);color:var(--fg);margin:18px 0;outline:none}.pin input:focus{box-shadow:0 0 0 5px #fff}.pin button{font-size:24px;padding:18px 34px;border-radius:16px;min-height:72px}
+</style></head><body><div class=pin><img src=/logo.png alt=""><h1>ATL WebOS</h1><p style="color:var(--mut)">Enter the PIN shown on the TV</p><p style="color:var(--mut);font-size:14px">The connection is not encrypted. The PIN and the login end when ATL WebOS closes on the TV.</p>
+<form method=post action=/pin><input id=pin name=pin type=text inputmode=numeric pattern="[0-9]*" enterkeyhint=go maxlength=4 autocomplete=one-time-code autofocus aria-label=PIN><br><button>Continue</button></form><script>const p=document.getElementById("pin");p.focus();p.click();document.addEventListener("click",()=>p.focus(),{once:true})</script>%s</div></body></html>

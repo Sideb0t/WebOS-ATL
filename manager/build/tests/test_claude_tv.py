@@ -9,7 +9,8 @@ def check(n, c):
     print(("ok  " if c else "FAIL"), n)
     if not c: fails.append(n)
 
-src = open(os.path.join(ROOT, "manager/build/manager/nrmgr.py"), encoding="utf-8").read()
+src = "".join(open(os.path.join(ROOT, "manager/build/manager", f), encoding="utf-8").read()
+              for f in ("nrmgr.py", "assets/launcher.sh", "assets/index.html", "assets/manager.js", "assets/manager.css", "assets/login.html"))
 nrui = open(os.path.join(ROOT, "manager/build/manager/nrui.c"), encoding="utf-8").read()
 for tok in ("Підключити помічника — натисни OK", "claude-connect.req", "button.claude",
             "claudepin", "on_claude", "refresh_claude", "PIN помічника: %s"):

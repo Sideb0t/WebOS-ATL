@@ -33,13 +33,22 @@ ordinary code changes in this repository.
    git -C ~/atl-tree format-patch -1 -o runtime-build/patchset/atl/
    ```
 
-   Patches apply in sorted file-name order, so rename the file to sort after the last one, e.g.
-   `zzz93537-<short-topic>.patch` (look at `ls runtime-build/patchset/atl | tail`). Keep the `From:`, `Subject:` and
-   message git wrote.
-4. Check that the whole set still applies: `sh runtime-build/patch-tree.sh atl /tmp/check` must finish.
+   Choose a four-digit number after the last patch, for example `1200-view-navigation.patch`.
+   Keep the original author, subject and explanation. The build applies filenames in byte order.
+   The [runtime patch guide](runtime-build/patchset/atl/README.md) lists the areas covered by each range.
+4. Run `sh runtime-build/patch-tree.sh atl /tmp/check` in a fresh destination. Inspect the resulting
+   working tree and run the relevant tests. For a patch reorganization, compare its source tree ID
+   with the one printed by the previous checkout. They must match if no source files changed.
 
 For quick Java-only experiments you can also build `api-impl.jar` locally, but a change is only tested once it runs
 in a runtime image on a TV.
+
+## Local checks
+
+Run `bash .github/scripts/test-host.sh` from the repository root on Linux with Python 3, Node.js,
+Git and GCC installed. This is the same host suite used by the IPK workflow. It exercises audio queue
+recovery, the manager, launchers and wrapper packaging. The GPU test uses a simulated loader.
+Check rendering and playback on hardware before claiming device compatibility.
 
 ## Building
 
@@ -68,6 +77,16 @@ in a runtime image on a TV.
 - xdgshim changes: `manager/xdgshim/lint.sh`, and update the pinned sha256 in `manager/build/build.sh` once tested.
 
 ## Pull requests
+
+Every commit of a pull request is checked as it would be after the merge into main:
+
+- **Checks**: changed scripts and JSON files can be read, every patch applies, `test-host.sh` passes. Run the same
+  with `bash .github/scripts/check-changes.sh <main>` after merging main. Files you did not change are not checked,
+  and there is no style check.
+- **Runtime** and **Test package**: both are built when the change can touch them. The run's summary page has the IPK
+  as `atl-webos-0.1.<number>`. Its version is older than every release, so the next update replaces it.
+
+The first run of a new contributor waits for a maintainer's approval. A green run does not replace a test on a TV.
 
 Fill in the template: what changed and why, the apps and TV (model, webOS version) you tested on, the reports, and
 whether the xdgshim pin or the patch order changed. Bugs and app reports go to Issues (templates there).

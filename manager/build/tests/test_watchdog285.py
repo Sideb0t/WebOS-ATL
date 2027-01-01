@@ -20,7 +20,7 @@ from pathlib import Path
 base = os.path.join(os.path.dirname(__file__), "..", "manager")
 svc = open(os.path.join(base, "service", "service.js")).read()
 clean = open(os.path.join(base, "clean", "service.js")).read()
-nrmgr = open(os.path.join(base, "nrmgr.py")).read()
+nrmgr = open(os.path.join(base, "nrmgr.py")).read() + open(os.path.join(base, "assets", "launcher.sh")).read()
 fails = []
 def check(name, cond):
     print(("ok  " if cond else "FAIL"), name)
@@ -77,7 +77,7 @@ check("clean wdHeartbeatFresh future = alive", "age < 0 || age < 90" in clean)
 sys.path.insert(0, base)
 import nrmgr as mod
 check("marker constant matches RUN_SH",
-      mod.LAUNCHER_MARKER.decode() in mod.RUN_SH and b"285" in mod.LAUNCHER_MARKER)
+      mod.LAUNCHER_MARKER.decode() in mod.RUN_SH and b"288" in mod.LAUNCHER_MARKER)
 with tempfile.TemporaryDirectory() as td:
     mod.APPS = mod.RUN = mod.WORK = td
     app = mod.PREFIX + "test285"

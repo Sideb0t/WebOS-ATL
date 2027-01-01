@@ -5,7 +5,7 @@ import os, sys
 base = os.path.join(os.path.dirname(__file__), "..", "manager")
 svc = open(os.path.join(base, "service", "service.js")).read()
 clean = open(os.path.join(base, "clean", "service.js")).read()
-nrmgr = open(os.path.join(base, "nrmgr.py")).read()
+nrmgr = open(os.path.join(base, "nrmgr.py")).read() + open(os.path.join(base, "assets", "launcher.sh")).read()
 fails = []
 def check(name, cond):
     print(("ok  " if cond else "FAIL"), name)

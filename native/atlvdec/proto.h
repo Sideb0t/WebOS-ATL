@@ -35,7 +35,8 @@ enum {
 	AVD_APLAY = 11,  /* AudioTrack.play() */
 	AVD_APAUSE = 12, /* AudioTrack.pause() */
 	AVD_AFLUSH = 13, /* AudioTrack.flush(): queued audio dropped, the position starts again at 0 in generation + 1 */
-	AVD_RESULT = 16, /* helper->ATL: struct avd_result */
+	AVD_RESULT = 16, /* helper->ATL: struct avd_result. Without a question before it: the TV's player failed after the OPEN,
+	                  * the helper hangs up and ATL decodes the rest in software */
 	AVD_EVENT = 17,  /* helper->ATL: int32 kind (async, informational) */
 };
 
@@ -59,13 +60,25 @@ struct avd_open {
 	uint8_t primaries;   /* 1 BT.709, 9 BT.2020 */
 	uint8_t matrix;      /* 1 BT.709, 9 BT.2020 non-constant */
 	uint8_t full_range;  /* 1 full, 0 limited / unknown */
-	uint8_t has_mastering, has_light_level, pad[2];
+	uint8_t has_mastering, has_light_level;
+	uint8_t dolby_profile; /* HEVC with Dolby Vision that the TV is to show: its profile (5, 8); 0 = none */
+	uint8_t pad;
 	uint16_t primaries_xy[3][2]; /* R, G, B chromaticity in 0.00002 units */
 	uint16_t white_xy[2];
 	uint32_t max_luminance;      /* cd/m2 */
 	uint32_t min_luminance;      /* 0.0001 cd/m2 */
 	uint16_t max_cll, max_fall;  /* cd/m2 */
+	/* protocol 3 (optional, ignored by protocol-2 helpers): DRM descriptor for this stream.
+	 * drm_flags 0 = clear; AVD_DRM_SECURE_PIPELINE = samples carry SVP metadata for the secure
+	 * decoder path configured with drm_type + svp_version (e.g. WIDEVINE_MODULAR, 30). */
+	uint32_t drm_flags;
+	char drm_type[48];
+	uint32_t svp_version;
+	uint32_t drm_reserved;
 };
+
+/* avd_open.drm_flags */
+enum { AVD_DRM_SECURE_PIPELINE = 1u };
 
 #define AVD_OPEN_V1_LEN 12u
 
@@ -80,7 +93,8 @@ struct avd_result {
 
 /* Mode B: the app's media audio goes into the video's Starfish pipeline (esData 2) and the AudioTrack's position is read
  * from that pipeline's clock, so picture and sound come from one clock as on Android. The helper loads the pipeline
- * when the audio track arrives (or after ATLVDEC_SF_PAIR_MS without one: video only, Mode A). One AudioTrack at a time
+ * when the audio track arrives (without one: video only, Mode A, once the app shows frames in a row or after
+ * ATLVDEC_SF_PAIR_MS). One AudioTrack at a time
  * connects to <socket>.a; others stay on ALSA. The clock is in <socket>.clock, written by the helper and mapped
  * read-only by ATL: a seqlock (seq odd while written; read until seq is even and the same before and after). */
 struct avd_aopen {
@@ -102,7 +116,7 @@ struct avd_aclock {
 #define AVD_MAX_PAYLOAD (16u << 20)
 
 _Static_assert(sizeof(struct avd_hdr) == 16, "avd_hdr layout");
-_Static_assert(sizeof(struct avd_open) == 56, "avd_open layout");
+_Static_assert(sizeof(struct avd_open) == 116, "avd_open layout");
 _Static_assert(sizeof(struct avd_result) == 64, "avd_result layout");
 _Static_assert(sizeof(struct avd_aopen) == 16, "avd_aopen layout");
 _Static_assert(sizeof(struct avd_aclock) == 32, "avd_aclock layout");

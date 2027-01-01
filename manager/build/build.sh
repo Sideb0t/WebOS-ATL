@@ -2,7 +2,7 @@
 # build.sh RUNTIME32_SQFS VERSION OUT: the no-root ATL WebOS manager (io.github.sarahahzub.webosatl) from source.
 #   RUNTIME32_SQFS  a runtime32 CI image (runtime-build/, e.g. atl32-compat22-<run>.sqfs)
 #   OUT             output folder: io.github.sarahahzub.webosatl_<VERSION>_arm.ipk
-# Sources: this folder (manager/, run, bootimage.sh, dex2oat-nr, patchapprun.py, mkipk.py, tools/), ../xdgshim
+# Sources: this folder (manager/, run, bootimage.sh, dex2oat-nr, AppRun.in, mkipk.py, tools/), ../xdgshim
 # (XDGSHIM=<dir> picks another xdgshim source) and ../../native (TV helpers). Needs an aarch64 host with docker, squashfs-tools and the
 # Debian trixie armel build container (ATL32_CONTAINER, default atl32-build; image: runtime-build/build/32/Dockerfile).
 # One build: the runtime without WebKitGTK, Mesa and GStreamer. Android WebViews run on the TV's own web engine
@@ -73,6 +73,16 @@ chmod 644 "$RT/atl/sys/lib/libavcodec.so.61" "$RT/atl/sys/lib/libavutil.so.59" "
 for l in libavcodec.so.61 libavutil.so.59 libswscale.so.8 libswresample.so.5 libavformat.so.61; do
   arm-linux-gnueabi-readelf -d "$RT/atl/sys/lib/$l" | grep -q "(SONAME).*\\[$l\\]" || { echo "ffmpeg $l SONAME mismatch" >&2; exit 1; }
 done
+# apps' JPEG, WebP and PNG decoding with NEON (runtime-build/build/32/bmpfix/) in place of the image's
+ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/bmpfix/bmpfix.sh" build "$W/bmpfix"
+cp "$W/bmpfix/libatlbmpfix.so" "$RT/atl/lib/java/dex/android_translation_layer/natives/libatlbmpfix.so"
+# GTK's and the manager's SVG pictures (runtime-build/build/32/svgloader/) without librsvg and libxml2
+ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/svgloader/svgloader.sh" build "$W/svgloader"
+cp "$W/svgloader/libpixbufloader_svg.so" "$RT/atl/sys/lib/gdk-pixbuf-2.0/2.10.0/loaders/libpixbufloader_svg.so"
+rm -f "$RT/atl/sys/lib/librsvg-2.so.2" "$RT/atl/sys/lib/libxml2.so.2"
+# GTK's matrices with the ARMv7 floating point unit (runtime-build/build/32/graphene/) in place of Debian's
+ATL32_CONTAINER=$C bash "$TOP/runtime-build/build/32/graphene/graphene.sh" build "$W/graphene"
+cp "$W/graphene/libgraphene-1.0.so.0" "$RT/atl/sys/lib/libgraphene-1.0.so.0"
 ( cd "$RT/atl/sys/lib"
   # libraries only Debian's FFmpeg used
   for l in libOpenCL.so.1 libSvtAv1Enc.so.2 libaom.so.3 libbrotlienc.so.1 libcodec2.so.1.2 libgomp.so.1 libgsm.so.1 libjxl.so.0.11 libjxl_cms.so.0.11 libjxl_threads.so.0.11 liblcms2.so.2 libopenjp2.so.7 librav1e.so.0.7 libshine.so.3 libsnappy.so.1 libsoxr.so.0 libspeex.so.1 libtheoradec.so.1 libtheoraenc.so.1 libtwolame.so.0 libva-drm.so.2 libva-x11.so.2 libva.so.2 libvdpau.so.1 libvpx.so.9 libwebpmux.so.3 libx264.so.164 libx265.so.215 libxvidcore.so.4 libzvbi.so.0; do rm -f "$l" "$l".*; done
@@ -85,32 +95,58 @@ done
   # The a52 ALSA plugin is an AC3 encoder, useless without FFmpeg's encoders.
   rm -f libsoup-3.0.so.0 alsa-lib/libasound_module_pcm_a52.so
 )
+# Libraries of WebKitGTK and Debian's FFmpeg that nothing loads without them, and JACK: its ALSA plugin has no server
+# to talk to on a TV.
+( cd "$RT/atl/sys/lib"
+  rm -f libmanette-0.2.so.0 libevdev.so.2 libxslt.so.1 libseccomp.so.2 libunibreak.so.6 libxcb-glx.so.0
+  rm -f alsa-lib/libasound_module_pcm_jack.so ../share/alsa/alsa.conf.d/50-jack.conf libjack.so.0 libdb-5.3.so
+)
+# Tools of the Java build
+rm -f "$RT/atl/framework/dx.jar" "$RT/atl/lib/java/dx.jar" "$RT/atl/lib/java/core-junit_classes.jar" "$RT/atl/lib/java/junit-runner_classes.jar"
+rmdir "$RT/atl/framework"
 # The per-type MIME XML files only hold descriptions; lookups use mime.cache and the files
 # at the top of share/mime/.
 rm -f "$RT/atl/sys/share/mime/"*/*.xml
 # X11 compose tables. Keep xkb: GTK crashes at startup without it.
 rm -rf "$RT/atl/sys/share/X11/locale"
+# What only keyboard settings programs read: drawings of keyboards, and the lists of layouts with their names
+rm -rf "$RT/atl/sys/share/X11/xkb/geometry"
+rm -f "$RT/atl/sys/share/X11/xkb/rules/"*.xml "$RT/atl/sys/share/X11/xkb/rules/"*.lst
 # needed.py treats a dangling symlink as present, which would hide a missing library
 find "$RT/atl/sys/lib" -xtype l -delete
 M=$(python3 "$Z/needed.py" "$RT/atl" | grep -v -e "^libjavascriptcore" -e "^libwebkitgtk" || true)
 [ -z "$M" ] || { echo "missing NEEDED libraries:"; echo "$M"; exit 1; }
-python3 - "$RT" <<'EOF'
-import os, sys
-for d, _, fs in os.walk(sys.argv[1]):
-    for f in fs:
-        p = os.path.join(d, f)
-        if os.path.islink(p) or p.endswith("boot.oat"):
-            continue
-        b = open(p, "rb").read()
-        if b"/tmp/atl32" in b:
-            open(p, "wb").write(b.replace(b"/tmp/atl32", b"/tmp/atlnr"))
-EOF
+python3 "$Z/prepare_runtime.py" "$RT"
+sh -n "$RT/AppRun"
+python3 "$Z/slim.py" align "$RT/atl/lib/java/dex/android_translation_layer/framework-res.apk"
+python3 "$Z/slim.py" store "$RT/atl/lib/java/dex/art/"*-hostdex.jar "$RT/atl/lib/java/dex/android_translation_layer/api-impl.jar"
+# ICU data without what no code of the runtime reads (slim.py). The library holds nothing but the data.
+ICU=$(cd "$RT/atl/sys/lib" && ls libicudata.so.*)
+python3 "$Z/slim.py" icu "$RT/atl/sys/lib/$ICU" "$W/icudt.dat"
+docker exec "$C" sh -c 'rm -rf /tmp/nrb-icu; mkdir /tmp/nrb-icu'
+docker cp "$W/icudt.dat" "$C":/tmp/nrb-icu/icudt.dat
+docker exec -e LIB="$ICU" -e SYM="icudt${ICU##*.}_dat" "$C" sh -ec '
+  cd /tmp/nrb-icu
+  printf ".section .rodata\n.balign 16\n.globl %s\n.type %s, %%object\n%s:\n.incbin \"icudt.dat\"\n.size %s, .-%s\n.section .note.GNU-stack,\"\",%%progbits\n" "$SYM" "$SYM" "$SYM" "$SYM" "$SYM" > icu.s
+  gcc -shared -nostdlib -Wl,-soname,"$LIB" -Wl,-z,max-page-size=4096 -o "$LIB" icu.s
+'
+docker cp "$C":/tmp/nrb-icu/"$ICU" "$W/$ICU"
+docker exec "$C" rm -rf /tmp/nrb-icu
+arm-linux-gnueabi-readelf -d "$W/$ICU" | grep -q "(SONAME).*\\[$ICU\\]" || { echo "$ICU: SONAME mismatch" >&2; exit 1; }
+arm-linux-gnueabi-readelf -sW "$W/$ICU" > "$W/syms-icu.txt"
+grep -q " icudt${ICU##*.}_dat$" "$W/syms-icu.txt" || { echo "$ICU: no data symbol" >&2; exit 1; }
+install -m 644 "$W/$ICU" "$RT/atl/sys/lib/$ICU"
+# The symbol tables of ART and wolfSSL. Exported names stay for crash reports, and the runtime image (rt/IMAGE) has
+# the complete libraries.
+( cd "$RT/atl"
+  for f in bin/.elf/dex2oat lib/art/libart.so lib/art/libart-compiler.so lib/art/libart-dexlayout.so lib/libvixl.so.* lib/libwolfssl.so.*; do
+    [ -L "$f" ] || arm-linux-gnueabi-strip --strip-unneeded "$f"
+  done
+)
 mkdir -p /tmp/atlnr; ln -sfn "$RT/atl" /tmp/atlnr/atl
 NR_RT=$RT NR_BI=$W/bi sh "$Z/bootimage.sh"
 cp "$W"/bi/boot*.art "$W"/bi/boot*.oat "$W"/bi/boot*.vdex "$RT/atl/lib/java/dex/art/oat/arm/"
 cp "$Z/dex2oat-nr" "$RT/atl/bin/dex2oat-nr"; chmod 755 "$RT/atl/bin/dex2oat-nr"
-NR_APPRUN=$RT/AppRun python3 "$Z/patchapprun.py"
-sh -n "$RT/AppRun"
 cp "$Z/manager/app-env.conf" "$RT/app-env.conf"; chmod 644 "$RT/app-env.conf"   # per-app switches AppRun applies
 echo "== native helpers"
 mkdir -p "$B"
@@ -119,9 +155,10 @@ sh "$NAT/build.sh" "$B" > "$W/native.log" 2>&1       # atlvdec, atlfix32.so
 sh "$NAT/atlcbe/build.sh" "$B" > "$W/atlcbe.log" 2>&1 || { tail -20 "$W/atlcbe.log"; exit 1; }
 docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out
 docker cp "$NAT" "$C":/tmp/nrb-src
-docker exec -e SRC=/tmp/nrb-src "$C" sh /tmp/nrb-src/build32.sh /tmp/nrb-out >/dev/null   # atlimg, atlglprobe
+docker exec -e SRC=/tmp/nrb-src "$C" sh /tmp/nrb-src/build32.sh /tmp/nrb-out >/dev/null   # atlimg, libatlicon.so, atlglprobe
 docker cp "$C":/tmp/nrb-out/atlimg "$B/atlimg"
-# the GL driver check AppRun runs before each app (patchapprun.py): in the runtime, next to the programs it checks for
+docker cp "$C":/tmp/nrb-out/libatlicon.so "$B/libatlicon.so"
+# the GL driver check AppRun runs before each app (AppRun.in): in the runtime, next to the programs it checks for
 docker cp "$C":/tmp/nrb-out/atlglprobe "$RT/atl/bin/atlglprobe"; chmod 755 "$RT/atl/bin/atlglprobe"
 # The runtime ships libc.so.6 but not libpthread, librt or libdl, so on webOS 4 (glibc 2.24) the TV's
 # copies got loaded and failed against our newer libc (__libc_vfork and other GLIBC_PRIVATE symbols).
@@ -147,7 +184,7 @@ docker exec "$C" sh -c 'cd /tmp/nrb-x && mkdir -p /tmp/nrb-out && arm-linux-gnue
 docker cp "$C":/tmp/nrb-out/xdgshim "$B/xdgshim"
 # Fail if xdgshim doesn't match the tested binary: a source or toolchain change must not ship unnoticed.
 XSHA=$(sha256sum "$B/xdgshim" | cut -d' ' -f1)
-[ "$XSHA" = "c9c8daca74a709d64db05017b811322918f575543dd46b1f349a6491c4580002" ] || { echo "xdgshim sha mismatch: $XSHA (expected c9c8daca…: focus and cursor routing, keyboard requests)"; exit 1; }
+[ "$XSHA" = "223d2649cf6c98cbea73bfee8511983ba92da955a3fa3f4394d7632deec20695" ] || { echo "xdgshim sha mismatch: $XSHA (expected 223d2649…: buffer descriptors, shown again after Home)"; exit 1; }
 # Exercise the same event routing on armel, including keyboard requests before and after focus.
 docker cp "$Z/tests/remote.c" "$C":/tmp/nrb-out/remote.c
 docker exec "$C" sh -ec '
@@ -170,15 +207,20 @@ docker exec "$C" sh /tmp/mkpy3.sh >/dev/null
 # Pack the stdlib into a .pyc zip (pyz.py). It has to run with the same python3.13 that mkpy3.sh
 # packages, so the bytecode magic matches.
 docker cp "$Z/pyz.py" "$C":/tmp/pyz.py
-docker exec "$C" /usr/bin/python3.13 /tmp/pyz.py
-docker exec "$C" rm -f /tmp/pyz.py
+docker exec "$C" sh -c 'rm -rf /tmp/pyz-src; mkdir /tmp/pyz-src'
+sh "$Z/stage-manager.sh" "$W/pyz-src"   # the scripts whose imports it follows
+docker cp "$W/pyz-src/." "$C":/tmp/pyz-src/
+docker exec "$C" /usr/bin/python3.13 /tmp/pyz.py /tmp/pyz-src
+docker exec "$C" rm -rf /tmp/pyz.py /tmp/pyz-src
 docker exec "$C" rm -rf /tmp/py3.tgz; docker exec "$C" tar czf /tmp/py3.tgz -C /tmp py3
 docker cp "$C":/tmp/py3.tgz "$W/py3.tgz"; mkdir -p "$W/py3x"; tar xzf "$W/py3.tgz" -C "$W/py3x"
+python3 "$Z/prepare_runtime.py" random-wait "$W/py3x/py3/lib"   # as the runtime's, so the package holds one copy
 docker exec "$C" rm -rf /tmp/mkpy3.sh /tmp/py3.tgz
 docker exec "$C" rm -rf /tmp/nrb-src /tmp/nrb-out /tmp/nrb-x
 echo "== stage"
 mkdir -p "$S/bin" "$S/run"; chmod 777 "$S/run"
-cp "$Z/manager/nrmgr.py" "$Z/manager/bundleapk.py" "$B/nrui" "$B/xdgshim" "$B/atlfix32.so" "$B/atlimg" "$B/atlvdec" "$B/libatlcbe.so" "$S/bin/"
+sh "$Z/stage-manager.sh" "$S/bin"
+cp "$B/nrui" "$B/xdgshim" "$B/atlfix32.so" "$B/atlimg" "$B/libatlicon.so" "$B/atlvdec" "$B/libatlcbe.so" "$S/bin/"
 cp "$Z/manager/run" "$S/bin/run.sh"   # the manager script; bin/run (the ELF above) execs it
 # USB jail config (rules 4-5): LG's signed dev-mode jail config for 10.3.x, so the manager's own
 # jail (and every wrapper app built from it) mounts the USB sticks webOS mounts itself at /tmp/usb.
@@ -190,7 +232,6 @@ cp "$Z/jail_app.conf" "$Z/jail_app.conf.sig" "$S/"
 chmod 644 "$S/jail_app.conf" "$S/jail_app.conf.sig"
 cp "$B/runelf" "$S/bin/run"
 cp -a "$W/py3x/py3" "$S/bin/py3"   # bin/py3/bin/python3 with its own loader and libs
-cp "$Z/manager/apkinfo.py" "$Z/manager/atlicon.py" "$Z/manager/atlfont.dat" "$Z/manager/report.py" "$Z/manager/engdump.py" "$Z/manager/qrcodegen.py" "$S/bin/"   # atlfont.dat: splash text (tools/mkfont.py)
 cp "$Z/manager/default-icon.png" "$S/bin/default-icon.png"
 cp "$Z/manager/art/icon512.png" "$S/bin/logo.png"; cp "$Z/manager/art/icon.png" "$S/icon.png"; cp "$Z/manager/art/splash.png" "$S/splash.png"
 chmod 755 "$S"/bin/run "$S"/bin/run.sh "$S"/bin/xdgshim "$S"/bin/nrui "$S"/bin/atlimg "$S"/bin/nrmgr.py "$S"/bin/atlvdec
@@ -209,11 +250,7 @@ same_file() {
     rm "$1"; ln -s "$2" "$1"
   fi
 }
-same_file "$S/rt/atl/framework/dx.jar" ../lib/java/dx.jar
 same_file "$S/bin/py3/lib/cacert.pem" ../../../rt/atl/sys/etc/ssl/certs/ca-certificates.crt
-for suffix in xml extras.xml; do
-  same_file "$S/rt/atl/sys/share/X11/xkb/rules/base.$suffix" "evdev.$suffix"
-done
 # Libraries in bin/py3 that are identical to the runtime's become symlinks into rt/.
 # ld-linux is not one of them (same size, different bytes). _test*.so are CPython test modules.
 for l in libatomic.so.1 libbz2.so.1.0 libc.so.6 libcrypto.so.3 libexpat.so.1 libgcc_s.so.1 liblzma.so.5 libm.so.6 libssl.so.3 libz.so.1 libzstd.so.1; do
@@ -223,9 +260,16 @@ for l in libatomic.so.1 libbz2.so.1.0 libc.so.6 libcrypto.so.3 libexpat.so.1 lib
     echo "py3 lib $l differs from the runtime copy (kept, not deduped)" >&2
   fi
 done
-rm -f "$S/bin/py3/lib/python3.13/lib-dynload/_test"*.so "$S/bin/py3/lib/python3.13/lib-dynload/_ctypes_test"*.so
+if [ ! -e "$S/bin/py3/lib/libffi.so.8" ]; then
+  ln -s ../../../rt/atl/sys/lib/libffi.so.8 "$S/bin/py3/lib/libffi.so.8"
+fi
+M=$(python3 "$Z/needed.py" "$S/bin/py3")
+[ -z "$M" ] || { echo "bin/py3 misses libraries:"; echo "$M"; exit 1; }
+# Last, when every library is in place. Python's files stay as they are: the companion for USB drives checks them.
+find "$S/bin/py3" \( -type f -o -type l \) -exec readlink -f {} + | sort -u > "$W/keep"
+python3 "$Z/slim.py" gaps "$W/keep" "$S/rt" "$S/bin/py3"
 # licence notices, generated from the runtime build's pins, packages.lock and Debian copyright files
-python3 "$Z/mklicenses.py" --root "$TOP" --stage "$S/licenses" --variant nonroot --py3 "$S/bin/py3" --runtime-sqfs "$IMG" --container "$C"
+python3 "$Z/mklicenses.py" --root "$TOP" --stage "$S/licenses" --variant nonroot --py3 "$S/bin/py3" --runtime-sqfs "$IMG" --container "$C" --nanosvg "$W/svgloader/nanosvg.LICENSE.txt"
 # uninstall cleanup (nrmgr.py): the manager's marker service in this package, the helper as bin/clean.ipk
 SV=$W/services/io.github.sarahahzub.webosatl.service; mkdir -p "$SV"
 cp "$Z/manager/service/service.js" "$SV/service.js"

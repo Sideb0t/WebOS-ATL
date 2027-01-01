@@ -32,7 +32,7 @@ check("nrui update banner", "Доступне оновлення ATL WebOS" in n
 check("nrui writes install req", "selfupdate-install.req" in nrui)
 check("nrui focuses banner once", "upd_seen" in nrui and "gtk_widget_grab_focus(upd_b)" in nrui)
 sdk = read("runtime-build", "patchset", "atl",
-           "zz95132-tv32-SDK_INT-floor-21-lollipop-identity.patch")
+           "zzzz9999-tv32-fork-merged-delta-external-launch-identity-peer-players.patch")
 check("sdk floor 21 patch", "VERSION_CODES.LOLLIPOP" in sdk)
 print("FAILURES:", fails)
 raise SystemExit(1 if fails else 0)

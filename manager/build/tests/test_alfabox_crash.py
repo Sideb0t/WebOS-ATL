@@ -38,7 +38,9 @@ check("report names pthread wraps", "pthread_once/key" in causes)
 check("report names machine-id", "machine-id" in causes)
 check("report names rc=255 exit", "code 255" in causes)
 
-nrmgr = read("manager", "build", "manager", "nrmgr.py")
+nrmgr = (read("manager", "build", "manager", "nrmgr.py")
+         + read("manager", "build", "manager", "assets", "launcher.sh")
+         + read("manager", "build", "manager", "assets", "private-state.sh"))
 check("launcher exports ATL_MACHINE_ID_FILE", "ATL_MACHINE_ID_FILE=" in nrmgr)
 check("launcher validates machine-id shape", "[0-9a-f]{32}" in nrmgr)
 check("launcher locale falls back to C.UTF-8", "LOCENV=\"LANG=C.UTF-8 LC_ALL=C.UTF-8\"" in nrmgr)
@@ -64,7 +66,7 @@ check("bionic patch fills fingerprint/abi", "ro.build.fingerprint" in bionic
       and "armeabi-v7a,armeabi" in bionic)
 
 atl = read("runtime-build", "patchset", "atl",
-           "zzz93635-tv32-complete-Build-identity-in-SystemProperties.patch")
+           "zzzz9999-tv32-fork-merged-delta-external-launch-identity-peer-players.patch")
 check("atl patch fills Build identity", all(x in atl for x in
       ("ro.build.fingerprint", "ro.build.version.release", "ro.build.version.security_patch",
        "ro.product.board", "ro.serialno")))

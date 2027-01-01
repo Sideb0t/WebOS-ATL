@@ -18,6 +18,7 @@ ulimit -c 0  # no core files: the TV writes them into this folder (core_pattern 
 L=$R/manager.log
 up() { cut -d' ' -f1 /proc/uptime; }
 o() { echo "$(up) $*" >> "$L"; }
+mv -f "$L" "$L.prev" 2>/dev/null  # the last run's own log and error, for a report made after opening again
 : > "$L"
 rm -f "$R/last-error"
 o "start $ID uid $(id -u) $(awk '/MemAvailable/{printf "avail=%dMB", $2/1024}' /proc/meminfo)"
@@ -109,10 +110,11 @@ PY=$D/bin/py3/bin/python3
 o "python: $PY $($PY --version 2>&1)"
 # the web page (stops with this app)
 mv -f "$R/nrmgr.out" "$R/nrmgr.out.prev" 2>/dev/null
-$PY "$D/bin/nrmgr.py" >> "$R/nrmgr.out" 2>&1 &
-WEB=$!
+web() { $PY "$D/bin/nrmgr.py" >> "$R/nrmgr.out" 2>&1 & WEB=$!; }
+web
 mkdir -p /tmp/xdg 2>/dev/null
 S=/tmp/xdg/wayland-$(echo "$ID" | tr . -)
+rm -f "$S"  # the last run's: it stays, and the wait below would take it for the new bridge's (app without a display)
 mv -f "$R/shim.log" "$R/shim.log.prev" 2>/dev/null
 env XDG_RUNTIME_DIR=/tmp/xdg XDGSHIM_APPID=$ID XDGSHIM_DPAD=keys XDGSHIM_HOME_CLOSE=0 "$D/bin/xdgshim" -1 "$S" 2> "$R/shim.log" &
 SHIM=$!
@@ -138,16 +140,21 @@ trap 'stop TERM' TERM
 trap 'stop INT' INT
 trap 'stop HUP' HUP
 # watch the window and the bridge (sleep in the background, so SAM's TERM is handled at once); the phone page is
-# checked once, a few seconds in
-WEBOK=
+# checked a few seconds in and started a second time if it stopped
+WEBOK= WEBAT=5 WEBN=1
 while kill -0 $SHIM 2>/dev/null && kill -0 $UI 2>/dev/null; do
 	sleep 1 &
 	wait $!
-	if [ -z "$WEBOK" ] && [ "$(uptime_s)" -ge 5 ]; then
+	if [ -z "$WEBOK" ] && [ "$(uptime_s)" -ge $WEBAT ]; then
 		WEBOK=1
 		if ! kill -0 $WEB 2>/dev/null; then
 			M=$(why "$R/nrmgr.out")
-			o "the phone page stopped: ${M:-no error in nrmgr.out}"
+			o "the phone page stopped: ${M:-no error in nrmgr.out}; $(ls -ld "$R" 2>&1), uid $(id -u)"
+			if [ $WEBN = 1 ]; then
+				WEBOK= WEBN=2 WEBAT=$(($(uptime_s) + 5))
+				web
+				continue
+			fi
 			echo "phone page: ${M:-it stopped}" > "$R/last-error"
 			toast "ATL WebOS: the phone page did not start${M:+: $M}"
 		fi
@@ -175,8 +182,10 @@ else
 	DEF="the TV closed the window at once (display bridge: ${B:-$(code $src)})"
 fi
 # a quick end is a failure, except when the bridge closed the app on purpose: webOS hid the window (Home, or the
-# user opened another app, here an Android app seconds after the manager) and it stayed hidden
-if [ "$(uptime_s)" -lt 15 ] && ! grep -a -q "window hidden for .* closing the app" "$R/shim.log" 2>/dev/null; then
+# user opened another app, here an Android app seconds after the manager) and it stayed hidden, or when the window
+# closed itself (nrui "..., closing": an app opened from its tile, or Back/Exit)
+if [ "$(uptime_s)" -lt 15 ] && ! grep -a -q "window hidden for .* closing the app" "$R/shim.log" 2>/dev/null &&
+	! { [ "$rc" -eq 0 ] && grep -a -q ', closing$' "$R/nrui.log" 2>/dev/null; }; then
 	bad=1
 fi
 if [ -n "$bad" ]; then

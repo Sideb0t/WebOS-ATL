@@ -68,6 +68,7 @@ public class MainActivity extends Activity {
 	CtrlCb ccb;
 	MediaSession session;
 	Reversed rev;
+	WebViewAnswers page;
 	HorizontalScrollView hsv;
 
 	@Override
@@ -95,6 +96,18 @@ public class MainActivity extends Activity {
 		hsv.addView(row);
 		root.addView(hsv, new LinearLayout.LayoutParams(1000, 150));
 		setContentView(root);
+		// Without a web engine, both overloads must stay on the placeholder path.
+		android.webkit.WebView web = new android.webkit.WebView(this);
+		try {
+			web.loadUrl("about:blank");
+			web.loadUrl("about:blank", java.util.Collections.singletonMap("Accept", "text/html"));
+			check("webview-load-with-headers", true, web.getUrl());
+		} catch (UnsatisfiedLinkError e) {
+			check("webview-load-with-headers", false, e);
+		} finally {
+			web.destroy();
+		}
+		page = new WebViewAnswers(this);
 		tests();
 		h.postDelayed(new Later(this), 1500);
 	}
@@ -192,10 +205,29 @@ public class MainActivity extends Activity {
 		AudioLater(AudioTrack t, int frames) { this.t = t; this.frames = frames; }
 		public void run() {
 			int head = t.getPlaybackHeadPosition();
-			check("audiotrack-drained-after-stop", head >= frames - 960, head + " of " + frames);
+			check("audiotrack-drained-after-stop", head == frames, head + " of " + frames);
 			t.play();
 			int h2 = t.getPlaybackHeadPosition();
 			check("audiotrack-head-restarts", h2 == 0, h2);
+
+			// Reuse the track with 40 ms of silence, below its 100 ms start threshold.
+			ByteBuffer shortClip = ByteBuffer.allocateDirect(1920 * 4);
+			int written = t.write(shortClip, shortClip.remaining(), AudioTrack.WRITE_BLOCKING);
+			check("audiotrack-short-write", written == 1920 * 4, written);
+			t.stop();
+			h.postDelayed(new ShortDrain(t), 500);
+		}
+	}
+
+	static class ShortDrain implements Runnable {
+		final AudioTrack t;
+		ShortDrain(AudioTrack t) { this.t = t; }
+		public void run() {
+			int head = t.getPlaybackHeadPosition();
+			check("audiotrack-short-drained", head == 1920, head);
+			t.play();
+			int restart = t.getPlaybackHeadPosition();
+			check("audiotrack-short-restarts", restart == 0, restart);
 			t.release();
 		}
 	}
@@ -217,12 +249,21 @@ public class MainActivity extends Activity {
 			check("hsv-requestRectangleOnScreen", a.hsv.getScrollX() >= 3200 - 1000 && a.hsv.getScrollX() <= 3000, a.hsv.getScrollX());
 			a.hsv.fullScroll(View.FOCUS_LEFT);
 			check("hsv-fullScroll", a.hsv.getScrollX() == 0, a.hsv.getScrollX());
-			h.postDelayed(new Done(), 800);
+			h.postDelayed(new Done(a), 800);
 		}
 	}
 
 	static class Done implements Runnable {
+		final MainActivity a;
+		Done(MainActivity a) { this.a = a; }
 		public void run() {
+			BitmapReadback.check();
+			a.page.check();
+			try {
+				NetworkCalls.check(a);
+			} catch (InterruptedException e) {
+				check("network", false, e);
+			}
 			System.out.println("STUBTEST DONE pass=" + pass + " fail=" + fail);
 		}
 	}

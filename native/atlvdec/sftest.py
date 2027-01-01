@@ -48,8 +48,10 @@ def gop_order(g, n):
 
 def build(out):
     cmd = ["gcc", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Werror", "-Wno-format-truncation", "-DNDL_STUB", "-DSF_STUB", "-rdynamic", "-o", out,
-           os.path.join(HERE, "atlvdec.c"), os.path.join(HERE, "sf.c"), os.path.join(HERE, "caps.c"), os.path.join(HERE, "ssguard.c"), os.path.join(HERE, "ndl_stub.c"),
+           os.path.join(HERE, "atlvdec.c"), os.path.join(HERE, "sf.c"), os.path.join(HERE, "acb.c"), os.path.join(HERE, "caps.c"), os.path.join(HERE, "ssguard.c"), os.path.join(HERE, "ndl_stub.c"),
            os.path.join(HERE, "sf_stub.c"), "-ldl", "-lpthread"]
+    if os.environ.get('SFTEST_COW') == '1':
+        cmd.insert(1, '-DSF_STUB_COW')
     subprocess.check_call(cmd)
 
 
@@ -76,6 +78,13 @@ def open_v2(codec=1, w=1920, h=1080, fps_milli=23976, ahead=True, transfer=1, hd
     o += struct.pack("<6H", 35400, 14600, 8500, 39850, 6550, 2300) + struct.pack("<2H", 15635, 16450)
     o += struct.pack("<IIHH", 1000, 50, 1000, 400)
     assert len(o) == 56
+    return o
+
+
+def open_v3(drm_type="WIDEVINE_MODULAR", svp_version=30, **kw):
+    o = open_v2(**kw)
+    o += struct.pack("<I48sII", 1, drm_type.encode(), svp_version, 0)
+    assert len(o) == 116
     return o
 
 
@@ -188,6 +197,34 @@ def main():
         p.terminate()
         p.wait(5)
         err.close()
+    appid = "io.github.sarahahzub.webosatl.app.test"
+    clear_log = open(os.path.join(tmp, "atlvdec.log")).read()
+    clear_ok = '"provider":"webosatl"' in clear_log and '"provider":"%s"' % appid not in clear_log
+    print("clear Load provider ->", "webosatl" if clear_ok else "wrong")
+    ok &= clear_ok
+    # The secure DRM Load keeps the app id as provider and carries the DRM descriptor.
+    sock2, log2, win2 = os.path.join(tmp, "vdec-drm.sock"), os.path.join(tmp, "present-drm.log"), os.path.join(tmp, "winid-drm")
+    open(win2, "w").write("stub_window_2\n")
+    env2 = dict(env, ATLVDEC_WINID_FILE=win2, SFSTUB_LOG=log2)
+    err2 = open(os.path.join(tmp, "atlvdec-drm.log"), "w")
+    p2 = subprocess.Popen([exe, sock2], env=env2, stderr=err2)
+    try:
+        s2 = connect(sock2)
+        send(s2, AVD_OPEN, open_v3())
+        typ, st, msg = result(s2)
+        print("OPEN v3 DRM ->", st, msg)
+        ok &= st == 0 and "ahead" in msg
+        s2.close()
+        time.sleep(0.1)
+    finally:
+        p2.terminate()
+        p2.wait(5)
+        err2.close()
+    drm_log = open(os.path.join(tmp, "atlvdec-drm.log")).read()
+    drm_ok = ('"provider":"%s"' % appid in drm_log and '"drm":{"type":"WIDEVINE_MODULAR"}' in drm_log
+              and '"svpVersion":30' in drm_log and '"provider":"webosatl"' not in drm_log)
+    print("secure DRM Load provider ->", "app id + descriptor" if drm_ok else "wrong")
+    ok &= drm_ok
     pres = []
     for line in open(logf):
         c, pts, at = line.split()

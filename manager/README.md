@@ -7,7 +7,22 @@ a "Starting <app>" splash; all apps share the runtime.
 
 - `build/`: build scripts and the manager's sources (`build/manager/`).
 - `xdgshim/`: the Wayland proxy between ATL and LG's compositor (its own README).
-- `../native/`: the TV helpers (atlvdec, atlcbe, atlfix32, atlimg, atlglprobe).
+- `../native/`: the TV helpers (atlvdec, atlcbe, atlfix32, atlimg, atlicon, atlglprobe).
+
+## Manager source
+
+`build/manager/nrmgr.py` handles the web server, app lifecycle and webOS services. The adjacent modules own these tasks.
+
+| Module | Responsibility |
+|---|---|
+| `wrapper_ipk.py` | Stream the APK, resources, launcher and native helpers into one webOS package. |
+| `jail_config.py` | Verify LG configuration files for the detected firmware and select tested versions. |
+| `storage_files.py` | Verify copies and roll back interrupted moves in developer mode. |
+| `tv_lights.py` | Interpret GPU probe output and app logs for the TV status indicators. |
+| `manager_assets.py` | Assemble the web page and standalone app launcher from files in `assets/`. |
+
+`build/stage-manager.sh` copies these modules and resources into the IPK. Add new modules there and run
+`python3 manager/build/tests/test_assets.py` from the repository root to verify a staged import.
 
 ## How it works
 
@@ -21,7 +36,7 @@ a "Starting <app>" splash; all apps share the runtime.
 - At install the manager unpacks the native libraries and compiles the app's code (verify-only, plus the start code
   from the APK's baseline profile), so the first start does no extra disk work. The space check counts all of it.
 - Each app's `bin/run` is `atlvdec` (`../native/README.md`). Started by webOS it runs the app's `bin/run.sh`
-  (`RUN_SH` in `nrmgr.py`): xdgshim, the hardware video helper, then ATL with the app's settings.
+  (`build/manager/assets/launcher.sh`, assembled by `build/manager/manager_assets.py`): xdgshim, the hardware video helper, then ATL with the app's settings.
 - GTK draws with the TV's GPU (`ATL_GL=lg`, GSK `ngl`). Hardware video goes to LG's video plane; GTK punches a real
   hole where a SurfaceView shows it (`XDGSHIM_HOLE=clear`).
 - WebViews run on the TV's own web engine (`../native/atlcbe`, ATL's `android.webkit.CbeEngine`), for every app.
@@ -72,21 +87,23 @@ cd build
 ./build.sh <runtime32 .sqfs> <version> <out dir>
 ```
 
-Needs an aarch64 host with docker, squashfs-tools and the Debian trixie armel build container (`ATL32_CONTAINER`,
-default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The script:
+Needs an aarch64 host with docker, squashfs-tools, libdeflate-tools (for a smaller package) and the Debian trixie armel
+build container (`ATL32_CONTAINER`, default `atl32-build`, image from `../runtime-build/build/32/Dockerfile`). The script:
 
 1. unpacks the runtime and removes WebKitGTK, Mesa, GStreamer and unused libraries; swaps in FFmpeg built from source
    (`../runtime-build/build/32/ffmpeg/`: decoders only, and a libavformat with the players' demuxers; `FFMPEG_LIBS=<dir>`
    takes an earlier build);
-2. replaces `/tmp/atl32` with `/tmp/atlnr` (same length) in the runtime files;
+2. replaces `/tmp/atl32` with `/tmp/atlnr` (same length) in the runtime files, and makes them smaller (`slim.py`: ICU
+   data nothing reads, the 64 KB gaps between library segments; `framework-res.apk` is aligned for mapping);
 3. rebuilds the ART boot image for the new prefix (`bootimage.sh`) and installs `dex2oat-nr`;
-4. patches `AppRun` (`patchapprun.py`);
+4. relocates the unpacked runtime and installs the manager launcher from `AppRun.in` (`prepare_runtime.py`);
 5. builds the native helpers, `xdgshim`, `nrui` and `bin/run`, and checks xdgshim against its pinned sha256;
-6. bundles python3 (`tools/mkpy3.sh`; the TV's may be missing or too old) with its stdlib as a `.pyc` zip (`pyz.py`);
+6. bundles python3 (`tools/mkpy3.sh`; the TV's may be missing or too old) with the part of its stdlib that the
+   manager's scripts reach, as a `.pyc` zip (`pyz.py`);
 7. writes the licence notices (`mklicenses.py`) and packs the IPK (`mkipk.py`, `mkhelper.py`).
 
 `needed.py` fails the build if a library a shipped ELF links against is missing. Builds share `/tmp/atlnr/atl` and
-the container paths: run one at a time. Result: about 113 MB IPK, 245 MB installed.
+the container paths: run one at a time. Result: about 94 MB IPK, 205 MB installed.
 
 ## Tests
 
@@ -118,10 +135,10 @@ closed after 3 s (`XDGSHIM_HOME_CLOSE`), because nothing tells it to pause.
   and `run/installed-apps.json` (package, webOS id, exported activities, intent filters, `<queries>`,
   parsed by `apkinfo.intent_info`), so `queryIntentActivities(ACTION_VIEW, video/*)` and
   `getPackageInfo()` see peer apps. Each app's launcher exports `ATL_LAUNCH_REQ`; the runtime
-  (patch zz95124) writes the peer intent there with action/data/type/extras, the launcher watcher
+  (patch zzzz9999-tv32-fork-merged-delta) writes the peer intent there with action/data/type/extras, the launcher watcher
   hands it to the peer app through `/tmp/atlnr/launch-<appid>.intent` and starts it with Luna, and
-  the peer starts with that intent (`ATL_START_INTENT`, patch zz95127). Needs a runtime rebuild for
-  zz95124/zz95127; the manager side alone does not change a shipped runtime.
+  the peer starts with that intent (`ATL_START_INTENT`, same zzzz9999 merged patch). Needs a runtime rebuild with the
+  zzzz9999 merged patch; the manager side alone does not change a shipped runtime.
 - **Developer mode (not ADB):** General settings switch, off by default. On, the PIN session gains
   `/api/dev/log|launch|stop|shell`; `atldev.py` is the CLI. No adbd exists in ATL; the shell runs as
   the manager user in the app folder, an app jail cannot be entered.

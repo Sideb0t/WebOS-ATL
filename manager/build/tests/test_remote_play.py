@@ -8,12 +8,14 @@ fails=[]
 def check(n,c):
  print(("ok  " if c else "FAIL"),n)
  if not c:fails.append(n)
-src=open(os.path.join(ROOT,"manager","build","manager","nrmgr.py"),encoding="utf-8").read()
+src=(open(os.path.join(ROOT,"manager","build","manager","nrmgr.py"),encoding="utf-8").read()
+     + open(os.path.join(ROOT,"manager","build","manager","assets","launcher.sh"),encoding="utf-8").read()
+     + open(os.path.join(ROOT,"manager","build","manager","assets","manager.js"),encoding="utf-8").read())
 for token in ("clock.req","Wake-on-LAN","getPointerInputSocket","executeOneShot",
               "pending_installs_watch","createToast","diagnostics_state","Mali-G52","Starfish/NDL",
               "/api/tv-remote","/api/tv-screen","tvRemote('tap'","tvRemote('swipe'"):
  check("manager "+token,token in src)
-p=open(os.path.join(ROOT,"runtime-build","patchset","atl","zz95135-tv32-stream-view-to-player-not-web-update.patch"),encoding="utf-8").read()
+p=open(os.path.join(ROOT,"runtime-build","patchset","atl","zzzz9999-tv32-fork-merged-delta-external-launch-identity-peer-players.patch"),encoding="utf-8").read()
 for token in ("boolean media","!media &&","atlMatchesType(intent.getType())","peer candidate","tryLaunch action="):
  check("patch "+token,token in p)
 # WoL packet via fake socket
