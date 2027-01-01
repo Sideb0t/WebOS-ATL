@@ -16,7 +16,7 @@ diff --git a/libcore/dalvik/src/main/java/dalvik/system/DexFile.java b/libcore/d
 index c990674..02d2060 100644
 --- a/libcore/dalvik/src/main/java/dalvik/system/DexFile.java
 +++ b/libcore/dalvik/src/main/java/dalvik/system/DexFile.java
-@@ -360,11 +360,13 @@ public final class DexFile {
+@@ -360,11 +360,31 @@ public final class DexFile {
      }
  
      private static Object openInMemoryDexFile(ByteBuffer buf) throws IOException {
@@ -27,10 +27,28 @@ index c990674..02d2060 100644
 -        }
 +        // the runtime registers only openInMemoryDexFilesNative (the createCookieWith* natives were
 +        // removed from ART); calling them threw UnsatisfiedLinkError in every InMemoryDexClassLoader.
++        // ART reads a heap array as array[start..end): include arrayOffset() (a slice() buffer), and
++        // copy a read-only heap buffer whose array() throws ReadOnlyBufferException.
 +        ByteBuffer[] bufs = new ByteBuffer[] { buf };
-+        byte[][] arrays = new byte[][] { buf.isDirect() ? null : buf.array() };
-+        int[] starts = new int[] { buf.position() };
-+        int[] ends = new int[] { buf.limit() };
++        byte[][] arrays;
++        int[] starts;
++        int[] ends;
++        if (buf.isDirect()) {
++            arrays = new byte[][] { null };
++            starts = new int[] { buf.position() };
++            ends = new int[] { buf.limit() };
++        } else if (buf.hasArray()) {
++            arrays = new byte[][] { buf.array() };
++            starts = new int[] { buf.arrayOffset() + buf.position() };
++            ends = new int[] { buf.arrayOffset() + buf.limit() };
++        } else {
++            ByteBuffer copyBuf = buf.duplicate();
++            byte[] copy = new byte[copyBuf.remaining()];
++            copyBuf.get(copy);
++            arrays = new byte[][] { copy };
++            starts = new int[] { 0 };
++            ends = new int[] { copy.length };
++        }
 +        return openInMemoryDexFilesNative(bufs, arrays, starts, ends, null, null);
      }
  

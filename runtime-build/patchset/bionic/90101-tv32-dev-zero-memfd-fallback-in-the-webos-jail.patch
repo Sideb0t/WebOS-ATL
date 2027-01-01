@@ -29,7 +29,7 @@ index 4004050..f1fc86c 100644
  #include <fcntl.h>
  #include <stdarg.h>
  #include <stdbool.h>
-@@ -58,6 +59,54 @@ int bionic_open(char *path, int oflag, ...)
+@@ -58,6 +59,62 @@ int bionic_open(char *path, int oflag, ...)
  		return ashmem_fd;
  	}
  
@@ -59,7 +59,15 @@ index 4004050..f1fc86c 100644
 +			return real_fd;
 +		}
 +		int saved_errno = errno;
-+		int zero_fd = syscall(SYS_memfd_create, "dev-zero", 0);
++		int zero_flags = 0;
++#ifdef MFD_CLOEXEC
++		if (oflag & O_CLOEXEC)
++			zero_flags = MFD_CLOEXEC;
++#else
++		if (oflag & O_CLOEXEC)
++			zero_flags = 0x0001U; /* MFD_CLOEXEC */
++#endif
++		int zero_fd = syscall(SYS_memfd_create, "dev-zero", zero_flags);
 +		if (zero_fd >= 0) {
 +			static const long long sizes[] = {
 +				0x40000000LL, 0x20000000LL, 0x10000000LL, 0x08000000LL, 0x04000000LL
