@@ -1321,7 +1321,7 @@ GENERAL = os.path.join(RUN, "general.conf")
 # towards it), before webOS restarts the TV. On by default, at 10 MB (the runtime's own level is 20 MB): low enough
 # that an app with a burst of memory (4K video) keeps running, still a margin before the TV restarts.
 MEMGUARD_MB = 10
-GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "off", "locale": "uk_UA", "autobackup": "off", "remote": "standard", "uilang": "uk", "logsend": "off"}
+GENERAL_DEFAULTS = {"memguard": "on", "devmode": "off", "pinmode": "off", "locale": "uk_UA", "autobackup": "off", "remote": "standard", "uilang": "uk", "logsend": "off", "inputtrace": "on"}
 
 
 def read_general():
@@ -1344,6 +1344,8 @@ def read_general():
                 g["uilang"] = "en" if line.strip().endswith("=en") else "uk"
             if line.startswith("LOGSEND="):
                 g["logsend"] = "on" if line.strip().endswith("=1") else "off"
+            if line.startswith("INPUTTRACE="):
+                g["inputtrace"] = "on" if line.strip().endswith("=1") else "off"
     except OSError:
         pass
     return g
@@ -1351,6 +1353,7 @@ def read_general():
 
 def _general_text(g):
     on = g.get("memguard") == "on"
+    itrace = g.get("inputtrace", "on") == "on"
     return ("# written by the ATL WebOS manager (General settings); every app's launcher reads the ENV_ lines\n"
             "# before the app's own settings, so a setting made on an app wins\n"
             "MEMGUARD=%d\n"
@@ -1365,10 +1368,14 @@ def _general_text(g):
             "# app locale (General settings): launchers export it as LANG/LC_ALL and ATL_LOCALE\n"
             "LOCALE=%s\nENV_LANG=%s.UTF-8\nENV_LC_ALL=%s.UTF-8\nENV_ATL_LOCALE=%s\n"
             "# scheduled backup of all app data while the manager is alive: off|daily|weekly\n"
-            "AUTOBACKUP=%s\nREMOTE=%s\nENV_ATL_REMOTE_MAP=%s\n# manager page language: uk|en (owner choice, General settings / header)\nUILANG=%s\n# auto-send redacted crash log on crash (owner toggle, default off)\nLOGSEND=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
+            "AUTOBACKUP=%s\nREMOTE=%s\nENV_ATL_REMOTE_MAP=%s\n# manager page language: uk|en (owner choice, General settings / header)\nUILANG=%s\n# auto-send redacted crash log on crash (owner toggle, default off)\nLOGSEND=%d\n"
+            "# InputTrace: one line per click/OK/scroll/key in the app log (tag InputTrace), masked BEFORE it is\n"
+            "# written (password/PIN/OTP fields ***, e-mails/tokens redacted), 4000 lines per run; on by default\n"
+            "INPUTTRACE=%d\nENV_ATL_INPUT_TRACE=%d\n" % (1 if on else 0, MEMGUARD_MB if on else 0, 1 if g.get("devmode") == "on" else 0,
                               1 if g.get("pinmode", "off") == "on" else 0,
                               g.get("locale","uk_UA"), g.get("locale","uk_UA"), g.get("locale","uk_UA"),
-                              g.get("locale","uk_UA"), g.get("autobackup","off"), g.get("remote","standard"), g.get("remote","standard"), g.get("uilang","uk"), 1 if g.get("logsend","off") == "on" else 0))
+                              g.get("locale","uk_UA"), g.get("autobackup","off"), g.get("remote","standard"), g.get("remote","standard"), g.get("uilang","uk"), 1 if g.get("logsend","off") == "on" else 0,
+                              1 if itrace else 0, 4000 if itrace else 0))
 
 
 def write_general(g):
@@ -1386,7 +1393,7 @@ def write_general(g):
         return False
 
 
-def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autobackup=None, remote=None, uilang=None, logsend=None):
+def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autobackup=None, remote=None, uilang=None, logsend=None, inputtrace=None):
     g = read_general()
     if memguard in ("on", "off"):
         g["memguard"] = memguard
@@ -1404,6 +1411,8 @@ def set_general(memguard=None, devmode=None, pinmode=None, locale=None, autoback
         g["uilang"] = uilang
     if logsend in ("on", "off"):
         g["logsend"] = logsend
+    if inputtrace in ("on", "off"):
+        g["inputtrace"] = inputtrace
     if not write_general(g):
         return False, "cannot save the general settings"
     return True, "saved: applies the next time each app starts"
@@ -5581,7 +5590,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                   body.get("autobackup") if body.get("autobackup") in ("off", "daily", "weekly") else None,
                                   body.get("remote") if body.get("remote") in ("standard", "media", "game") else None,
                                   uilang=body.get("uilang") if body.get("uilang") in ("uk", "en") else None,
-                                  logsend=body.get("logsend") if body.get("logsend") in ("on", "off") else None)
+                                  logsend=body.get("logsend") if body.get("logsend") in ("on", "off") else None,
+                                  inputtrace=body.get("inputtrace") if body.get("inputtrace") in ("on", "off") else None)
             elif path.path == "/api/drm/remove":
                 ok, msg = work(drm_plugins.remove_plugin, D, RUN, str(body.get("name", "")))
             elif path.path == "/api/settings" and "startup" in body:

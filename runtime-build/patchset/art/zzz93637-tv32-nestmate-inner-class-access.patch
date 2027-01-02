@@ -1,0 +1,115 @@
+From 7dda10b12ad9ab9a7012977fa69cb1c91cf233c7 Mon Sep 17 00:00:00 2001
+From: Sideb0t <167618847+Sideb0t@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 16:49:11 +0100
+Subject: [PATCH] tv32: nestmate access for private members of the enclosing
+ class (HD VideoBox log 172)
+
+HD VideoBox's Alloha dialog crashes in WebViewerActivity$k.onClick with IllegalAccessError: Field 'com.dkc7dev.embedviewer.WebViewerActivity.audioLabels' is inaccessible to class 'com.dkc7dev.embedviewer.WebViewerActivity$k' (log #172 part 24). The app's dex accesses the private field of its enclosing class directly, as Java 11 nestmates allow; this ART predates nestmate access and Class::CanAccessMember denied every private member to any other class.
+
+Allow a private member when the accessing class and the declaring class are in the same nest: the same package and class loader (never cross-package or cross-APK), defined in the same DexFile, and their descriptors agree up to the first '$' of the class name (one top-level class and its inner/anonymous classes, with at least one of the two nested). Everything else keeps the stock access rules.
+---
+ art/runtime/mirror/class-inl.h |  6 +++--
+ art/runtime/mirror/class.cc    | 48 ++++++++++++++++++++++++++++++++++
+ art/runtime/mirror/class.h     |  9 +++++++
+ 3 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/art/runtime/mirror/class-inl.h b/art/runtime/mirror/class-inl.h
+index 3ee8bfe8..e4f96376 100644
+--- a/art/runtime/mirror/class-inl.h
++++ b/art/runtime/mirror/class-inl.h
+@@ -1150,9 +1150,11 @@ inline bool Class::CanAccessMember(ObjPtr<Class> access_to, uint32_t member_flag
+   if (member_flags & kAccPublic) {
+     return true;
+   }
+-  // Private members are trivially not accessible
++  // Private members are accessible only to the class itself and to a class of the
++  // same Java nest (an enclosing class or a nested/anonymous class in the same
++  // package, class loader and DexFile; Java 11 nestmate access that this ART lacks).
+   if (member_flags & kAccPrivate) {
+-    return false;
++    return this->IsInSameNest(access_to);
+   }
+   // Check for protected access from a sub-class, which may or may not be in the same package.
+   if (member_flags & kAccProtected) {
+diff --git a/art/runtime/mirror/class.cc b/art/runtime/mirror/class.cc
+index 485df6df..4856b242 100644
+--- a/art/runtime/mirror/class.cc
++++ b/art/runtime/mirror/class.cc
+@@ -429,6 +429,54 @@ bool Class::IsInSamePackage(ObjPtr<Class> that) {
+   return IsInSamePackage(klass1->GetDescriptor(&temp1), klass2->GetDescriptor(&temp2));
+ }
+ 
++bool Class::IsInSameNest(ObjPtr<Class> that) {
++  if (that == nullptr) {
++    return false;
++  }
++  if (this == that) {
++    return true;
++  }
++  if (IsArrayClass() || IsPrimitive() || IsProxyClass() ||
++      that->IsArrayClass() || that->IsPrimitive() || that->IsProxyClass()) {
++    return false;
++  }
++  // The same package and class loader (never across packages or APKs).
++  if (!IsInSamePackage(that)) {
++    return false;
++  }
++  if (GetDexCache() == nullptr || that->GetDexCache() == nullptr) {
++    return false;
++  }
++  // Both classes must be defined in the same DexFile.
++  if (&GetDexFile() != &that->GetDexFile()) {
++    return false;
++  }
++  // The same top-level class: the descriptors agree up to the first '$' of the class
++  // name (or up to the trailing ';' for a top-level class). At least one of the two
++  // must be nested; two different top-level classes never share a top-level name.
++  auto top_level = [](std::string_view descriptor, bool* nested) -> std::string_view {
++    if (descriptor.size() < 3 || descriptor.front() != 'L' || descriptor.back() != ';') {
++      return std::string_view();
++    }
++    size_t name_start = descriptor.rfind('/') + 1;
++    size_t dollar = descriptor.find('$', name_start);
++    if (dollar == std::string_view::npos) {
++      *nested = false;
++      return descriptor.substr(0, descriptor.size() - 1);
++    }
++    if (dollar == name_start) {
++      return std::string_view();  // a class name does not start with '$'
++    }
++    *nested = true;
++    return descriptor.substr(0, dollar);
++  };
++  std::string temp1, temp2;
++  bool nested1 = false, nested2 = false;
++  std::string_view top1 = top_level(std::string_view(GetDescriptor(&temp1)), &nested1);
++  std::string_view top2 = top_level(std::string_view(that->GetDescriptor(&temp2)), &nested2);
++  return !top1.empty() && (nested1 || nested2) && top1 == top2;
++}
++
+ bool Class::IsThrowableClass() {
+   return GetClassRoot<mirror::Throwable>()->IsAssignableFrom(this);
+ }
+diff --git a/art/runtime/mirror/class.h b/art/runtime/mirror/class.h
+index ac5d52d4..4d851a16 100644
+--- a/art/runtime/mirror/class.h
++++ b/art/runtime/mirror/class.h
+@@ -539,6 +539,15 @@ class MANAGED Class final : public Object {
+ 
+   static bool IsInSamePackage(std::string_view descriptor1, std::string_view descriptor2);
+ 
++  // Returns true if this class and `that` belong to the same Java nest: both are
++  // regular classes of the same class loader and package (never another package or
++  // APK) from the same DexFile, and their descriptors name the same top-level class
++  // (the part before the first '$' of the class name), with at least one of them
++  // nested. Java 11 class files let an inner/anonymous class reach the private
++  // members of its enclosing class directly (nestmates); this ART predates that
++  // access rule, so a dex built with it otherwise fails with IllegalAccessError.
++  bool IsInSameNest(ObjPtr<Class> that) REQUIRES_SHARED(Locks::mutator_lock_);
++
+   // Returns true if this class can access that class.
+   bool CanAccess(ObjPtr<Class> that) REQUIRES_SHARED(Locks::mutator_lock_);
+ 
+-- 
+2.47.3
+

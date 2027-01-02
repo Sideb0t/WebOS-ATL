@@ -27,6 +27,7 @@ EXTRA_MARK = "extra-logging"        # in <app>/run/: the current run logs more (
 EXTRA_ENV = {                       # all logging only
     "XDGSHIM_DEBUG": "1",      # window, surfaces, buffers, keys and pointer between the app and LG's compositor
     "ATL_KEY_TRACE": "4000",   # where each remote key goes (default 400 lines)
+    "ATL_INPUT_TRACE": "4000",  # one masked line per click/OK/scroll/key (on by default at 4000; General settings switch)
     "ATL_TOUCH_DEBUG": "1",    # pointer and touch dispatch: which view gets each click
     "ATL_HWDEC_DEBUG": "1",    # hardware video: each codec call between the app and the video helper
     "ATLVDEC_SF_DEBUG": "1",   # video helper: every frame due time on LG's media pipeline

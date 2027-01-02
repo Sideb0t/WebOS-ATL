@@ -133,6 +133,7 @@ function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'"
  const ab=(v,t)=>'<button class="'+((g.autobackup||'off')==v?'sel':'')+'" data-v='+v+' onclick="aset(this)">'+t+'</button>';
  const ui=(v,tx)=>'<button class="'+((g.uilang||'uk')==v?'sel':'')+'" onclick="setLang(\''+v+'\')">'+tx+'</button>';
  const ls=(v,t)=>'<button class="'+((g.logsend||'off')==v?'sel':'')+'" data-v='+v+' onclick="lsset(this)">'+t+'</button>';
+ const it=(v,t)=>'<button class="'+((g.inputtrace||'on')==v?'sel':'')+'" data-v='+v+' onclick="itset(this)">'+t+'</button>';
  return '<div class=row2><span class=lbl>'+(LANG=='uk'?'Мова інтерфейсу':'Interface language')+'</span><span class=seg>'+ui('uk','Українська')+ui('en','English')+'</span></div>'+
  '<div class=row2><span class=lbl>Мова застосунків</span><span class=seg>'+l('uk_UA','Українська')+l('en_US','English')+l('de_DE','Deutsch')+'</span></div>'+
  '<div class=hint>Локаль для застосунків (LANG/LC_ALL, ATL_LOCALE). Клавіатура телевізора лишається LG; українські літери вводить пульт або телефон, якщо застосунок їх приймає. Застосовується при наступному старті застосунку.</div>'+
@@ -146,6 +147,8 @@ function genCard(g){const b=(v,t)=>'<button class="'+(g.memguard==v?'sel':'')+'"
  '<div class=hint>Off (the default). On: the PIN session of this page gains developer endpoints (app logs, launch/stop, a shell as the manager user) for the atldev.py CLI. This is not ADB. Turn it off when you are done.</div>'+
  '<div class=row2><span class=lbl>PIN code</span><span class=seg>'+p('off','Off')+p('on','On')+'</span></div>'+
  '<div class=row2><span class=lbl>Авто-лог</span><span class=seg>'+ls('off','Off')+ls('on','On')+'</span></div>'+
+ '<div class=row2><span class=lbl>InputTrace</span><span class=seg>'+it('on','On')+it('off','Off')+'</span></div>'+
+ '<div class=hint>On (the default): one line per click, OK, scroll and key in the app log, at most 4000 lines per run. Password/PIN/OTP fields show only "***" and e-mail/token text is masked before anything is written. Off: no InputTrace lines. Applies the next time each app starts.</div>'+
  '<div class=hint>Off (за замовчуванням): лог надсилається тільки кнопкою «Надіслати лог». On: при збої застосунку очищений від секретів лог надсилається сам (тимчасове посилання, код у Активності). Нічого не надсилається без цього перемикача.</div>'+
  '<div class=hint>Off (the default): no PIN, the page opens at once. On: the page asks for the PIN from the TV screen; a correct PIN is remembered on this phone for 30 days. With PIN off — anyone on your home network who opens this address can install and remove apps, and with Developer mode on also use its endpoints. Only turn it off on a network you trust.</div>'}
 async function gset(e){const j=await api('/api/general',JSON.stringify({memguard:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
@@ -155,6 +158,7 @@ async function rset(e){const j=await api('/api/general',JSON.stringify({remote:e
 async function aset(e){const j=await api('/api/general',JSON.stringify({autobackup:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function pset(e){const j=await api('/api/general',JSON.stringify({pinmode:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 async function lsset(e){const j=await api('/api/general',JSON.stringify({logsend:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
+async function itset(e){const j=await api('/api/general',JSON.stringify({inputtrace:e.dataset.v}));const m=$('gmsg');m.textContent=j.msg||'';m.className='msg '+(j.ok?'ok':'err');refresh()}
 
 
 function relayCard(r){const e=$('relay');if(!e)return;const old=$('relaytoken');if(r&&r.enabled&&old&&old.value===(r.token||''))return;

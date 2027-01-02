@@ -1,0 +1,912 @@
+From 97a22cbd5dc834ddd7c0ed47ad79696c0c82ae54 Mon Sep 17 00:00:00 2001
+From: Sideb0t <167618847+Sideb0t@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 16:56:15 +0100
+Subject: [PATCH] tv32: InputTrace for every click, OK, scroll and key;
+ KeyTrace key masking in password fields
+
+One I/InputTrace line per input action: time, type (click/OK/scroll/key), coordinates, view class, id and text, handled, Activity, and the first exception the click throws (with the Activity name) - so a log shows which view got a press and what failed right after it (HD VideoBox Alloha dialog, log #172). Native click paths (GtkGestureClick on_click, redirect tap, group tap, WrapperWidget custom performClick, Java onTouchEvent) pass the pointer point through android.atl.InputTrace.pointer(); scroll_cb writes a scroll line; DpadFocus.traceKey feeds keys and View.onKeyUp/AbsListView.onKeyUp mark OK clicks. Bounded like KeyTrace: ATL_INPUT_TRACE lines per process, 4000 by default and ON by default (ATL_INPUT_TRACE=0/off disables; the manager General settings switch writes ENV_ATL_INPUT_TRACE=0/4000). Privacy: before any line is written, a password/PIN/OTP view (getInputType password variation, class/id/hint heuristics, numeric one-time code in an input field) shows text only as "***"; e-mails and tokens/secrets are redacted in the view text, the exception and the whole line. While such a field has focus DpadFocus.traceKey/trace/DEBUG logs and InputTrace.key record no key event at all (no key code, no character); InputTrace writes at most one short note without key data. TextView now remembers android:inputType (setInputType/setRawInputType/getInputType) and its hint so password fields are recognised.
+---
+ src/api-impl-jni/util.c                       |  58 ++
+ src/api-impl-jni/util.h                       |   6 +
+ src/api-impl-jni/views/android_view_View.c    |   5 +
+ .../views/android_view_ViewGroup.c            |   1 +
+ src/api-impl-jni/widgets/WrapperWidget.c      |   1 +
+ src/api-impl/android/atl/DpadFocus.java       |  23 +-
+ src/api-impl/android/atl/InputTrace.java      | 504 ++++++++++++++++++
+ src/api-impl/android/view/View.java           |  23 +-
+ src/api-impl/android/widget/AbsListView.java  |   1 +
+ src/api-impl/android/widget/AdapterView.java  |  21 +-
+ src/api-impl/android/widget/TextView.java     |  17 +-
+ src/api-impl/meson.build                      |   1 +
+ 12 files changed, 645 insertions(+), 16 deletions(-)
+ create mode 100644 src/api-impl/android/atl/InputTrace.java
+
+diff --git a/src/api-impl-jni/util.c b/src/api-impl-jni/util.c
+index d57d2d3..d9439f9 100644
+--- a/src/api-impl-jni/util.c
++++ b/src/api-impl-jni/util.c
+@@ -488,6 +488,64 @@ void atl_describe_and_clear_exception(JNIEnv *env, const char *where)
+ 	atl_describe_exception_inner(env, where, 0);
+ }
+ 
++/* ---- InputTrace (android.atl.InputTrace): the point of the click/scroll being dispatched ---- */
++static jclass input_trace_class;
++static jmethodID input_trace_pointer_m, input_trace_scroll_m;
++static int input_trace_state; /* 0: not looked up, 1: ready, -1: unavailable */
++
++static int input_trace_ready(JNIEnv *env)
++{
++	if (input_trace_state)
++		return input_trace_state > 0;
++	input_trace_state = -1;
++	jclass c = (*env)->FindClass(env, "android/atl/InputTrace");
++	if (!c) {
++		(*env)->ExceptionClear(env);
++		return 0;
++	}
++	jmethodID p = (*env)->GetStaticMethodID(env, c, "pointer", "(DD)V");
++	jmethodID s = (*env)->GetStaticMethodID(env, c, "scroll", "(Landroid/view/View;DDZ)V");
++	if (!p || !s || (*env)->ExceptionCheck(env)) {
++		(*env)->ExceptionClear(env);
++		(*env)->DeleteLocalRef(env, c);
++		return 0;
++	}
++	input_trace_class = (jclass)(*env)->NewGlobalRef(env, c);
++	(*env)->DeleteLocalRef(env, c);
++	input_trace_pointer_m = p;
++	input_trace_scroll_m = s;
++	input_trace_state = 1;
++	return 1;
++}
++
++void atl_input_trace_pointer(JNIEnv *env, GtkWidget *widget, double x, double y)
++{
++	if (!input_trace_ready(env) || (*env)->ExceptionCheck(env))
++		return;
++	if (widget) {
++		GtkWidget *root = GTK_WIDGET(gtk_widget_get_root(widget));
++		if (root) {
++			graphene_point_t p;
++			if (gtk_widget_compute_point(widget, root, &GRAPHENE_POINT_INIT(x, y), &p)) {
++				x = p.x;
++				y = p.y;
++			}
++		}
++	}
++	(*env)->CallStaticVoidMethod(env, input_trace_class, input_trace_pointer_m, (jdouble)x, (jdouble)y);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++}
++
++void atl_input_trace_scroll(JNIEnv *env, jobject view, double x, double y, gboolean handled)
++{
++	if (!input_trace_ready(env) || (*env)->ExceptionCheck(env))
++		return;
++	(*env)->CallStaticVoidMethod(env, input_trace_class, input_trace_scroll_m, view, (jdouble)x, (jdouble)y, handled ? JNI_TRUE : JNI_FALSE);
++	if ((*env)->ExceptionCheck(env))
++		(*env)->ExceptionClear(env);
++}
++
+ extern GtkWidget *window;
+ extern GThread *main_thread_id;
+ static double atl_pango_main_resolution = -1;
+diff --git a/src/api-impl-jni/util.h b/src/api-impl-jni/util.h
+index c8548cf..0d2d807 100644
+--- a/src/api-impl-jni/util.h
++++ b/src/api-impl-jni/util.h
+@@ -69,6 +69,12 @@ void atl_describe_exception(JNIEnv *env, const char *where);
+  * a Java exception pending */
+ void atl_describe_and_clear_exception(JNIEnv *env, const char *where);
+ 
++/* InputTrace (android.atl.InputTrace): the pointer point for the View.performClick() that follows
++ * (widget coordinates become the GTK root's), and one scroll line (x,y in the window). Never raise:
++ * a trace must not disturb input; silently off when the class is missing. */
++void atl_input_trace_pointer(JNIEnv *env, GtkWidget *widget, double x, double y);
++void atl_input_trace_scroll(JNIEnv *env, jobject view, double x, double y, gboolean handled);
++
+ void *get_nio_buffer(JNIEnv *env, jobject buffer, jarray *array_ref, jbyte **array);
+ void release_nio_buffer(JNIEnv *env, jarray array_ref, jbyte *array);
+ int get_nio_buffer_size(JNIEnv *env, jobject buffer);
+diff --git a/src/api-impl-jni/views/android_view_View.c b/src/api-impl-jni/views/android_view_View.c
+index 1f18ea2..cced33d 100644
+--- a/src/api-impl-jni/views/android_view_View.c
++++ b/src/api-impl-jni/views/android_view_View.c
+@@ -332,6 +332,7 @@ static void redir_deliver(GtkWidget *from, double fx, double fy, int action, gui
+ 		for (GtkWidget *w = redir_hit; w && w != GTK_WIDGET(o); w = gtk_widget_get_parent(w))
+ 			if (GTK_IS_BUTTON(w)) { btn = w; break; }
+ 		jboolean r = 0;
++		atl_input_trace_pointer(env, from, fx, fy);
+ 		if (btn) {
+ 			g_signal_emit_by_name(btn, "clicked");
+ 			r = 1;
+@@ -733,6 +734,7 @@ static void on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ 	GtkWidget *widget = gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture));
+ 	WrapperWidget *wrapper = WRAPPER_WIDGET(gtk_widget_get_parent(widget));
+ 
++	atl_input_trace_pointer(env, widget, x, y);
+ 	jboolean handled = (*env)->CallBooleanMethod(env, wrapper->jobj, handle_cache.view.performClick);
+ 	if (getenv("ATL_TOUCH_DEBUG"))
+ 		fprintf(stderr, "ATLTOUCH click gesture on %s -> performClick %d\n", jcls(wrapper->jobj), handled);
+@@ -801,6 +803,7 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 	gboolean ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.dispatchGenericMotionEvent, motion_event);
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
++	jobject trace_view = this;
+ 	if (!ret && wrapper->custom_dispatch_touch) {
+ 		GtkWidget *hit = atl_touch_declined(wrapper, x, y);
+ 		for (WrapperWidget *o = owner_wrapper(hit); o && o != wrapper && !ret; o = owner_wrapper(gtk_widget_get_parent(GTK_WIDGET(o)))) {
+@@ -814,11 +817,13 @@ static gboolean scroll_cb(GtkEventControllerScroll *controller, gdouble dx, gdou
+ 			ret = (*env)->CallBooleanMethod(env, o->jobj, handle_cache.view.dispatchGenericMotionEvent, ev2);
+ 			if ((*env)->ExceptionCheck(env))
+ 				atl_describe_exception(env, __func__);
++			trace_view = o->jobj;
+ 			(*env)->DeleteLocalRef(env, ev2);
+ 			if (getenv("ATL_TOUCH_DEBUG"))
+ 				fprintf(stderr, "ATLTOUCH scroll %.2f redirected -> %s %d\n", dy, jcls(o->jobj), ret);
+ 		}
+ 	}
++	atl_input_trace_scroll(env, trace_view, raw_x, raw_y, ret);
+ 
+ 	(*env)->DeleteLocalRef(env, motion_event);
+ 	// HACK: replay last hover event to work around scrolling issues in composeUI apps
+diff --git a/src/api-impl-jni/views/android_view_ViewGroup.c b/src/api-impl-jni/views/android_view_ViewGroup.c
+index dc8e872..42929e9 100644
+--- a/src/api-impl-jni/views/android_view_ViewGroup.c
++++ b/src/api-impl-jni/views/android_view_ViewGroup.c
+@@ -269,6 +269,7 @@ JNIEXPORT jboolean JNICALL Java_android_view_ViewGroup_native_1dispatchTouchEven
+ 		if (action == 1 /* UP */) {
+ 			double dx = x - vg_tap_x, dy = y - vg_tap_y;
+ 			if (dx * dx + dy * dy <= 40 * 40 && vg_tap_view && vg_tap_view->jobj) {
++				atl_input_trace_pointer(env, widget, x, y);
+ 				jboolean r = (*env)->CallBooleanMethod(env, vg_tap_view->jobj, handle_cache.view.performClick);
+ 				if ((*env)->ExceptionCheck(env))
+ 					atl_describe_exception(env, __func__);
+diff --git a/src/api-impl-jni/widgets/WrapperWidget.c b/src/api-impl-jni/widgets/WrapperWidget.c
+index 72fc375..84ec9c6 100644
+--- a/src/api-impl-jni/widgets/WrapperWidget.c
++++ b/src/api-impl-jni/widgets/WrapperWidget.c
+@@ -616,6 +616,7 @@ static bool on_click(GtkGestureClick *gesture, int n_press, double x, double y,
+ {
+ 	JNIEnv *env = get_jni_env();
+ 
++	atl_input_trace_pointer(env, gtk_event_controller_get_widget(GTK_EVENT_CONTROLLER(gesture)), x, y);
+ 	bool ret = (*env)->CallBooleanMethod(env, this, handle_cache.view.performClick);
+ 	if ((*env)->ExceptionCheck(env))
+ 		atl_describe_exception(env, __func__);
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 0a98df2..8cbb4f2 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -223,6 +223,10 @@ public final class DpadFocus {
+ 	static void trace(String s) {
+ 		if (traceLeft <= 0)
+ 			return;
++		/* a password/PIN/OTP field has the focus: nothing about keys (no key code, no character) may be
++		 * written to KeyTrace - the trace is sent in the log (Instinct, seq 653) */
++		if (InputTrace.isSecretFocus(current))
++			return;
+ 		if (--traceLeft == 0)
+ 			s += " (KeyTrace budget used up)";
+ 		Log.i("KeyTrace", s);
+@@ -234,7 +238,20 @@ public final class DpadFocus {
+ 
+ 	/* native: activity_key ("window ...") and the GTK key controllers of views with their own key handling ("view") */
+ 	public static void traceKey(String where, Object target, KeyEvent e, boolean handled, Object gtkFocus) {
+-		if (traceLeft <= 0 || e == null)
++		if (e == null)
++			return;
++		/* a password/PIN/OTP field has the focus: suppress the key event completely in BOTH traces
++		 * (no key code, no character); InputTrace writes at most one short note without key data */
++		Object secret = InputTrace.secretAmong(target, gtkFocus, current);
++		if (secret != null) {
++			InputTrace.noteSecret(secret);
++			return;
++		}
++		try {
++			InputTrace.key(where, target, e, handled, gtkFocus);
++		} catch (RuntimeException ex) {
++		}
++		if (traceLeft <= 0)
+ 			return;
+ 		try {
+ 			trace(where + " " + e.getKeyCode() + "/" + e.getAction() + " " + name(target) + " -> " + handled
+@@ -486,7 +503,7 @@ public final class DpadFocus {
+ 	private static boolean dispatchToFocused1(KeyEvent e) {
+ 		lastDispatched = e;
+ 		remember();
+-		if (DEBUG && e.getAction() == KeyEvent.ACTION_DOWN)
++		if (DEBUG && e.getAction() == KeyEvent.ACTION_DOWN && !InputTrace.isSecretFocus(current))
+ 			Log.i(TAG, "activity key " + e.getKeyCode() + " current " + current);
+ 		View v = current;
+ 		if (v == null || !keyable(v) || keyThroughGtk(v, e.getKeyCode()))
+@@ -512,7 +529,7 @@ public final class DpadFocus {
+ 				h = v.dispatchKeyEvent(e); /* OnKeyListener, onKeyDown/onKeyUp (OK clicks) */
+ 			if (v.atlInnerFocus())
+ 				scheduleInner(); /* Compose moved its own focus: the frame follows */
+-			if (DEBUG)
++			if (DEBUG && !InputTrace.isSecretFocus(v))
+ 				Log.i(TAG, "key " + e.getKeyCode() + "/" + e.getAction() + " -> " + v.getClass().getName() + ": " + h);
+ 			if (traceLeft > 0)
+ 				trace("focused " + e.getKeyCode() + "/" + e.getAction() + " " + name(v) + " -> " + h);
+diff --git a/src/api-impl/android/atl/InputTrace.java b/src/api-impl/android/atl/InputTrace.java
+new file mode 100644
+index 0000000..aac9ec1
+--- /dev/null
++++ b/src/api-impl/android/atl/InputTrace.java
+@@ -0,0 +1,504 @@
++package android.atl;
++
++import android.app.Activity;
++import android.content.Context;
++import android.content.ContextWrapper;
++import android.graphics.Rect;
++import android.util.Log;
++import android.view.KeyEvent;
++import android.view.View;
++import android.widget.EditText;
++import android.widget.TextView;
++import java.text.SimpleDateFormat;
++import java.util.Date;
++import java.util.Locale;
++import java.util.regex.Pattern;
++
++/* InputTrace: one line per input action in the app log (tag InputTrace): a pointer click, a D-pad OK,
++ * a scroll step and every other key, so a log shows what happened instead of "it did not work":
++ *   t=16:42:07.123 type=click x=1031 y=395 view=android.widget.Button id=...:id/button_ok text="OK" handled=true activity=...
++ *   t=16:42:08.456 type=click x=1031 y=395 view=android.widget.Button id=... text="OK" handled=false activity=... exc=java.lang.IllegalAccessError: ...
++ * The trace is bounded like KeyTrace (DpadFocus): ATL_INPUT_TRACE lines per process, 4000 by default
++ * (ON by default, ATL_INPUT_TRACE=0 or off: off; the manager's General settings switch writes it).
++ *
++ * PRIVACY: everything is masked BEFORE a line is written (the log is sent to dpaste/ntfy):
++ *  - a view whose inputType is a password variation, or whose class/id/hint suggests password/PIN/OTP,
++ *    shows its text only as "***"; a numeric one-time code in an input field is "***" too;
++ *  - e-mails and tokens/secrets are replaced in the view text, the exception and the whole line;
++ *  - key events are not recorded while a password/PIN/OTP field has the focus (DpadFocus.traceKey
++ *    and trace() skip KeyTrace too, so no key code and no character can rebuild the input);
++ *    at most one short note without key code or character is written when such a field is focused. */
++public final class InputTrace {
++	private static final String TAG = "InputTrace";
++	private static final int DEFAULT_LINES = 4000;
++
++	private static boolean inited;
++	private static int budget;
++	private static int left;
++
++	private static boolean hasPoint;
++	private static double pointX, pointY;
++	private static String pendingKind;
++
++	private static boolean okClickRecorded;
++	private static Object okClickEvent;
++	private static Object pendingOkEvent;
++	private static View secretNoted;
++
++	private InputTrace() {}
++
++	private static synchronized void init() {
++		if (inited)
++			return;
++		inited = true;
++		budget = DEFAULT_LINES;
++		String s = null;
++		try {
++			s = System.getenv("ATL_INPUT_TRACE");
++		} catch (Throwable t) {
++		}
++		if (s != null) {
++			s = s.trim();
++			if (s.length() > 0) {
++				if (s.equalsIgnoreCase("off") || s.equalsIgnoreCase("false") || s.equalsIgnoreCase("no")) {
++					budget = 0;
++				} else if (!s.equalsIgnoreCase("on") && !s.equalsIgnoreCase("true")) {
++					try {
++						int n = Integer.parseInt(s);
++						budget = n > 0 ? n : 0;
++					} catch (NumberFormatException e) {
++						budget = DEFAULT_LINES;
++					}
++				}
++			}
++		}
++		left = budget;
++	}
++
++	/* bounded like KeyTrace: at most `budget` lines per process, then one last line says the budget is used up */
++	private static synchronized void emit(String line) {
++		init();
++		if (left <= 0)
++			return;
++		try {
++			String safe = redact(line);
++			if (--left == 0)
++				safe += " (InputTrace budget used up)";
++			Log.i(TAG, safe);
++		} catch (Throwable t) {
++		}
++	}
++
++	private static final SimpleDateFormat TIME_FMT = new SimpleDateFormat("HH:mm:ss.SSS", Locale.US);
++
++	private static String time() {
++		try {
++			synchronized (TIME_FMT) {
++				return TIME_FMT.format(new Date());
++			}
++		} catch (Throwable t) {
++			return Long.toString(System.currentTimeMillis());
++		}
++	}
++
++	/* native: right before View.performClick() on a pointer path (on_click, redirect, group tap, onTouchEvent) */
++	public static void pointer(double x, double y) {
++		hasPoint = true;
++		pointX = x;
++		pointY = y;
++		pendingKind = "click";
++	}
++
++	/* Java: View.onKeyUp sets "OK" before performClick() of the focused view */
++	public static void setKind(String kind) {
++		hasPoint = false;
++		pendingKind = kind == null ? "click" : kind;
++	}
++
++	/* Java: an OK key (confirm) press about to click; keeps the event so traceKey does not log it twice */
++	public static void okKey(KeyEvent e) {
++		hasPoint = false;
++		pendingKind = "OK";
++		pendingOkEvent = e;
++	}
++
++	/* called by View.performClick() when the click listener returned (handled) or threw (exc) */
++	public static void clickResult(View v, boolean handled, Throwable exc) {
++		try {
++			init();
++			String kind = pendingKind != null ? pendingKind : "click";
++			double x, y;
++			if (hasPoint) {
++				x = pointX;
++				y = pointY;
++			} else {
++				double[] c = center(v);
++				x = c[0];
++				y = c[1];
++			}
++			hasPoint = false;
++			pointX = pointY = 0;
++			pendingKind = null;
++			if ("OK".equals(kind)) {
++				okClickRecorded = true;
++				okClickEvent = pendingOkEvent;
++			}
++			pendingOkEvent = null;
++			if (left <= 0)
++				return;
++			StringBuilder b = new StringBuilder();
++			b.append("t=").append(time()).append(" type=").append(kind)
++			 .append(" x=").append(Math.round(x)).append(" y=").append(Math.round(y))
++			 .append(' ').append(viewFields(v))
++			 .append(" handled=").append(handled ? "true" : "false")
++			 .append(" activity=").append(activityOf(v));
++			if (exc != null)
++				b.append(" exc=").append(exceptionText(exc));
++			emit(b.toString());
++		} catch (Throwable t) {
++		}
++	}
++
++	/* native scroll controller: one line per scroll event */
++	public static void scroll(View v, double x, double y, boolean handled) {
++		try {
++			init();
++			if (left <= 0)
++				return;
++			StringBuilder b = new StringBuilder();
++			b.append("t=").append(time()).append(" type=scroll")
++			 .append(" x=").append(Math.round(x)).append(" y=").append(Math.round(y))
++			 .append(' ').append(viewFields(v))
++			 .append(" handled=").append(handled ? "true" : "false")
++			 .append(" activity=").append(activityOf(v));
++			emit(b.toString());
++		} catch (Throwable t) {
++		}
++	}
++
++	/* DpadFocus.traceKey: every key event the remote sends; OK clicks are logged as type=OK when the
++	 * view's performClick() runs (or here when the app consumed the OK without a click), other keys once
++	 * per press (ACTION_DOWN) from the window dispatch. A password/PIN/OTP field hides the event. */
++	public static void key(String where, Object target, KeyEvent e, boolean handled, Object gtkFocus) {
++		try {
++			init();
++			if (e == null)
++				return;
++			Object secret = secretAmong(target, gtkFocus, DpadFocus.current);
++			if (secret != null) {
++				noteSecret(secret);
++				return;
++			}
++			secretNoted = null;
++			int code = e.getKeyCode();
++			int action = e.getAction();
++			if (DpadFocus.isConfirm(code)) {
++				if (action == KeyEvent.ACTION_DOWN) {
++					if (okClickEvent != e) {
++						okClickRecorded = false;
++						okClickEvent = null;
++					}
++					return;
++				}
++				if (action == KeyEvent.ACTION_UP && okClickRecorded && okClickEvent == e) {
++					okClickRecorded = false;
++					okClickEvent = null;
++					return; /* the performClick() of this OK already wrote its line */
++				}
++				okClickRecorded = false;
++				okClickEvent = null;
++			} else if (action != KeyEvent.ACTION_DOWN || (where != null && !where.startsWith("window"))) {
++				return;
++			}
++			if (left <= 0)
++				return;
++			View v = focusView(target, gtkFocus);
++			double[] c = center(v);
++			String kname;
++			try {
++				kname = KeyEvent.keyCodeToString(code);
++			} catch (Throwable t) {
++				kname = Integer.toString(code);
++			}
++			StringBuilder b = new StringBuilder();
++			b.append("t=").append(time()).append(" type=").append(DpadFocus.isConfirm(code) ? "OK" : "key")
++			 .append(" code=").append(kname).append('(').append(code).append(')')
++			 .append(" x=").append(Math.round(c[0])).append(" y=").append(Math.round(c[1]))
++			 .append(' ').append(viewFields(v))
++			 .append(" handled=").append(handled ? "true" : "false")
++			 .append(" activity=").append(activityOf(v));
++			emit(b.toString());
++		} catch (Throwable t) {
++		}
++	}
++
++	/* at most one short note per secret field, without key code or character */
++	public static void noteSecret(Object o) {
++		try {
++			init();
++			if (left <= 0 || !(o instanceof View))
++				return;
++			View v = (View) o;
++			if (v == secretNoted)
++				return;
++			secretNoted = v;
++			StringBuilder b = new StringBuilder();
++			b.append("t=").append(time()).append(" type=key masked=\"***\" note=password-field-input-hidden")
++			 .append(' ').append(viewFields(v))
++			 .append(" activity=").append(activityOf(v));
++			emit(b.toString());
++		} catch (Throwable t) {
++		}
++	}
++
++	public static boolean isSecretFocus(View v) {
++		return isSecretView(v);
++	}
++
++	/* the first of the views that is a password/PIN/OTP field (null when none) */
++	public static Object secretAmong(Object a, Object b, Object c) {
++		if (a instanceof View && isSecretView((View) a))
++			return a;
++		if (b instanceof View && isSecretView((View) b))
++			return b;
++		if (c instanceof View && isSecretView((View) c))
++			return c;
++		return null;
++	}
++
++	private static View focusView(Object target, Object gtkFocus) {
++		if (DpadFocus.current != null)
++			return DpadFocus.current;
++		if (gtkFocus instanceof View)
++			return (View) gtkFocus;
++		if (target instanceof View)
++			return (View) target;
++		return null;
++	}
++
++	/* ---- privacy: what a field is and what may be written ------------------------------------ */
++
++	/* InputType: TYPE_CLASS_TEXT (1) variations PASSWORD 0x80, VISIBLE_PASSWORD 0x90, WEB_PASSWORD 0xe0;
++	 * TYPE_CLASS_NUMBER (2) variation NUMBER_VARIATION_PASSWORD 0x10 */
++	private static boolean inputTypeIsPassword(int type) {
++		int cls = type & 0x0000000f;
++		int variation = type & 0x00000ff0;
++		if (cls == 1 && (variation == 0x80 || variation == 0x90 || variation == 0xe0))
++			return true;
++		if (cls == 2 && variation == 0x10)
++			return true;
++		return false;
++	}
++
++	private static final String[] SECRET_WORDS = {
++		"password", "passwd", "passcode", "pass", "pwd", "pin", "otp", "2fa", "verification",
++		"verify", "secret", "token", "code", "sms", "пароль", "секрет", "код"
++	};
++
++	/* camelCase and non-alphanumerics split into words; a word equal to a short keyword or starting/
++	 * ending with a long one (EditTextPassword, pin_entry, PasswordView) says password/PIN/OTP */
++	private static boolean looksSecret(String s) {
++		if (s == null || s.length() == 0)
++			return false;
++		try {
++			String t = s.replaceAll("([a-z0-9])([A-Z])", "$1 $2").toLowerCase(Locale.US);
++			StringBuilder tok = new StringBuilder();
++			for (int i = 0; i <= t.length(); i++) {
++				char c = i < t.length() ? t.charAt(i) : ' ';
++				if (Character.isLetterOrDigit(c)) {
++					tok.append(c);
++				} else if (tok.length() > 0) {
++					String w = tok.toString();
++					tok.setLength(0);
++					for (String k : SECRET_WORDS) {
++						if (w.equals(k) || (k.length() >= 5 && (w.startsWith(k) || w.endsWith(k))))
++							return true;
++					}
++				}
++			}
++		} catch (Throwable t) {
++		}
++		return false;
++	}
++
++	private static final Pattern DIGITS_CODE = Pattern.compile("[0-9]{4,8}");
++
++	public static boolean isSecretView(View v) {
++		if (v == null)
++			return false;
++		try {
++			String cls = v.getClass().getName();
++			String id = null;
++			try {
++				id = v.getIdName();
++			} catch (Throwable t) {
++			}
++			if (looksSecret(cls) || looksSecret(id))
++				return true;
++			if (v instanceof TextView) {
++				TextView tv = (TextView) v;
++				int type = 0;
++				try {
++					type = tv.getInputType();
++				} catch (Throwable t) {
++				}
++				if (inputTypeIsPassword(type))
++					return true;
++				CharSequence hint = null;
++				try {
++					hint = tv.getHint();
++				} catch (Throwable t) {
++				}
++				String hs = hint == null ? null : hint.toString();
++				if (hs != null && !hs.equals("HINT") && looksSecret(hs))
++					return true;
++				if (tv instanceof EditText) {
++					String text = null;
++					try {
++						CharSequence cs = tv.getText();
++						text = cs == null ? null : cs.toString();
++					} catch (Throwable t) {
++					}
++					if (text != null && DIGITS_CODE.matcher(text).matches()
++					    && ((type & 0x0000000f) == 2 || looksSecret(hs) || looksSecret(cls) || looksSecret(id)))
++						return true;
++				}
++			}
++		} catch (Throwable t) {
++		}
++		return false;
++	}
++
++	private static final String[][] REDACT = {
++		{"<email>",
++		 "(?<![A-Za-z0-9._%+@/-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)*\\.[A-Za-z]{2,}(?![A-Za-z0-9@/])"},
++		{"<token>",
++		 "(?i)\\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\\b"},
++		{"<jwt>",
++		 "\\beyJ[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}\\.[A-Za-z0-9_-]{8,}"},
++		{"<token>",
++		 "(?i)\\b(?:bearer|basic)\\s+[A-Za-z0-9._~+/=-]{8,}"},
++		{"<secret>",
++		 "(?i)(?<![A-Za-z0-9_-])(?:password|passwd|pwd|passcode|pin|otp|secret|token|api[_-]?key|apikey|access[_-]?token|refresh[_-]?token|session[_-]?id|sessionid|auth|authorization|cookie|jwt|signature|e-?mail|login|verification[_-]?code|sms[_-]?code|auth[_-]?code)\\s*[=:]\\s*[^\\s&,;}\\]]{3,}"},
++		{"<url>",
++		 "(?i)(?<![A-Za-z0-9])[a-z][a-z0-9+.-]*://[^\\s\"'<>]*\\?[^\\s\"'<>]+"},
++		{"<token>",
++		 "\\b(?=[A-Za-z0-9_-]*[a-z])(?=[A-Za-z0-9_-]*[A-Z])(?=[A-Za-z0-9_-]*\\d)[A-Za-z0-9_-]{32,}\\b"}
++	};
++	private static Pattern[] redactPatterns;
++
++	/* e-mails and tokens/secrets out of any string before it is written to the trace (or the log) */
++	static String redact(String s) {
++		if (s == null || s.length() == 0)
++			return "";
++		try {
++			if (redactPatterns == null) {
++				Pattern[] p = new Pattern[REDACT.length];
++				for (int i = 0; i < REDACT.length; i++)
++					p[i] = Pattern.compile(REDACT[i][1]);
++				redactPatterns = p;
++			}
++			for (int i = 0; i < redactPatterns.length; i++)
++				s = redactPatterns[i].matcher(s).replaceAll(REDACT[i][0]);
++		} catch (Throwable t) {
++		}
++		return s;
++	}
++
++	private static String safeText(View v, TextView tv) {
++		if (isSecretView(v))
++			return "***";
++		String raw;
++		try {
++			CharSequence cs = tv.getText();
++			raw = cs == null ? null : cs.toString();
++		} catch (Throwable t) {
++			return null;
++		}
++		if (raw == null)
++			return null;
++		try {
++			raw = raw.replaceAll("[\\r\\n\\t]+", " ").replace('"', '\'').trim();
++		} catch (Throwable t) {
++		}
++		if (raw.length() == 0)
++			return null;
++		if (raw.length() > 400)
++			raw = raw.substring(0, 400);
++		raw = redact(raw);
++		if (raw.length() > 120)
++			raw = raw.substring(0, 117) + "...";
++		return raw;
++	}
++
++	private static String viewFields(View v) {
++		if (v == null)
++			return "view=- id=-";
++		String cls, id;
++		try {
++			cls = v.getClass().getName();
++		} catch (Throwable t) {
++			cls = "?";
++		}
++		try {
++			id = v.getIdName();
++			if (id == null || id.length() == 0 || id.equals("NO_ID"))
++				id = "-";
++		} catch (Throwable t) {
++			id = "-";
++		}
++		StringBuilder b = new StringBuilder();
++		b.append("view=").append(cls).append(" id=").append(id);
++		if (v instanceof TextView) {
++			String text = safeText(v, (TextView) v);
++			if (text != null)
++				b.append(" text=\"").append(text).append('"');
++		}
++		return b.toString();
++	}
++
++	private static double[] center(View v) {
++		if (v != null) {
++			try {
++				Rect r = new Rect();
++				if (v.atlGlobalRect(r) && (r.width() > 0 || r.height() > 0))
++					return new double[] { r.left + r.width() / 2.0, r.top + r.height() / 2.0 };
++			} catch (Throwable t) {
++			}
++		}
++		return new double[] { 0, 0 };
++	}
++
++	private static String activityOf(View v) {
++		if (v == null)
++			return "-";
++		try {
++			Context c = v.getContext();
++			for (int i = 0; c != null && i < 16; i++) {
++				if (c instanceof Activity)
++					return c.getClass().getName();
++				if (c instanceof ContextWrapper)
++					c = ((ContextWrapper) c).getBaseContext();
++				else
++					break;
++			}
++		} catch (Throwable t) {
++		}
++		return "-";
++	}
++
++	private static String exceptionText(Throwable t) {
++		String s;
++		try {
++			s = t.toString();
++		} catch (Throwable e) {
++			s = null;
++		}
++		if (s == null)
++			s = t.getClass().getName();
++		s = s.replace('\n', ' ').replace('\r', ' ').replace('\t', ' ');
++		if (s.length() > 240)
++			s = s.substring(0, 237) + "...";
++		return s;
++	}
++}
+diff --git a/src/api-impl/android/view/View.java b/src/api-impl/android/view/View.java
+index b708e77..62f0e13 100644
+--- a/src/api-impl/android/view/View.java
++++ b/src/api-impl/android/view/View.java
+@@ -1388,8 +1388,10 @@ public class View implements Drawable.Callback {
+ 		if (!handled)
+ 			handled = onTouchEvent(event);
+ 
+-		if (handle_gestures && !handled && event.getAction() == MotionEvent.ACTION_UP)
++		if (handle_gestures && !handled && event.getAction() == MotionEvent.ACTION_UP) {
++			android.atl.InputTrace.pointer(event.getRawX(), event.getRawY());
+ 			handled = performClick();
++		}
+ 
+ 		return handled;
+ 	}
+@@ -2553,7 +2555,19 @@ public class View implements Drawable.Callback {
+ 	public void setDuplicateParentStateEnabled(boolean enabled) {}
+ 
+ 	public boolean performClick() {
+-		return callOnClick();
++		/* InputTrace: one line per click, with the first exception the click listener throws (and the
++		 * Activity); InputTrace masks password fields and e-mails/tokens before it writes anything */
++		try {
++			boolean r = callOnClick();
++			android.atl.InputTrace.clickResult(this, r, null);
++			return r;
++		} catch (RuntimeException ex) {
++			android.atl.InputTrace.clickResult(this, false, ex);
++			throw ex;
++		} catch (Error ex) {
++			android.atl.InputTrace.clickResult(this, false, ex);
++			throw ex;
++		}
+ 	}
+ 
+ 	public void playSoundEffect(int soundConstant) {}
+@@ -3276,7 +3290,10 @@ public class View implements Drawable.Callback {
+ 		if (valid) atlTryLong(event);
+ 		atlConfirmHeld = false;
+ 		setPressed(false);
+-		if (valid && !atlLongTaken && on_click_listener != null) performClick();
++		if (valid && !atlLongTaken && on_click_listener != null) {
++			android.atl.InputTrace.okKey(event);
++			performClick();
++		}
+ 		return true;
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/AbsListView.java b/src/api-impl/android/widget/AbsListView.java
+index f5b702d..77a506c 100644
+--- a/src/api-impl/android/widget/AbsListView.java
++++ b/src/api-impl/android/widget/AbsListView.java
+@@ -2375,6 +2375,7 @@ public abstract class AbsListView extends AdapterView<ListAdapter> implements Te
+ 
+ 				final View view = getChildAt(mSelectedPosition - mFirstPosition);
+ 				if (view != null) {
++					android.atl.InputTrace.okKey(event);
+ 					performItemClick(view, mSelectedPosition, mSelectedRowId);
+ 					view.setPressed(false);
+ 				}
+diff --git a/src/api-impl/android/widget/AdapterView.java b/src/api-impl/android/widget/AdapterView.java
+index d9c1e1e..8ec260e 100644
+--- a/src/api-impl/android/widget/AdapterView.java
++++ b/src/api-impl/android/widget/AdapterView.java
+@@ -284,12 +284,23 @@ public abstract class AdapterView<T extends Adapter> extends ViewGroup {
+ 	 */
+ 	public boolean performItemClick(View view, int position, long id) {
+ 		final boolean result;
+-		if (mOnItemClickListener != null) {
+-			mOnItemClickListener.onItemClick(this, view, position, id);
+-			result = true;
+-		} else {
+-			result = false;
++		/* InputTrace: a list item click is a click too (its exception and Activity go to the line) */
++		View target = view != null ? view : this;
++		try {
++			if (mOnItemClickListener != null) {
++				mOnItemClickListener.onItemClick(this, view, position, id);
++				result = true;
++			} else {
++				result = false;
++			}
++		} catch (RuntimeException ex) {
++			android.atl.InputTrace.clickResult(target, false, ex);
++			throw ex;
++		} catch (Error ex) {
++			android.atl.InputTrace.clickResult(target, false, ex);
++			throw ex;
+ 		}
++		android.atl.InputTrace.clickResult(target, result, null);
+ 		return result;
+ 	}
+ 
+diff --git a/src/api-impl/android/widget/TextView.java b/src/api-impl/android/widget/TextView.java
+index 054ee20..85bdfd5 100644
+--- a/src/api-impl/android/widget/TextView.java
++++ b/src/api-impl/android/widget/TextView.java
+@@ -78,6 +78,11 @@ public class TextView extends View {
+ 			if (a.hasValue(com.android.internal.R.styleable.TextView_hint)) {
+ 				setHint(a.getText(com.android.internal.R.styleable.TextView_hint));
+ 			}
++			/* remember android:inputType (a password/PIN field is masked in InputTrace, and EditText passes it
++			 * to the IME); before this getInputType() always returned 0 and setInputType() was a no-op */
++			if (a.hasValue(com.android.internal.R.styleable.TextView_inputType)) {
++				atlInputType = a.getInt(com.android.internal.R.styleable.TextView_inputType, 0);
++			}
+ 
+ 			int ap = a.getResourceId(com.android.internal.R.styleable.TextView_textAppearance, -1);
+ 			if (ap != -1) {
+@@ -479,7 +484,8 @@ public class TextView extends View {
+ 	}
+ 	public final void setLinksClickable(boolean whether) {}
+ 
+-	public void setInputType(int type) {}
++	private int atlInputType;
++	public void setInputType(int type) { atlInputType = type; }
+ 	public void setFilters(InputFilter[] filters) {}
+ 	public void setCursorVisible(boolean visible) {}
+ 	public void setImeOptions(int imeOptions) {}
+@@ -655,7 +661,7 @@ public class TextView extends View {
+ 
+ 	public KeyListener getKeyListener() { return null; }
+ 
+-	public int getInputType() { return 0; }
++	public int getInputType() { return atlInputType; }
+ 
+ 	public final void setTransformationMethod(TransformationMethod method) {}
+ 
+@@ -683,7 +689,8 @@ public class TextView extends View {
+ 		return new BaseMovementMethod();
+ 	}
+ 
+-	public CharSequence getHint() { return "HINT"; }
++	private CharSequence atlHint;
++	public CharSequence getHint() { return atlHint; }
+ 
+ 	public int getMinHeight() { return atlMinHeight; }
+ 	public int getMinWidth() { return atlMinWidth; }
+@@ -762,7 +769,7 @@ public class TextView extends View {
+ 		setCompoundDrawables(left, top, right, bottom);
+ 	}
+ 
+-	public void setHint(CharSequence s) {}
++	public void setHint(CharSequence s) { atlHint = s; }
+ 
+ 	public Drawable[] getCompoundDrawablesRelative() { return new Drawable[] {drawableLeft, drawableTop, drawableRight, drawableBottom}; }
+ 
+@@ -801,7 +808,7 @@ public class TextView extends View {
+ 
+ 	public int getExtendedPaddingTop() { return 0; }
+ 
+-	public void setRawInputType(int type) {}
++	public void setRawInputType(int type) { atlInputType = type; }
+ 
+ 	public TextUtils.TruncateAt getEllipsize() { return null; }
+ 
+diff --git a/src/api-impl/meson.build b/src/api-impl/meson.build
+index 919fa38..0c0c4b5 100644
+--- a/src/api-impl/meson.build
++++ b/src/api-impl/meson.build
+@@ -124,6 +124,7 @@ srcs = [
+ 	'android/atl/ATLTv.java',
+ 	'android/atl/EarlyPackageParser.java',
+ 	'android/atl/DpadFocus.java',
++	'android/atl/InputTrace.java',
+ 	'android/atl/GskCanvas.java',
+ 	'android/atl/SkiaCanvas.java',
+ 	'android/graphics/SkiaPaint.java',
+-- 
+2.47.3
+
