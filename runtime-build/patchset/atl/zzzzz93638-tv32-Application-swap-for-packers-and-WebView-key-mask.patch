@@ -1,0 +1,462 @@
+From 6f0649a620475e55f2eb2f432b2240c117c96ae7 Mon Sep 17 00:00:00 2001
+From: patch-tree <patch-tree@localhost>
+Date: Sat, 2 Jan 2027 20:53:29 +0100
+Subject: [PATCH] 294: packer Application swap (HD AlfaBox) + WebView key
+ masking in InputTrace/KeyTrace
+
+HD AlfaBox (log #190, ATL-39C7C0): the Jiagu stub Application com.hrx0ig.rsl8o.wi4sgmw decrypts all three dexes
+(16.9 MB) and builds the app's real @HiltAndroidApp Application in attachBaseContext, attaches it with
+Application.attach(Context) and swaps it in from its stub onCreate through AOSP internals
+(ContextImpl.setOuterContext, ActivityThread.mInitialApplication / mAllApplications, LoadedApk.mApplication,
+LoadedApk.mApplicationInfo.className). ATL had none of those hooks, so the real Application stayed unattached
+(getApplicationInfo() NPE in FirebaseInitProvider / androidx-startup) and Hilt's Activity check found the stub.
+ATL now provides them and adopts the replacement: Application.attach(Context), ContextImpl.setOuterContext /
+mOuterContext / getOuterContext, ActivityThread.mInitialApplication (static now) + mAllApplications; and
+ATLLoadedApp.adoptSwappedApplication() makes the Application attached to the app's LoadedApk THE application:
+ATLLoadedApp.application, LoadedApk.mApplication, ActivityThread.mInitialApplication / mAllApplications,
+ContextImpl.setOuterContext, Context.this_application, native window and lifecycle callbacks follow it. The
+stub is not kept and ordinary apps (Application == the manifest's class) are untouched.
+
+WebView (Instinct seq 679): a page's own fields have no android:inputType / TextView, so while a WebView (or a
+view inside one) has the focus neither InputTrace nor KeyTrace records a key event - no key code, no character;
+InputTrace writes at most one note `type=key masked="***" note=webview-input-hidden`. DpadFocus.traceKey,
+trace() and the ATL_DPAD_DEBUG logs check isWebViewFocus / webViewAmong too.
+---
+ src/api-impl/android/app/ActivityThread.java | 23 ++++-
+ src/api-impl/android/app/Application.java    | 32 ++++++-
+ src/api-impl/android/app/ContextImpl.java    | 14 +++
+ src/api-impl/android/atl/ATLLoadedApp.java   | 82 +++++++++++++++++-
+ src/api-impl/android/atl/DpadFocus.java      | 19 +++-
+ src/api-impl/android/atl/InputTrace.java     | 91 +++++++++++++++++++-
+ src/api-impl/android/content/Context.java    |  7 ++
+ 7 files changed, 258 insertions(+), 10 deletions(-)
+
+diff --git a/src/api-impl/android/app/ActivityThread.java b/src/api-impl/android/app/ActivityThread.java
+index 5be3f1b..28da7d2 100644
+--- a/src/api-impl/android/app/ActivityThread.java
++++ b/src/api-impl/android/app/ActivityThread.java
+@@ -13,9 +13,13 @@ public class ActivityThread {
+ 	 * ActivityThread singleton (currentActivityThread() builds one on demand),
+ 	 * so sCurrentActivityThread is one such instance. There is no package-manager
+ 	 * binder service, so sPackageManager stays null; use getApplication() for the
+-	 * live Application instead of mInitialApplication. */
++	 * live Application (it follows a packer's Application swap, see ATLLoadedApp).
++	 * mInitialApplication is static and mAllApplications is the AOSP list of the
++	 * process's Applications: HD AlfaBox's packer (log #190) sets mInitialApplication
++	 * to its real Application and replaces its stub inside mAllApplications. */
+ 	private static ActivityThread sCurrentActivityThread = new ActivityThread();
+-	private Application mInitialApplication;
++	private static Application mInitialApplication;
++	private static final java.util.ArrayList<Application> mAllApplications = new java.util.ArrayList<Application>();
+ 	private static IPackageManager sPackageManager;
+ 	public static ActivityThread currentActivityThread() {
+ 		return new ActivityThread();
+@@ -37,6 +41,21 @@ public class ActivityThread {
+ 	public static Application currentApplication() {
+ 		return ATLLoadedApp.getPrimaryApplication().getApplication();
+ 	}
++
++	/* 0.2.294: the single Application of the process is now `replacement` (a packer's stub -> the app's real
++	 * class, HD AlfaBox log #190): keep mInitialApplication and mAllApplications on it, the replaced instance
++	 * removed. ATLLoadedApp.adoptApplication() calls this when it switches to the swapped Application. */
++	public static void atlReplaceApplication(Application replacement, Application previous) {
++		mInitialApplication = replacement;
++		if (previous != null)
++			mAllApplications.remove(previous);
++		if (replacement != null && !mAllApplications.contains(replacement))
++			mAllApplications.add(replacement);
++	}
++
++	public static Application atlGetInitialApplication() {
++		return mInitialApplication;
++	}
+ 	public Application getApplication() {
+ 		return ATLLoadedApp.getPrimaryApplication().getApplication();
+ 	}
+diff --git a/src/api-impl/android/app/Application.java b/src/api-impl/android/app/Application.java
+index 18e8f6f..26c45f2 100644
+--- a/src/api-impl/android/app/Application.java
++++ b/src/api-impl/android/app/Application.java
+@@ -21,8 +21,36 @@ public class Application extends ContextWrapper {
+ 		super.atl_attach_base_context(baseContext);
+ 		if (baseContext instanceof ContextImpl) {
+ 			mLoadedApk = ((ContextImpl)baseContext).atl_loaded_apk();
+-			if (mLoadedApk != null)
+-				mLoadedApk.setApplication(this);
++			if (mLoadedApk != null) {
++				/* 0.2.294: HD AlfaBox's packer attaches the app's real Application class from inside its stub's
++				 * attachBaseContext (Application.attach(Context) -> here, log #190). That one is the Application the
++				 * process keeps; the stub must not take the LoadedApk back. ATLLoadedApp.adoptSwappedApplication()
++				 * then makes it the single Application (ordinary apps: nothing attached yet, so setApplication(this)). */
++				Application attached = mLoadedApk.getApplication();
++				if (attached == null || attached == this)
++					mLoadedApk.setApplication(this);
++			}
++		}
++	}
++
++	/* AOSP hidden (package-private there): Instrumentation.newApplication ends with app.attach(context).
++	 * HD AlfaBox's packer (log #190) builds the app's real Application class itself and calls attach(Context)
++	 * on it reflectively, so the real Instance gets the base context; ATL had only atl_attach_base_context(). */
++	public void attach(Context context) {
++		atl_attach_base_context(context);
++	}
++
++	/* 0.2.294: a packer swapped this Application for the app's real one (HD AlfaBox, log #190). Callbacks that
++	 * were registered on the replaced instance (ATLMemory) move to the one that stays, so Activity lifecycle
++	 * dispatch still reaches them. */
++	public void atl_take_over_lifecycle_callbacks(Application previous) {
++		if (previous == null || previous == this)
++			return;
++		synchronized (activityLifecycleCallbacks) {
++			for (ActivityLifecycleCallbacks c : previous.collectActivityLifecycleCallbacks()) {
++				if (!activityLifecycleCallbacks.contains(c))
++					activityLifecycleCallbacks.add(c);
++			}
+ 		}
+ 	}
+ 
+diff --git a/src/api-impl/android/app/ContextImpl.java b/src/api-impl/android/app/ContextImpl.java
+index d885e5c..6cf23dc 100644
+--- a/src/api-impl/android/app/ContextImpl.java
++++ b/src/api-impl/android/app/ContextImpl.java
+@@ -60,6 +60,11 @@ public final class ContextImpl extends Context {
+ 	 */
+ 	@UnsupportedAppUsage
+ 	private final LoadedApk mPackageInfo;
++	/* AOSP hidden field and methods: the outer Context of this base context is its Application (LoadedApk.makeApplication
++	 * / ActivityThread call setOuterContext(app) on Android before Application.onCreate). HD AlfaBox's packer (log #190)
++	 * swaps its stub Application for the app's real one through ContextImpl.setOuterContext(real); ATL had neither the
++	 * field nor the method, so that reflection threw NoSuchMethodException and the swap stopped there. */
++	private Context mOuterContext;
+ 	/**
+ 	 * While not being part of the official Android API, some applications use it to reset/reload the theme in the context.
+ 	 */
+@@ -127,6 +132,15 @@ public final class ContextImpl extends Context {
+ 		return atl_loaded_app.pkg.applicationInfo;
+ 	}
+ 
++	/* AOSP ContextImpl.setOuterContext(Context) / getOuterContext() (hidden; public here so android.atl can call it) */
++	public void setOuterContext(Context context) {
++		this.mOuterContext = context;
++	}
++
++	public Context getOuterContext() {
++		return this.mOuterContext;
++	}
++
+ 	@Override
+ 	public void setTheme(int resId) {
+ 		mThemeResource = resId;
+diff --git a/src/api-impl/android/atl/ATLLoadedApp.java b/src/api-impl/android/atl/ATLLoadedApp.java
+index d68772c..218416b 100644
+--- a/src/api-impl/android/atl/ATLLoadedApp.java
++++ b/src/api-impl/android/atl/ATLLoadedApp.java
+@@ -2,9 +2,11 @@ package android.atl;
+ 
+ import android.annotation.NonNull;
+ import android.app.Activity;
++import android.app.ActivityThread;
+ import android.app.AppComponentFactory;
+ import android.app.Application;
+ import android.app.ContextImpl;
++import android.app.LoadedApk;
+ import android.app.Service;
+ import android.content.*;
+ import android.content.pm.PackageManager;
+@@ -178,7 +180,7 @@ public final class ATLLoadedApp {
+ 
+ 	public Application getApplicationUnsafe() throws ReflectiveOperationException {
+ 		if (this.application != null)
+-			return application;
++			return this.adoptSwappedApplication();
+ 		final String applicationClassName = pkg.applicationInfo.className;
+ 		synchronized (this.init_lock) {
+ 			if (application != null)
+@@ -221,7 +223,7 @@ public final class ATLLoadedApp {
+ 			} catch (Exception ignore) {
+ 			}
+ 		}
+-		return application;
++		return this.adoptSwappedApplication();
+ 	}
+ 
+ 	/* call Application.onCreate() in AOSP
+@@ -255,6 +257,82 @@ public final class ATLLoadedApp {
+ 			System.err.println("ATLLoadedApp: Application.onCreate() threw, continuing: " + t);
+ 			t.printStackTrace();
+ 		}
++		/* 0.2.294: HD AlfaBox's stub Application.onCreate swaps the app's real Application in (LoadedApk.mApplication,
++		 * ActivityThread.mInitialApplication, then real.onCreate()); ATL follows it here at once. */
++		this.adoptSwappedApplication();
++	}
++
++	/* 0.2.294 - packer Application swap (HD AlfaBox, log #190).
++	 * The manifest declares the packer's stub Application (com.hrx0ig.rsl8o.wi4sgmw), so ATL instantiates that.
++	 * In its attachBaseContext the packer decrypts the app, builds the app's real Application class (here a
++	 * @HiltAndroidApp, which Hilt's ActivityComponentManager requires in getApplication()) and attaches it with
++	 * Application.attach(Context), i.e. the app's real Application is attached to this app's LoadedApk while the
++	 * stub is still attaching (Application.atl_attach_base_context then keeps that one as LoadedApk.mApplication).
++	 * On a phone the stub's onCreate would swap it in the rest of the way (ContextImpl.setOuterContext(real),
++	 * ActivityThread.mInitialApplication = real, ActivityThread.mAllApplications add(real)/remove(stub),
++	 * LoadedApk.mApplication = real, LoadedApk.mApplicationInfo.className = real's name, real.onCreate()); ATL
++	 * has those hooks too (ContextImpl.setOuterContext, ActivityThread.mInitialApplication / mAllApplications),
++	 * so a packer that swaps later from its stub's onCreate is followed as well.
++	 *
++	 * ATL adopts the replacement: when the Application attached to this app's LoadedApk is no longer the instance
++	 * ATL created (or, for the primary app, ActivityThread.mInitialApplication says otherwise), the real
++	 * Application becomes THE application: getApplication() returns it from then on (and so do
++	 * Activity.getApplication(), ContentProvider.getContext(), Context.getApplicationContext() and
++	 * ActivityThread.getApplication()), the stub is replaced in LoadedApk / ActivityThread / ContextImpl and its
++	 * native window and registered lifecycle callbacks move over. This happens right after attachBaseContext,
++	 * so the ContentProviders (FirebaseInitProvider, androidx-startup) and Hilt see the real Application with a
++	 * valid getApplicationInfo(). Nothing changes for an ordinary app: its Application is still
++	 * LoadedApk.mApplication (its own class, as the manifest says), so no swap is made. */
++	private Application adoptSwappedApplication() {
++		Application current = this.application;
++		if (current == null || application_attaching)
++			return current;
++		Application replacement = null;
++		try {
++			LoadedApk apk = current.mLoadedApk;
++			if (apk != null)
++				replacement = apk.getApplication();
++		} catch (Throwable t) {
++		}
++		if (replacement == null && this == primary_application) {
++			try {
++				replacement = ActivityThread.atlGetInitialApplication();
++			} catch (Throwable t) {
++			}
++		}
++		if (replacement == null || replacement == current)
++			return current;
++		return this.adoptApplication(replacement, current);
++	}
++
++	private synchronized Application adoptApplication(Application replacement, Application previous) {
++		if (this.application != previous)
++			return this.application;
++		try {
++			Slog.i(TAG, "Application swap: " + previous.getClass().getName() + " -> "
++			     + replacement.getClass().getName());
++			ContextImpl base = null;
++			try {
++				if (previous.getBaseContext() instanceof ContextImpl)
++					base = (ContextImpl) previous.getBaseContext();
++			} catch (Throwable t) {
++			}
++			if (replacement.native_window == 0)
++				replacement.native_window = previous.native_window;
++			replacement.atl_take_over_lifecycle_callbacks(previous);
++			LoadedApk apk = previous.mLoadedApk != null ? previous.mLoadedApk : replacement.mLoadedApk;
++			if (apk != null)
++				apk.setApplication(replacement);
++			if (base != null)
++				base.setOuterContext(replacement);
++			ActivityThread.atlReplaceApplication(replacement, previous);
++			Context.atl_set_application(replacement);
++			this.pkg.applicationInfo.className = replacement.getClass().getName();
++			this.application = replacement;
++		} catch (Throwable t) {
++			Slog.w(TAG, "Application swap could not be adopted", t);
++		}
++		return this.application;
+ 	}
+ 
+ 	public Class<?> loadClass(String name) throws ClassNotFoundException {
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index 8cbb4f2..c40540a 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -227,6 +227,10 @@ public final class DpadFocus {
+ 		 * written to KeyTrace - the trace is sent in the log (Instinct, seq 653) */
+ 		if (InputTrace.isSecretFocus(current))
+ 			return;
++		/* a WebView has the focus: its page fields cannot be recognised as password fields, so no key
++		 * code or character goes to KeyTrace either (Instinct, seq 679) */
++		if (InputTrace.isWebViewFocus(current))
++			return;
+ 		if (--traceLeft == 0)
+ 			s += " (KeyTrace budget used up)";
+ 		Log.i("KeyTrace", s);
+@@ -247,6 +251,14 @@ public final class DpadFocus {
+ 			InputTrace.noteSecret(secret);
+ 			return;
+ 		}
++		/* a WebView (or a view inside one) has the focus: suppress the key event completely in BOTH traces
++		 * too (no key code, no character); InputTrace writes at most one short note without key data
++		 * (Instinct, seq 679) */
++		Object webview = InputTrace.webViewAmong(target, gtkFocus, current);
++		if (webview != null) {
++			InputTrace.noteWebView(webview);
++			return;
++		}
+ 		try {
+ 			InputTrace.key(where, target, e, handled, gtkFocus);
+ 		} catch (RuntimeException ex) {
+@@ -503,7 +515,8 @@ public final class DpadFocus {
+ 	private static boolean dispatchToFocused1(KeyEvent e) {
+ 		lastDispatched = e;
+ 		remember();
+-		if (DEBUG && e.getAction() == KeyEvent.ACTION_DOWN && !InputTrace.isSecretFocus(current))
++		if (DEBUG && e.getAction() == KeyEvent.ACTION_DOWN && !InputTrace.isSecretFocus(current)
++		    && !InputTrace.isWebViewFocus(current))
+ 			Log.i(TAG, "activity key " + e.getKeyCode() + " current " + current);
+ 		View v = current;
+ 		if (v == null || !keyable(v) || keyThroughGtk(v, e.getKeyCode()))
+@@ -529,7 +542,7 @@ public final class DpadFocus {
+ 				h = v.dispatchKeyEvent(e); /* OnKeyListener, onKeyDown/onKeyUp (OK clicks) */
+ 			if (v.atlInnerFocus())
+ 				scheduleInner(); /* Compose moved its own focus: the frame follows */
+-			if (DEBUG && !InputTrace.isSecretFocus(v))
++			if (DEBUG && !InputTrace.isSecretFocus(v) && !InputTrace.isWebViewFocus(v))
+ 				Log.i(TAG, "key " + e.getKeyCode() + "/" + e.getAction() + " -> " + v.getClass().getName() + ": " + h);
+ 			if (traceLeft > 0)
+ 				trace("focused " + e.getKeyCode() + "/" + e.getAction() + " " + name(v) + " -> " + h);
+@@ -726,7 +739,7 @@ public final class DpadFocus {
+ 	private static boolean unhandled1(Object target, KeyEvent e) {
+ 		int code = e.getKeyCode(), d = dir(code);
+ 		boolean down = e.getAction() == KeyEvent.ACTION_DOWN;
+-		if (DEBUG)
++		if (DEBUG && InputTrace.webViewAmong(target, null, current) == null)
+ 			Log.i(TAG, "unhandled key " + code + "/" + e.getAction() + " target " + (target != null ? target.getClass().getName() : null) + " current " + current);
+ 		boolean tab = code == KeyEvent.KEYCODE_TAB;
+ 		if (d == 0 && !isConfirm(code) && !tab)
+diff --git a/src/api-impl/android/atl/InputTrace.java b/src/api-impl/android/atl/InputTrace.java
+index aac9ec1..6cdb87a 100644
+--- a/src/api-impl/android/atl/InputTrace.java
++++ b/src/api-impl/android/atl/InputTrace.java
+@@ -27,7 +27,10 @@ import java.util.regex.Pattern;
+  *  - e-mails and tokens/secrets are replaced in the view text, the exception and the whole line;
+  *  - key events are not recorded while a password/PIN/OTP field has the focus (DpadFocus.traceKey
+  *    and trace() skip KeyTrace too, so no key code and no character can rebuild the input);
+- *    at most one short note without key code or character is written when such a field is focused. */
++ *    at most one short note without key code or character is written when such a field is focused.
++ *  - a WebView (or a view inside one) with the focus is treated the same way (Instinct seq 679): a page's
++ *    fields have no inputType to recognise, so NO key event is recorded in InputTrace or KeyTrace at all
++ *    (no key code, no character; at most one note `type=key masked="***" note=webview-input-hidden`). */
+ public final class InputTrace {
+ 	private static final String TAG = "InputTrace";
+ 	private static final int DEFAULT_LINES = 4000;
+@@ -190,6 +193,14 @@ public final class InputTrace {
+ 				return;
+ 			}
+ 			secretNoted = null;
++			/* a WebView (or a view inside one) has the focus: the page's fields have no inputType, so no key
++			 * event is written at all - no key code, no character (Instinct seq 679) */
++			Object webview = webViewAmong(target, gtkFocus, DpadFocus.current);
++			if (webview != null) {
++				noteWebView(webview);
++				return;
++			}
++			webViewNoted = null;
+ 			int code = e.getKeyCode();
+ 			int action = e.getAction();
+ 			if (DpadFocus.isConfirm(code)) {
+@@ -266,6 +277,84 @@ public final class InputTrace {
+ 		return null;
+ 	}
+ 
++	/* ---- WebView (Instinct seq 679) ------------------------------------------------------------------
++	 * A web page's own fields (a login form, a one-time code) have no android:inputType and no TextView, so
++	 * the password/PIN/OTP checks above cannot recognise them. While a WebView (or a view inside one) has
++	 * the focus, neither InputTrace nor KeyTrace records a key event: no key code, no character; at most
++	 * one short note per WebView, without key data. ---------------------------------------------------- */
++
++	/* a WebView by class name or inheritance: android.webkit.WebView itself, a subclass with any name, or a
++	 * class called ...WebView */
++	private static boolean webViewClass(Class<?> c) {
++		for (int i = 0; c != null && i < 32; i++) {
++			String n;
++			try {
++				n = c.getName();
++			} catch (Throwable t) {
++				return false;
++			}
++			if (n.equals("android.webkit.WebView") || n.equals("WebView") || n.endsWith(".WebView"))
++				return true;
++			c = c.getSuperclass();
++		}
++		return false;
++	}
++
++	/* the view is a WebView or sits inside one (walks up the parents) */
++	public static boolean isWebViewView(View v) {
++		if (v == null)
++			return false;
++		try {
++			if (v instanceof android.webkit.WebView)
++				return true;
++			int depth = 0;
++			for (View cur = v; cur != null && depth < 64; depth++) {
++				if (webViewClass(cur.getClass()))
++					return true;
++				Object p = cur.getParent();
++				cur = p instanceof View ? (View) p : null;
++			}
++		} catch (Throwable t) {
++		}
++		return false;
++	}
++
++	public static boolean isWebViewFocus(View v) {
++		return isWebViewView(v);
++	}
++
++	/* the first of the views that is (inside) a WebView (null when none) */
++	public static Object webViewAmong(Object a, Object b, Object c) {
++		if (a instanceof View && isWebViewView((View) a))
++			return a;
++		if (b instanceof View && isWebViewView((View) b))
++			return b;
++		if (c instanceof View && isWebViewView((View) c))
++			return c;
++		return null;
++	}
++
++	private static View webViewNoted;
++
++	/* at most one short note per WebView, without key code or character */
++	public static void noteWebView(Object o) {
++		try {
++			init();
++			if (left <= 0 || !(o instanceof View))
++				return;
++			View v = (View) o;
++			if (v == webViewNoted)
++				return;
++			webViewNoted = v;
++			StringBuilder b = new StringBuilder();
++			b.append("t=").append(time()).append(" type=key masked=\"***\" note=webview-input-hidden")
++			 .append(' ').append(viewFields(v))
++			 .append(" activity=").append(activityOf(v));
++			emit(b.toString());
++		} catch (Throwable t) {
++		}
++	}
++
+ 	private static View focusView(Object target, Object gtkFocus) {
+ 		if (DpadFocus.current != null)
+ 			return DpadFocus.current;
+diff --git a/src/api-impl/android/content/Context.java b/src/api-impl/android/content/Context.java
+index 7bd9e19..0c5265f 100644
+--- a/src/api-impl/android/content/Context.java
++++ b/src/api-impl/android/content/Context.java
+@@ -174,6 +174,13 @@ public abstract class Context {
+ 		return application;
+ 	}
+ 
++	/* 0.2.294: a packer swapped the Application for the app's real one (HD AlfaBox, log #190). Native code reads
++	 * the context from this_application (actions, unified push, content helpers); ATLLoadedApp.adoptApplication
++	 * calls this so it points at the single Application that stays. */
++	public static void atl_set_application(Application application) {
++		this_application = application;
++	}
++
+ 	public Context() {
+ 		/* not "+ this": a subclass's toString() runs before its constructor (mParticle
+ 		 * ApplicationContextWrapper.toString() delegates to a field that is still null -> NPE in Application.<init>) */
+-- 
+2.47.3
+
