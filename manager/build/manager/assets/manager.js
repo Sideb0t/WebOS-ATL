@@ -176,6 +176,16 @@ function selfUpdCard(u){const e=$('selfupd');if(!u){e.innerHTML='';return}
 async function selfUpdCheck(){const j=await api('/api/self-update-check','{}');try{selfUpdCard(JSON.parse(j.msg))}catch(e){}refresh()}
 function selfUpdInstall(){const warn=LANG=='uk'?'Оновити ATL WebOS зараз? Менеджер перезапуститься, застосунки і дані лишаться.':'Update ATL WebOS now? The manager restarts, apps and data stay.';
  if(confirm(warn))run('/api/self-update-install',JSON.stringify({confirm:true}),null,t('working'))}
+function hotUpdCard(u){const e=$('hotupd');if(!e)return;if(!u){e.innerHTML='';return}
+ let h='<div class=row2><span class=lbl>'+(LANG=='uk'?'Гаряче оновлення':'Hot update')+'</span><span>'+esc(u.current||'?')+(u.latest?' &middot; '+esc(u.latest):'')+(u.checking?' &middot; '+(LANG=='uk'?'перевіряю...':'checking...'):'')+'</span></div>';
+ if(u.update)h+='<div class=msg ok>'+(LANG=='uk'?'Є підписане оновлення ':'Signed update available ')+esc(u.latest)+'</div>'+(u.notes?'<div class=hint>'+esc(u.notes)+'</div>':'')+'<div class=hint>'+(LANG=='uk'?'Ed25519-підпис, лише файли з дозволеного списку. Після встановлення перезапусти ATL WebOS.':'Ed25519-signed, allowlisted files only. Restart ATL WebOS after installing.')+'</div><div class=btns><button onclick="hotUpdApply(\''+esc(u.latest||'')+'\')">'+(LANG=='uk'?'Встановити оновлення':'Install update')+'</button></div>';
+ else if(u.error)h+='<div class=hint>'+esc(u.error)+'</div>';
+ else if(u.latest&&!u.checking)h+='<div class=hint>'+(LANG=='uk'?'Гарячих оновлень немає.':'No hot updates.')+'</div>';
+ h+='<div class=btns><button class=ghost onclick="hotUpdCheck()">'+(LANG=='uk'?'Перевірити оновлення зараз':'Check updates now')+'</button></div>';
+ e.innerHTML=h}
+async function hotUpdCheck(){const j=await api('/api/hotupdate/check','{}');try{hotUpdCard(JSON.parse(j.msg))}catch(e){}refresh()}
+function hotUpdApply(v){const warn=LANG=='uk'?('Встановити підписане гаряче оновлення '+v+'? Файли менеджера оновляться, новий код запрацює після перезапуску ATL WebOS.'):('Install signed hot update '+v+'? Manager files are updated; the new code runs after ATL WebOS restarts.');
+ if(confirm(warn))run('/api/hotupdate/apply',JSON.stringify({confirm:true,version:v}),null,t('working'))}
 async function sendLog(id){const m=$(id=='all'?'rmsg':'logmsg_'+id.replace(/\./g,'_'));if(m){m.textContent='Надсилаю лог...';m.className='msg'}
  try{const j=await api('/api/send-log',JSON.stringify({id:id}));let r={};try{r=JSON.parse(j.msg)}catch(e){}
   if(m){m.className='msg '+(j.ok?'ok':'err');m.innerHTML=esc(r.msg||j.msg||'')+((r.urls&&r.urls.length)?r.urls.map((u,i)=>' <a href="'+esc(u)+'" target=_blank style="color:var(--acc)">частина '+(i+1)+'</a>').join(''):(r.url?' <a href="'+esc(r.url)+'" target=_blank style="color:var(--acc)">лог</a>':''))+(r.issue_url?' <a href="'+esc(r.issue_url)+'" target=_blank style="color:var(--acc)">Створити GitHub issue (публічно, Submit)</a>':'')}}
@@ -247,7 +257,7 @@ function diagCard(d){if(!d||!d.lights)return '<div class=empty>Loading...</div>'
 let _ver='',_lost=false;async function refresh(){let s;try{s=await (await fetch('/api/state',{cache:'no-store'})).json()}catch(e){_lost=true;$('log').textContent='менеджер перезапускається, сторінка повернеться сама…';return}if(_lost||(_ver&&s.version&&s.version!=_ver)){location.reload();return}_ver=s.version||_ver;
  if(s.auth===false){location.reload();return}
  $('log').textContent=s.status||'';if(s.busy&&!busy){prog(true,'Busy: '+s.busy)}else if(!s.busy&&busy&&!$('go').disabled){prog(false)}
- $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);autologCard(s.autolog);relayCard(s.relay);ownRemoteCard(s.own_remote);
+ $('storage').innerHTML=storageCard(s.storage);window._apps=s.apps;$('catalog').innerHTML=catalogCard(s.catalog,s.updates);pendingCard(s.pending_installs);ipkCard(s.staged_ipk);$('diag').innerHTML=diagCard(s.diagnostics);if(s.tv_network)$('tvnet').textContent='ТВ MAC '+(s.tv_network.mac||'?')+' · IP '+(s.tv_network.ip||'?');alfaCard(s.alfabox);selfUpdCard(s.self_update);hotUpdCard(s.hotupdate);autologCard(s.autolog);relayCard(s.relay);ownRemoteCard(s.own_remote);
  const plugs=s.plugins||[];const pk=JSON.stringify(plugs);if(pk!==lastPlugins){lastPlugins=pk;if($('drmplugins'))$('drmplugins').innerHTML=drmCard(plugs)}
  if(s.general&&s.general.uilang&&s.general.uilang!=LANG){LANG=s.general.uilang;applyLang();last='';lastGen=''}
  if(s.general){const gk=JSON.stringify(s.general);if(gk!==lastGen){lastGen=gk;$('genbody').innerHTML=genCard(s.general)}}

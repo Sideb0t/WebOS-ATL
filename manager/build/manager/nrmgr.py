@@ -9,6 +9,21 @@ runtime (<manager>/rt). The IPK is built here and installed with appInstallServi
 Problem reports (report.py): each app's card has "Get report" (a zip of its last 3 runs' logs, private details
 blanked), "Copy summary" and an "Extra logging" switch (stays on until turned off); the TV window shows a QR code of the page (run/qr.png).
 """
+import os as _os
+import sys as _sys
+# 291: signed hot-update healthcheck guard. Runs before the rest of the manager imports so a
+# hot-updated file that fails to import is rolled back from .hotupd_bak/ and the restored
+# manager is re-executed instead of leaving the TV without a working manager.
+_BIN_DIR = _os.path.dirname(_os.path.abspath(__file__))
+try:
+    if _BIN_DIR not in _sys.path:
+        _sys.path.insert(0, _BIN_DIR)
+    import hotupdate as _hotupdate_boot
+    if _hotupdate_boot.boot_recover(manager_dir=_BIN_DIR,
+                                    run_dir=_os.path.join(_os.path.dirname(_BIN_DIR), "run")):
+        _os.execv(_sys.executable, [_sys.executable] + _sys.argv)
+except Exception:
+    pass
 import concurrent.futures
 import errno
 import hashlib
@@ -46,6 +61,7 @@ import report  # noqa: E402
 import drm_plugins  # noqa: E402
 import jail_config  # noqa: E402
 import storage_files  # noqa: E402
+import hotupdate  # noqa: E402
 import tv_lights  # noqa: E402
 import wrapper_ipk  # noqa: E402
 from storage_files import ART_CACHE  # noqa: E402
@@ -81,7 +97,7 @@ _pin_lock = threading.Lock()
 lock = threading.Lock()
 _report_lock = threading.Lock()
 busy = {"what": ""}
-NAMES = {"self_update_install": "updating ATL WebOS", "send_log": "sending the log", "ipk_from_url": "downloading an IPK", "ipk_install": "installing an IPK", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover", "set_startup": "preparing an app's startup code", "install_plugin": "installing a DRM plugin", "remove_plugin": "removing a DRM plugin"}
+NAMES = {"self_update_install": "updating ATL WebOS", "hotupdate_apply": "installing a hot update", "send_log": "sending the log", "ipk_from_url": "downloading an IPK", "ipk_install": "installing an IPK", "from_url": "installing from a link", "from_upload": "installing an uploaded APK", "remove_app": "removing an app", "rebuild_app": "updating an app", "storage_move": "moving storage", "claim_usb_drive": "claiming a USB drive", "remove_all_apps": "removing all apps", "remove_legacy": "removing a leftover", "set_startup": "preparing an app's startup code", "install_plugin": "installing a DRM plugin", "remove_plugin": "removing a DRM plugin"}
 
 
 def log(*a):
@@ -4306,6 +4322,58 @@ def self_update_install(confirm):
     status("встановлюю оновлення ATL WebOS %s: менеджер може перезапуститися, сторінка повернеться сама" % st["latest"])
     return ipk_install(staged_ipk()["sha256"])
 
+# ---------------------------------------------------------------- signed hot update (291)
+# Owner request 2027-01-02 (Pachat seq 543): Ed25519-signed fail-closed hot update of the
+# manager Python/UI files, so a small fix ships without a 100 MB IPK. The manifest is signed with
+# the private key kept OUTSIDE the repo; only the 32-byte public key is embedded in hotupdate.py.
+# Check shows version+notes on the page; nothing is applied without the owner's explicit confirm.
+HOTUPD_DIR = os.path.join(D, "bin")
+_hotupd_cache = {"t": 0, "state": None, "checking": False}
+
+def hotupdate_check():
+    """Check the signed hot-update manifest (fail-closed); never raises."""
+    try:
+        st = hotupdate.check(manager_dir=HOTUPD_DIR, run_dir=RUN)
+    except Exception as e:
+        st = {"ok": False, "update": False, "current": hotupdate.current_version(HOTUPD_DIR, RUN),
+              "latest": "", "error": "помилка перевірки: %s" % str(e)[:140]}
+    _hotupd_cache.update(t=time.time(), state=st, checking=False)
+    if st.get("update"):
+        status("гаряче оновлення менеджера %s доступне (у тебе %s): відкрий сторінку і підтвердь встановлення"
+               % (st.get("latest"), st.get("current")))
+    return st
+
+def hotupdate_state(force=False):
+    """Cached check result for the page; first call starts a background check so /api/state
+    never waits on the network (same pattern as self_update_state)."""
+    if not force and _hotupd_cache["state"] is not None:
+        return _hotupd_cache["state"]
+    if not force:
+        if not _hotupd_cache["checking"]:
+            _hotupd_cache["checking"] = True
+            threading.Thread(target=hotupdate_check, daemon=True).start()
+        return {"ok": True, "update": False, "current": hotupdate.current_version(HOTUPD_DIR, RUN),
+                "latest": "", "checking": True}
+    return hotupdate_check()
+
+def hotupdate_apply(confirm, expected_version=""):
+    """Owner-confirmed apply: re-verifies the signed manifest, stages, py_compiles, backs up and
+    swaps atomically; a pending healthcheck marker is written for the next start."""
+    if confirm is not True:
+        return False, "потрібне підтвердження оновлення"
+    try:
+        res = hotupdate.apply(manager_dir=HOTUPD_DIR, run_dir=RUN,
+                              expected_version=str(expected_version or "") or None)
+    except hotupdate.HotUpdateError as e:
+        log("hotupdate rejected:", str(e)[:200])
+        return False, str(e)[:300]
+    except Exception as e:
+        log("hotupdate apply failed", repr(e)[:200])
+        return False, "гаряче оновлення не вдалося: %s" % str(e)[:160]
+    _hotupd_cache.update(t=0, state=None, checking=False)
+    status("гаряче оновлення %s застосовано: перезапусти ATL WebOS, щоб новий код запрацював" % res.get("version"))
+    return True, json.dumps(res, ensure_ascii=False)
+
 # Send log: a redacted crash log Muse can read. There is no token on the TV (embedding one would
 # hand it to anyone with the IPK), so a GitHub issue/gist cannot be created silently from here.
 # One tap therefore tries anonymous, expiring uploads first (dpaste 7 days, envs.sh ~14 days,
@@ -4705,12 +4773,49 @@ def autolog_optin(accept):
     _optin_save(st); set_general(logsend="on" if accept else "off")
     status("авто-лог увімкнено: після закриття кожного застосунку і оновлень сам, тільки номер" if accept else "авто-лог вимкнено")
     return True,("Авто-лог увімкнено. Після закриття кожного застосунку або оновлення лог піде сам, на екрані тільки номер." if accept else "Добре, авто-лог не надсилаю і більше не питаю.")
+AUTO_LOGSEND_MAX_TRIES = 5      # after this many complete upload failures give up (no spam)
+AUTO_LOGSEND_BACKOFF = 30       # first retry delay (s), doubles per failure, capped at 1 h
+
+def _auto_log_upload_ok(ok, msg):
+    """291: an auto-sent log counts as handled ONLY if it really reached a host: status done, or
+    partial with uploaded_parts >= 1. A complete failure (status failed / ok False) is NOT
+    handled and stays unmarked so it retries cleanly with backoff."""
+    if ok is False or ok == 0:
+        return False
+    try:
+        r = json.loads(msg)
+    except Exception:
+        return bool(ok)  # legacy sender returning (True, plain text)
+    if not isinstance(r, dict):
+        return bool(ok)
+    st = r.get("status")
+    if st == "failed":
+        return False
+    if st == "done":
+        return True
+    if st == "partial":
+        try:
+            return int(r.get("uploaded_parts") or len(r.get("urls") or [])) >= 1
+        except (TypeError, ValueError):
+            return False
+    up = r.get("uploaded_parts")
+    if up is not None:
+        try:
+            return int(up) >= 1
+        except (TypeError, ValueError):
+            return False
+    if r.get("urls"):
+        return True
+    return bool(ok)
+
 def _auto_send(appid,why,sender):
     r=sender(appid); ok,msg=r if isinstance(r,tuple) else (True,""); number=""
     try: number=str(json.loads(msg).get("number") or "")
     except Exception: pass
-    if ok and number: status(_sendlog_done_line(ok,msg)+" (%s)"%why)
-    return 1 if ok else 0
+    done=bool(_auto_log_upload_ok(ok,msg))
+    if done and number: status(_sendlog_done_line(ok,msg)+" (%s)"%why)
+    elif not done: log("auto logsend failed (%s), will retry with backoff"%why, str(msg)[:140])
+    return 1 if done else 0
 
 
 # ---- Muse control relay: secure outbound only, TV-OK consent, revocable, no unauthenticated ----
@@ -4915,7 +5020,10 @@ def relay_loop():
 
 def auto_logsend_once(sender=send_log):
     """Auto log after crashes/updates. One-time opt-in: first event only asks (page banner),
-    nothing sent. After accept: sends itself, TV/status shows number only, no Submit/button."""
+    nothing sent. After accept: sends itself, TV/status shows number only, no Submit/button.
+    291: a run/update is marked handled ONLY after the upload succeeded (status done, or partial
+    with >= 1 part uploaded). A complete failure stays unmarked and retries with exponential
+    backoff (AUTO_LOGSEND_BACKOFF doubling, max 1 h) up to AUTO_LOGSEND_MAX_TRIES attempts."""
     st=autolog_state(); ver=manager_version()
     updated=bool(st["last_version"] and st["last_version"]!=ver)
     if st["last_version"]!=ver:
@@ -4925,7 +5033,35 @@ def auto_logsend_once(sender=send_log):
         seen = json.load(open(stamp_path))
     except (OSError, ValueError):
         seen = {}
+    retry_path = os.path.join(RUN, "logsend-auto-retry.json")
+    try:
+        retry = json.load(open(retry_path))
+    except (OSError, ValueError):
+        retry = {}
+    if not isinstance(retry, dict):
+        retry = {}
+    now = time.time()
     sent = 0
+    def attempt(rk, mark_key, mark_val, appid, why):
+        nonlocal sent
+        rs = retry.get(rk) if isinstance(retry.get(rk), dict) else {}
+        tries = int(rs.get("tries") or 0)
+        if now < float(rs.get("next") or 0):
+            return False  # still in backoff: leave unmarked, do not hammer hosts
+        if _auto_send(appid, why, sender):
+            seen[mark_key] = mark_val
+            retry.pop(rk, None)
+            sent += 1
+            return True
+        tries += 1
+        if tries >= AUTO_LOGSEND_MAX_TRIES:
+            seen[mark_key] = mark_val
+            retry.pop(rk, None)
+            log("auto logsend: giving up after %d failed tries (%s)" % (tries, why))
+        else:
+            delay = min(3600, AUTO_LOGSEND_BACKOFF * (2 ** (tries - 1)))
+            retry[rk] = {"tries": tries, "next": now + delay, "why": why}
+        return False
     for a in installed():
         pairs = report.last_runs(os.path.join(APPS, a["id"], "run"), n=1)
         if not pairs or not pairs[0][1]:
@@ -4940,19 +5076,22 @@ def auto_logsend_once(sender=send_log):
         if a["id"] not in seen and not crashed:
             seen[a["id"]] = key; continue
         if seen.get(a["id"]) != key:
-            seen[a["id"]] = key
-            if st["enabled"]: sent += _auto_send(a["id"],("збій " if crashed else "закрито ")+a["title"],sender)
+            if st["enabled"]: attempt("app:" + key, a["id"], key, a["id"], ("збій " if crashed else "закрито ")+a["title"])
             elif not st["asked"] and not st["pending"]:
                 st["pending"]=("збій: " if crashed else "закрито: ")+a["title"]; _optin_save(st)
                 status("застосунок закрито. Увімкнути авто-лог? Один раз на сторінці менеджера.")
     if updated:
         if st["enabled"] and seen.get("_update")!=ver:
-            seen["_update"]=ver; sent+=_auto_send("all","оновлення "+ver,sender)
+            attempt("update:" + ver, "_update", ver, "all", "оновлення "+ver)
         elif not st["asked"] and not st["pending"]:
             st["pending"]="оновлення: "+ver; _optin_save(st)
             status("було оновлення. Увімкнути авто-лог? Один раз на сторінці менеджера.")
     try:
         os.makedirs(RUN,exist_ok=True); _publish(stamp_path, json.dumps(seen), 0o600)
+        if retry: _publish(retry_path, json.dumps(retry), 0o600)
+        elif os.path.exists(retry_path):
+            try: os.unlink(retry_path)
+            except OSError: pass
     except OSError:
         pass
     return sent
@@ -5270,7 +5409,7 @@ class H(http.server.BaseHTTPRequestHandler):
                                               "storage": storage_status(),
                                               "general": read_general(),
                                               "plugins": drm_plugins.installed_plugins(D, RUN),
-                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history(), "autolog": autolog_state(), "relay": relay_state(), "own_remote": own_remote_state()}), "application/json")
+                                              "legacy": legacy_items(), "catalog": catalog_state(), "updates": update_check(), "pending_installs": pending_installs(), "staged_ipk": staged_ipk(), "alfabox": alfabox_state(), "self_update": self_update_state(), "hotupdate": hotupdate_state(), "diagnostics": diagnostics_state(), "tv_network": tv_network(), "logs": log_history(), "autolog": autolog_state(), "relay": relay_state(), "own_remote": own_remote_state()}), "application/json")
         self.send(200, PAGE % {"css": CSS})
 
     def do_POST(self):
@@ -5381,6 +5520,11 @@ class H(http.server.BaseHTTPRequestHandler):
                 ok, msg = True, json.dumps(st, ensure_ascii=False)
             elif path.path == "/api/self-update-install":
                 ok, msg = work(self_update_install, body.get("confirm") is True)
+            elif path.path == "/api/hotupdate/check":
+                st = hotupdate_check()
+                ok, msg = True, json.dumps(st, ensure_ascii=False)
+            elif path.path == "/api/hotupdate/apply":
+                ok, msg = work(hotupdate_apply, body.get("confirm") is True, str(body.get("version", "")))
             elif path.path == "/api/relay-pin-show":
                 ok,msg=relay_enable_tv()
             elif path.path == "/api/relay-enable":
@@ -5579,6 +5723,11 @@ def main():
     write_installed_registry()  # external-player discovery for the apps
     cleanup_helper_sync()  # uninstall cleanup: helper installed and armed with the current app list
     status("ready: %d apps installed" % len(installed()))
+    try:  # signed hot update reached a working start: clear the pending marker and backup
+        if hotupdate.mark_healthy(HOTUPD_DIR, RUN):
+            log("hot-update healthcheck passed: pending marker cleared")
+    except Exception as e:
+        log("hotupdate mark_healthy failed:", repr(e)[:160])
     def _autobackup_loop():
         while True:
             try:
