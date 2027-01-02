@@ -48,6 +48,17 @@ KEEP = [
 for line in KEEP:
     out, n = report.redact(line)
     check("keeps: %s" % line[:60], out == line)
+# ART joins path parts with '@' in its oat cache name; the email rule must not eat those pieces
+ART = ("I/android-translation-layer( 9702): Compiling dex file: /tmp/atlnr/atl/bin/dex2oat-nr "
+       "--dex-file=/media/developer/apps/usr/palm/applications/io.github.sarahahzub.webosatl.app.comhdvideoboxalfa/run/private/data/app.apk_/.ffv5ui/vm.dex "
+       "--oat-file=/media/developer/apps/usr/palm/applications/io.github.sarahahzub.webosatl.app.comhdvideoboxalfa/run/private/home/.cache/art/arm/"
+       "media@developer@apps@usr@palm@applications@io.github.sarahahzub.webosatl.app.comhdvideoboxalfa@run@private@data@app.apk_@.ffv5ui@vm.dex@classes.dex")
+out, n = report.redact(ART)
+check("keeps ART @-joined oat cache path", out == ART and n == 0)
+check("keeps an @-joined path next to an email and still redacts the email",
+      report.redact("user@host.org /x/a@b@c.dex")[0] == "<email> /x/a@b@c.dex")
+check("redacts an email inside a sentence after a space",
+      report.redact("mail me.at.work+tag@sub.example.co.uk now")[0] == "mail <email> now")
 
 # --- likely causes
 LOG = """I/LicenseClient( 2588): Local install check bypassed due to old SDK version.

@@ -77,7 +77,7 @@ check("clean wdHeartbeatFresh future = alive", "age < 0 || age < 90" in clean)
 sys.path.insert(0, base)
 import nrmgr as mod
 check("marker constant matches RUN_SH",
-      mod.LAUNCHER_MARKER.decode() in mod.RUN_SH and b"288" in mod.LAUNCHER_MARKER)
+      mod.LAUNCHER_MARKER.decode() in mod.RUN_SH and b"289" in mod.LAUNCHER_MARKER)
 with tempfile.TemporaryDirectory() as td:
     mod.APPS = mod.RUN = mod.WORK = td
     app = mod.PREFIX + "test285"

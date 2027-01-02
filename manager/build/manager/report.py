@@ -212,7 +212,11 @@ _REDACT = [
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), "<jwt>"),
     (re.compile(r"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@"), r"\1<user>:<hidden>@"),   # user:pass@ in URLs
     (re.compile(r"(?i)(\b[a-z][a-z0-9+.-]*://[^\s?\"'<>]*)\?[^\s\"'<>]+"), r"\1?<query hidden>"),
-    (re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}"), "<email>"),
+    # A real address stands alone. ART's oat cache names join path parts with '@'
+    # (media@developer@apps@...@classes.dex); replacing inside those leaves <email> chunks
+    # and hides the path. A match must not touch another '@' or a path '/' on either side.
+    (re.compile(r"(?<![A-Za-z0-9._%+-@/])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9@/])"),
+     "<email>"),
     (re.compile(r"(?i)\b(?:[0-9a-f]{2}[:-]){5}[0-9a-f]{2}\b"), "<mac>"),
     (re.compile(r"\b(?!(?:127|0)\.)(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b"), "<ip>"),
     (re.compile(r"(?i)\b(?:[0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b"), "<ip6>"),
@@ -247,6 +251,10 @@ _CAUSES = [
      "the app is packed/protected: it extracts random-named native libraries at run time and exits "
      "without a Java exception (HD AlfaBox rc=255). ATL fixes what it can around it (pthread wrappers, "
      "Build identity, machine-id); if it still exits, the packer's own check is the boundary"),
+    (r"Skipping non-existent dex file|No original dex files found for dex location",
+     "the app's packer loads a temporary vm.odex that does not exist: on the long webOS app data "
+     "path its char[128] path buffer overflowed and the path became relative i/vm.odex (HD AlfaBox, "
+     "log ATL-2D3B7F); launcher 289 passes a short /tmp data-dir symlink so the path fits"),
     (r"symbol may need to be wrapped: pthread_(once|getspecific|key_create|key_delete)",
      "a native library used pthread_once/key functions ATL did not wrap (fixed in the runtime after "
      "0.2.247: bionic pthread_once/key wrappers)"),

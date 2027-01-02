@@ -1,5 +1,5 @@
 #!/bin/sh
-# atl-launcher-version: 288
+# atl-launcher-version: 289
 # bin/run.sh of a ATL WebOS no-root app (made by the manager io.github.sarahahzub.webosatl): starts the manager's shared ATL runtime
 # with this app's APK. Data and logs are in this app's run/ folder. bin/run is atlvdec (the hardware video helper):
 # started by SAM it execs this script; started here with a socket path it is the helper. LG's media pipeline only
@@ -16,6 +16,18 @@ for f in "$D"/run.old-*; do [ -d "$f" ] && rm -rf "$f" 2>/dev/null < /dev/null &
 toast() { for b in luna-send-pub luna-send; do command -v $b >/dev/null 2>&1 && $b -n 1 luna://com.webos.notification/createToast "{\"sourceId\":\"$ID\",\"message\":\"$1\"}" >/dev/null 2>&1 && return 0; done; return 0; }
 title() { T=$(sed -n 's/.*"title"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' "$D/appinfo.json" 2>/dev/null | head -1); [ -n "$T" ] || T="$ID"; printf '%s' "$T" | tr -d '"\'; }
 @PRIVATE_STATE@
+# 289: a short path to the app's private data. Android code builds paths from the app data dir;
+# some packers sprintf them into char[128] stack buffers (HD AlfaBox / Jiagu: --dex-file/--oat-file).
+# The real /media/.../run/private/data path is 112 chars and <dir>/app.apk_/.ffv5ui/vm.odex is 137,
+# so the second sprintf overwrote the first path buffer with "i/vm.odex" (log 133: ATL-2D3B7F).
+# Real files stay in run/private/data; this symlink points there and is made again on every start.
+AD="$P/data"
+SD="/tmp/atld-$(id -u)-${ID##*.}"
+if [ -L "$SD" ]; then
+	[ "$(readlink "$SD" 2>/dev/null)" = "$P/data" ] && [ "$(stat -c %u "$SD" 2>/dev/null)" = "$(id -u)" ] && AD="$SD"
+elif [ ! -e "$SD" ]; then
+	ln -s "$P/data" "$SD" 2>/dev/null && [ -d "$SD" ] && AD="$SD"
+fi
 # problem reports (manager page "Get report", report.py): the last 3 runs' logs are kept (<log>, .run1, .run2) and
 # run/runs.log records each start and how it ended
 rot() {
@@ -364,7 +376,7 @@ if grep -qx 'LEANBACK=1' "$D/apk.conf"; then
     TVSIZE="-w 1920 -h 1080"
 fi
 GT0=$(up)
-env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$P/data" $GPUENV \
+env $XENV XDG_RUNTIME_DIR=/tmp/xdg WAYLAND_DISPLAY="$S" HOME="$P/home" ANDROID_APP_DATA_DIR="$AD" $GPUENV \
 	GSK_RENDERER=cairo PULSE_SERVER=unix:$PS $PAENV \
 	SHARUN_ALLOW_LD_PRELOAD=1 LD_PRELOAD="$PRELOAD" \
 	GLIBC_TUNABLES="glibc.malloc.tcache_count=0${GLIBC_TUNABLES:+:$GLIBC_TUNABLES}" \
@@ -485,6 +497,11 @@ if [ -n "${BADEND:-}" ]; then
 	o "exit diagnostics: last lines of app.log:"
 	tail -n 30 "$R/app.log" 2>/dev/null | sed 's/^/  app| /' >> "$L"
 	o "exit diagnostics: native libraries in lib/ now: $(ls "$P/data/app.apk_/lib" 2>/dev/null | tr '\n' ' ')"
+	# 289: where the packer's temporary dex/odex landed (Jiagu puts vm.dex in app.apk_/.ffv5ui;
+	# a long app data path corrupted the second path into <cwd>/i/vm.odex, log 133)
+	fv() { stat -c %s "$1" 2>/dev/null || echo -; }
+	o "exit diagnostics: packer dex files: .ffv5ui/vm.dex=$(fv "$P/data/app.apk_/.ffv5ui/vm.dex") .ffv5ui/vm.odex=$(fv "$P/data/app.apk_/.ffv5ui/vm.odex") i/vm.odex=$(fv "$D/i/vm.odex") i/vm.dex=$(fv "$D/i/vm.dex")"
+	[ -d "$D/i" ] && o "exit diagnostics: app i/: $(ls -la "$D/i" 2>/dev/null | tr '\n' '|' | cut -c1-300)"
 fi
 kill $TRIM 2>/dev/null; kill $WATCH 2>/dev/null
 vstop

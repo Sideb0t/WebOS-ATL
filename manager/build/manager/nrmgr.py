@@ -2717,7 +2717,7 @@ def gpu_again(appid):
 # launcher unless it also happened to be pre-0.2.248, so e.g. HD VideoBox
 # kept forgetting its session on a launcher without the snapshot block.
 # Bump this marker whenever RUN_SH changes in a way installed apps need.
-LAUNCHER_MARKER = b"# atl-launcher-version: 288"
+LAUNCHER_MARKER = b"# atl-launcher-version: 289"
 
 
 def upgrade_launcher_stamp(appid):
