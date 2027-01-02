@@ -4777,9 +4777,9 @@ AUTO_LOGSEND_MAX_TRIES = 5      # after this many complete upload failures give 
 AUTO_LOGSEND_BACKOFF = 30       # first retry delay (s), doubles per failure, capped at 1 h
 
 def _auto_log_upload_ok(ok, msg):
-    """291: an auto-sent log counts as handled ONLY if it really reached a host: status done, or
-    partial with uploaded_parts >= 1. A complete failure (status failed / ok False) is NOT
-    handled and stays unmarked so it retries cleanly with backoff."""
+    """291: an auto-sent log counts as handled ONLY when every part really went out (status
+    done). Partial (some parts uploaded), failed, or ok=False are NOT handled: they stay
+    unmarked and retry cleanly with backoff so missing parts still get retried."""
     if ok is False or ok == 0:
         return False
     try:
@@ -4789,15 +4789,10 @@ def _auto_log_upload_ok(ok, msg):
     if not isinstance(r, dict):
         return bool(ok)
     st = r.get("status")
-    if st == "failed":
-        return False
     if st == "done":
         return True
-    if st == "partial":
-        try:
-            return int(r.get("uploaded_parts") or len(r.get("urls") or [])) >= 1
-        except (TypeError, ValueError):
-            return False
+    if st in ("failed", "partial", "uploading"):
+        return False
     up = r.get("uploaded_parts")
     if up is not None:
         try:
@@ -5021,9 +5016,10 @@ def relay_loop():
 def auto_logsend_once(sender=send_log):
     """Auto log after crashes/updates. One-time opt-in: first event only asks (page banner),
     nothing sent. After accept: sends itself, TV/status shows number only, no Submit/button.
-    291: a run/update is marked handled ONLY after the upload succeeded (status done, or partial
-    with >= 1 part uploaded). A complete failure stays unmarked and retries with exponential
-    backoff (AUTO_LOGSEND_BACKOFF doubling, max 1 h) up to AUTO_LOGSEND_MAX_TRIES attempts."""
+    291: a run/update is marked handled ONLY after the upload succeeded completely
+    (status == "done", all parts uploaded). Partial or failed uploads stay unmarked and retry
+    with exponential backoff (AUTO_LOGSEND_BACKOFF doubling, max 1 h) up to
+    AUTO_LOGSEND_MAX_TRIES attempts."""
     st=autolog_state(); ver=manager_version()
     updated=bool(st["last_version"] and st["last_version"]!=ver)
     if st["last_version"]!=ver:

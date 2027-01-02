@@ -4,9 +4,9 @@ Release notes: the section of a version is the text of its GitHub release.
 
 ## 0.2.291
 
-- **Signed hot update of the manager.** A small fix to the manager's own Python and page files can now arrive without a full package download. The update list is a JSON manifest signed with Ed25519; the manager embeds only the public key and checks the signature, the ordered version, a strict file allowlist (`nrmgr.py`, `report.py`, `hotupdate.py` and the static page files), sizes and SHA-256 of the archive and every file, runs `py_compile` on the Python files, backs up the replaced files and swaps them in atomically. Anything malformed, tampered, a downgrade or outside the allowlist is rejected and nothing is changed.
+- **Signed hot update of the manager.** A small fix to the manager's own Python and page files can now arrive without a full package download. The update list is a JSON manifest signed with Ed25519; the manager embeds only the public key and checks the signature, the ordered version, a strict file allowlist (`nrmgr.py`, `report.py` and the static page files; the updater itself in `hotupdate.py` is never replaced), sizes and SHA-256 of the archive and every file, runs `py_compile` on the Python files, backs up the replaced files and swaps them in atomically. Anything malformed, tampered, a downgrade or outside the allowlist is rejected and nothing is changed.
 - **«Перевірити оновлення зараз» on the page.** The update card shows the new version and notes first; nothing is installed until you press install and confirm. After installing, restart ATL WebOS. If the new code fails to start, the next start restores the backup automatically (healthcheck rollback).
-- **Auto-log retries after a failed upload.** An automatic log is now marked as sent only when it really went out (`done`, or `partial` with at least one part uploaded). A complete failure stays queued and retries with growing delays (30 s, doubling, at most 1 hour, up to 5 tries) instead of being lost.
+- **Auto-log retries after an incomplete upload.** An automatic log is now marked as sent only when all parts went out (`status` done). A partial upload (missing parts) or a complete failure stays queued and retries with growing delays (30 s, doubling, at most 1 hour, up to 5 tries) instead of being lost.
 
 ## 0.2.290
 

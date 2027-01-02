@@ -84,9 +84,10 @@ check("embedded key fingerprint", hashlib.sha256(embedded).hexdigest() == hotupd
 check("manifest default URL is https sidebot-dl",
       hotupdate.HOTUPD_MANIFEST_URL == "https://sidebot-dl.sidebot.workers.dev/webos-atl/hotupdate.json")
 check("archive cap is 2 MB", hotupdate.HOTUPD_MAX_ARCHIVE == 2 * 1024 * 1024)
-check("allowlist is the 3 modules + static UI assets",
-      set(hotupdate.HOTUPD_FILES) == {"nrmgr.py", "report.py", "hotupdate.py", "assets/index.html",
-                                      "assets/login.html", "assets/manager.js", "assets/manager.css"})
+check("allowlist is nrmgr.py + report.py + static UI assets (hotupdate.py immutable)",
+      set(hotupdate.HOTUPD_FILES) == {"nrmgr.py", "report.py", "assets/index.html",
+                                      "assets/login.html", "assets/manager.js", "assets/manager.css"}
+      and "hotupdate.py" not in hotupdate.HOTUPD_FILES)
 src_hot = open(os.path.join(os.path.dirname(__file__), "..", "manager", "hotupdate.py"), encoding="utf-8").read()
 check("no private key in hotupdate.py", "HOTUPD_PRIV" not in src_hot and "PRIVATE KEY" not in src_hot)
 
@@ -170,7 +171,6 @@ OLD_FILES = {
 NEW_FILES = {
     "nrmgr.py": b"print('new nrmgr 292')\n",
     "report.py": b"report_new = 2\n",
-    "hotupdate.py": b"HOTUPD_MODULE_VERSION = '0.2.292'\n",
     "assets/index.html": b"<html>new</html>",
     "assets/manager.js": b"// new js",
     "assets/manager.css": b"/* new css */",
@@ -230,6 +230,8 @@ try:
     check("apply: version", res["ok"] and res["version"] == "0.2.292" and res["from"] == "0.2.291")
     changed = {rel: open(os.path.join(bin_dir, *rel.split("/")), "rb").read() for rel in NEW_FILES}
     check("apply: all new bytes in place", changed == NEW_FILES)
+    check("apply: immutable hotupdate.py untouched",
+          open(os.path.join(bin_dir, "hotupdate.py"), "rb").read() == OLD_FILES["hotupdate.py"])
     check("apply: nrmgr.py mode preserved 755", (os.stat(os.path.join(bin_dir, "nrmgr.py")).st_mode & 0o777) == 0o755)
     check("apply: untouched file kept", open(os.path.join(bin_dir, "keep.txt"), "rb").read() == b"untouched")
     bak = os.path.join(bin_dir, ".hotupd_bak")
@@ -404,6 +406,15 @@ try:
 finally:
     hotupdate._http_get = ORIG_HTTP
 
+# immutable updater: attempting to replace hotupdate.py itself is rejected (manifest and tar)
+files_hu = dict(NEW_FILES, **{"hotupdate.py": b"HOTUPD_MODULE_VERSION = '9.9.9'\n"})
+m_hu = manifest_for("0.2.292", files_hu, make_archive(files_hu))
+expect_error("manifest replacing hotupdate.py rejected",
+             lambda: hotupdate.validate_manifest(m_hu, "0.2.291"), "дозволеному списку")
+expect_error("verify/apply replacing hotupdate.py rejected",
+             lambda: hotupdate.apply(manifest=m_hu, manager_dir=bin_dir, run_dir=run_dir),
+             "дозволеному списку")
+
 # disallowed filename in manifest + in tar
 for bad in ("run.sh", "assets/launcher.sh", "manager/run.sh", "evil.py", "apkinfo.py"):
     files = dict(NEW_FILES, **{bad: b"x"})
@@ -568,8 +579,10 @@ check("auto-log ok: failed is NOT ok",
       nrmgr._auto_log_upload_ok(True, json.dumps({"number": 1, "status": "failed", "uploaded_parts": 0})) is False)
 check("auto-log ok: partial with 0 parts is NOT ok",
       nrmgr._auto_log_upload_ok(True, json.dumps({"number": 1, "status": "partial", "uploaded_parts": 0})) is False)
-check("auto-log ok: partial with 1 part is ok",
-      nrmgr._auto_log_upload_ok(True, json.dumps({"number": 1, "status": "partial", "uploaded_parts": 1})) is True)
+check("auto-log ok: partial with 1 part is NOT ok (only done counts)",
+      nrmgr._auto_log_upload_ok(True, json.dumps({"number": 1, "status": "partial", "uploaded_parts": 1})) is False)
+check("auto-log ok: uploading is NOT ok",
+      nrmgr._auto_log_upload_ok(True, json.dumps({"number": 1, "status": "uploading", "uploaded_parts": 0})) is False)
 check("auto-log ok: done is ok",
       nrmgr._auto_log_upload_ok(True, json.dumps({"number": 1, "status": "done", "uploaded_parts": 1})) is True)
 check("auto-log ok: ok=False is NOT ok",
@@ -619,7 +632,7 @@ check("retry succeeded: retry state cleared", not os.path.exists(os.path.join(nr
 n4 = nrmgr.auto_logsend_once(sender=ok_sender)
 check("after success: not sent again", n4 == 0 and ok_calls == [appid])
 
-# partial with >=1 part counts as handled
+# partial with >=1 part does NOT count as handled: stays unmarked and retries; done later marks it
 append_crash(200)
 partial_calls = []
 
@@ -631,8 +644,24 @@ def partial_sender(a):
 
 
 n5 = nrmgr.auto_logsend_once(sender=partial_sender)
-check("partial (1 part) marks handled", n5 == 1 and len(partial_calls) == 1
-      and nrmgr.auto_logsend_once(sender=partial_sender) == 0)
+seen = json.load(open(os.path.join(nrmgr.RUN, "logsend-auto.json")))
+check("partial (1 of 2 parts) is NOT marked handled", n5 == 0 and len(partial_calls) == 1
+      and seen.get(appid) != "%s:%s" % (appid, 202))
+check("partial: retry state recorded", os.path.exists(os.path.join(nrmgr.RUN, "logsend-auto-retry.json")))
+
+
+def done_sender(a):
+    partial_calls.append(a)
+    return True, json.dumps({"number": 12, "status": "done", "uploaded_parts": 2,
+                             "urls": ["u1", "u2"], "parts": 2})
+
+
+n6 = nrmgr.auto_logsend_once(sender=done_sender)
+seen = json.load(open(os.path.join(nrmgr.RUN, "logsend-auto.json")))
+check("partial retried: done marks handled", n6 == 1 and len(partial_calls) == 2
+      and seen.get(appid) == "%s:%s" % (appid, 202))
+check("after done: not sent again", nrmgr.auto_logsend_once(sender=done_sender) == 0
+      and len(partial_calls) == 2)
 
 # retry cap: after MAX_TRIES failures give up (mark handled, no more attempts)
 append_crash(300)

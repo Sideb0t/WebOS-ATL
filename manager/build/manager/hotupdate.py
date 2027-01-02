@@ -16,6 +16,8 @@ Flow (all-or-nothing, never silent):
      paths, no symlinks/hardlinks/devices, no traversal, per-file size + SHA-256), run
      py_compile on every .py file, back up the files being replaced to <manager>/.hotupd_bak/,
      write the pending-healthcheck marker, then swap each file in atomically (temp + os.replace).
+     hotupdate.py itself (verifier, public key, rollback logic) is NOT replaceable: it stays
+     immutable in the .ipk, so a hot update can never overwrite the code that checks updates.
   3. Healthcheck: on the next manager start the new code runs boot_recover() first. The first
      start after apply records an attempt (attempts=1); if the new code reaches the ready point
      it calls mark_healthy() and the marker + backup are removed. If the start failed before
@@ -71,12 +73,14 @@ HOTUPD_BAK_DIR = ".hotupd_bak"
 HOTUPD_PENDING = "hotupd-pending.json"
 HOTUPD_STATE = "hotupd-state.json"
 
-# Only these manager files may be replaced by a hot update: the two core Python modules plus
-# the pure static UI files under assets/. No launchers, no config, no native code, no new paths.
+# Only these manager files may be replaced by a hot update: nrmgr.py and report.py plus the
+# pure static UI files under assets/. hotupdate.py itself is deliberately NOT in this list:
+# the Ed25519 verifier, embedded public key and rollback logic stay immutable in the base .ipk,
+# so a hot update can never overwrite the code that verifies hot updates. No launchers, no
+# config, no native code, no new paths.
 HOTUPD_FILES = (
     "nrmgr.py",
     "report.py",
-    "hotupdate.py",
     "assets/index.html",
     "assets/login.html",
     "assets/manager.js",
