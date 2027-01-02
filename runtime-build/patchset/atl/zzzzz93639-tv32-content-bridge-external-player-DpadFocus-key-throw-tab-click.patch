@@ -1,0 +1,138 @@
+From 40144cab1533c9a9266973f69dc294fa732a6bc6 Mon Sep 17 00:00:00 2001
+From: Sideb0t <167618847+Sideb0t@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 20:55:26 +0000
+Subject: [PATCH] 295: content:// bridge for external players, DpadFocus
+ key-throw stack, tab ancestor click
+
+---
+ .../android/atl/ATLExternalLaunch.java        | 55 ++++++++++++++++++-
+ src/api-impl/android/atl/DpadFocus.java       | 26 ++++++++-
+ 2 files changed, 77 insertions(+), 4 deletions(-)
+
+diff --git a/src/api-impl/android/atl/ATLExternalLaunch.java b/src/api-impl/android/atl/ATLExternalLaunch.java
+index 3cb3475..eb7cc7f 100644
+--- a/src/api-impl/android/atl/ATLExternalLaunch.java
++++ b/src/api-impl/android/atl/ATLExternalLaunch.java
+@@ -165,7 +165,7 @@ public final class ATLExternalLaunch {
+ 		sb.append("package=").append(pkgName).append('\n');
+ 		sb.append("class=").append(className == null ? "" : className).append('\n');
+ 		sb.append("action=").append(intent.getAction() == null ? "" : intent.getAction()).append('\n');
+-		sb.append("data=").append(intent.getData() == null ? "" : intent.getData().toString()).append('\n');
++		sb.append("data=").append(bridgeContentData(intent, primary.pkg.packageName)).append('\n');
+ 		sb.append("type=").append(intent.getType() == null ? "" : intent.getType()).append('\n');
+ 		sb.append("extras=").append(extrasJson(intent.getExtras())).append('\n');
+ 		File f = new File(req), tmp = new File(req + ".tmp");
+@@ -183,6 +183,59 @@ public final class ATLExternalLaunch {
+ 		return true;
+ 	}
+ 
++	/* HD AlfaBox hands VLC a FileProvider URI (log #205/#209):
++	 * content://com.hd.videoboxalfa.fsmedia_provider/external_cache_files/alloha_master_*.m3u8
++	 * Every app is its own process and data directory, so the peer player cannot open another
++	 * app's content:// at all and playback silently does nothing. Resolve the one named file
++	 * inside this app's own data dir (external_cache_files is getExternalCacheDir(), which ATL
++	 * maps to <data>/cache), copy only that file into the shared sticky /tmp/atlnr (the launch
++	 * intent itself already travels through it) and hand the peer a file:// URI. Only the
++	 * caller's own provider roots are resolved, never another package's, no ".." escapes the
++	 * root, and https/file VIEW data is returned unchanged. */
++	private static String bridgeContentData(Intent intent, String selfPkg) {
++		Uri uri = intent.getData();
++		if (uri == null || !"content".equals(uri.getScheme()))
++			return uri == null ? "" : uri.toString();
++		String authority = uri.getAuthority() == null ? "" : uri.getAuthority();
++		if (!authority.equals(selfPkg) && !authority.startsWith(selfPkg + "."))
++			return uri.toString();
++		String path = uri.getPath() == null ? "" : uri.getPath();
++		String[] roots = { "/external_cache_files/", "/cache_files/", "/external_files/", "/files/" };
++		String[] dirs = { "cache", "cache", "Android/data/" + selfPkg + "/files", "files" };
++		File dataDir = android.os.Environment.getExternalStorageDirectory();
++		for (int i = 0; i < roots.length; i++) {
++			if (!path.startsWith(roots[i]))
++				continue;
++			String rel = path.substring(roots[i].length());
++			if (rel.isEmpty() || rel.contains("..") || rel.contains("\\"))
++				return uri.toString();
++			try {
++				File root = new File(dataDir, dirs[i]).getCanonicalFile();
++				File src = new File(root, rel).getCanonicalFile();
++				if (!src.getPath().startsWith(root.getPath() + File.separator)
++				    || !src.isFile() || src.length() > 512L * 1024 * 1024)
++					return uri.toString();
++				File shared = new File("/tmp/atlnr");
++				shared.mkdirs();
++				String name = src.getName().replaceAll("[^A-Za-z0-9._-]", "_");
++				File dst = new File(shared, "media-" + System.currentTimeMillis() + "-" + name);
++				File tmp = new File(shared, dst.getName() + ".tmp");
++				Files.copy(src.toPath(), tmp.toPath());
++				if (!tmp.renameTo(dst)) {
++					tmp.delete();
++					return uri.toString();
++				}
++				Slog.i(TAG, "launch bridge: content:// bridged for peer player: " + uri
++				    + " -> file://" + dst.getPath() + " (" + dst.length() + " bytes)");
++				return "file://" + dst.getPath();
++			} catch (IOException e) {
++				Slog.w(TAG, "launch bridge: cannot bridge " + uri + ": " + e);
++				return uri.toString();
++			}
++		}
++		return uri.toString();
++	}
++
+ 	/* first visible peer whose exported activity filter matches action + MIME + scheme;
+ 	 * action alone could pick any VIEW handler instead of a player (ATL-FC78F3) */
+ 	private static String[] resolvePeer(Intent intent, String self) {
+diff --git a/src/api-impl/android/atl/DpadFocus.java b/src/api-impl/android/atl/DpadFocus.java
+index c40540a..c746857 100644
+--- a/src/api-impl/android/atl/DpadFocus.java
++++ b/src/api-impl/android/atl/DpadFocus.java
+@@ -502,6 +502,7 @@ public final class DpadFocus {
+ 	 * then clicks nothing, as on Android, where only a view that saw the DOWN (pressed) clicks on the UP. The list's
+ 	 * item click ran twice for one OK. */
+ 	private static boolean confirmDownTaken;
++	private static String keyThrowLogged;
+ 
+ 	public static boolean dispatchToFocused(KeyEvent e) {
+ 		if (!ENABLED || e == lastDispatched)
+@@ -574,7 +575,15 @@ public final class DpadFocus {
+ 			}
+ 			return false;
+ 		} catch (RuntimeException ex) {
+-			Log.w(TAG, "focused view threw on a key: " + ex);
++			/* SWEET.TV (log #209): the focused view throws NPE getClass() on null inside its
++			 * own key dispatch; without the stack the log cannot name the place. Log the full
++			 * stack once per exception class, then return false so the arrow still reaches
++			 * focus search instead of dying on the throwing view. */
++			if (keyThrowLogged == null || !keyThrowLogged.equals(ex.getClass().getName())) {
++				keyThrowLogged = ex.getClass().getName();
++				Log.w(TAG, "focused view threw on a key: " + ex, ex);
++			} else
++				Log.w(TAG, "focused view threw on a key: " + ex);
+ 			return false;
+ 		}
+ 	}
+@@ -2041,8 +2050,19 @@ public final class DpadFocus {
+ 		 * DOWN+UP at the view's centre to the nearest clickable ancestor's onTouchEvent (it3
+ 		 * pattern). CompoundButton is excluded: its performClick already toggled the checked state, and a
+ 		 * tap would toggle it straight back. */
+-		if (!v.performClick() && !(v instanceof CompoundButton))
+-			tap(v);
++		if (!v.performClick() && !(v instanceof CompoundButton)) {
++			/* Material Tabs (HD AlfaBox FilmActivity, log #209): the tab view's own
++			 * performClick reports handled=false, the selection lives on an ancestor.
++			 * Try each clickable ancestor's performClick before the synthetic tap. */
++			boolean done = false;
++			for (ViewParent par = v.getParent(); par instanceof View && !done; par = par.getParent()) {
++				View pv = (View) par;
++				if (pv.isClickable() && pv.atlHasOnClickListener())
++					done = pv.performClick();
++			}
++			if (!done)
++				tap(v);
++		}
+ 	}
+ 
+ 	/* A synthetic DOWN+UP at the centre of v, delivered straight to the nearest clickable ancestor
+-- 
+2.43.0
+
