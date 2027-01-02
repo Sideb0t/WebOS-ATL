@@ -1,0 +1,146 @@
+From 1c241a0704f4371b4eafeb6b0488679ca7af9705 Mon Sep 17 00:00:00 2001
+From: Sideb0t <167618847+Sideb0t@users.noreply.github.com>
+Date: Sat, 2 Jan 2027 16:24:54 +0100
+Subject: [PATCH] tv32: DexFile::OpenMemory compat shim for Android 5.x packers
+ (HD AlfaBox log 171)
+
+HD AlfaBox's Hollow packer resolves art::DexFile::OpenMemory() from libart.so with the Android
+5.x libc++ mangled name (std::__1::basic_string, six-argument overload) and expects the legacy
+const DexFile* back to store in its {count=1, DexFile*} legacy mCookie. This runtime is built
+with libstdc++ (std::__cxx11::basic_string), so the symbol did not exist: dlsym returned NULL,
+the packer's helper quietly returned NULL, and after 0.2.291 removed the JNI SetLongField abort
+the app only found the 400-byte vm.dex stub (log #171).
+
+Export that exact symbol from libart.so. The shim decodes the caller's libc++ string object
+defensively (the 32-bit Android libc++ alternate layout {data, size, capacity}, the default
+libc++ long/short layout, and alternate short strings, with bounds checks and a "memory.dex"
+fallback), never dereferences or writes the caller's libc++ error_msg, rejects
+null/short/misaligned/non-dex buffers, opens the dex with DexFileLoader::Open
+(oat_dex_file = nullptr, verify = false, verify_checksum = false, like Android 5's OpenMemory)
+and returns the released DexFile*.
+---
+ art/runtime/native/dalvik_system_DexFile.cc | 102 ++++++++++++++++++++
+ 1 file changed, 102 insertions(+)
+
+diff --git a/art/runtime/native/dalvik_system_DexFile.cc b/art/runtime/native/dalvik_system_DexFile.cc
+index eee8cfc6..69faac25 100644
+--- a/art/runtime/native/dalvik_system_DexFile.cc
++++ b/art/runtime/native/dalvik_system_DexFile.cc
+@@ -16,7 +16,10 @@
+ 
+ #include "dalvik_system_DexFile.h"
+ 
++#include <cstdint>
++#include <cstring>
+ #include <sstream>
++#include <string>
+ 
+ #include "android-base/stringprintf.h"
+ 
+@@ -957,4 +960,103 @@ void register_dalvik_system_DexFile(JNIEnv* env) {
+   REGISTER_NATIVE_METHODS("dalvik/system/DexFile");
+ }
+ 
++// ATL: HD AlfaBox's Hollow packer (log #171) loads its protected vm.dex with
++// art::DexFile::OpenMemory() resolved by dlsym from libart.so using the Android 5.x libc++
++// mangled name (std::__1::basic_string) and expects the legacy raw const DexFile* back.
++// This runtime is built with libstdc++ (std::__cxx11::basic_string), so the symbol did not
++// exist and every OpenMemory call returned NULL (the packer then stored {1, NULL} into
++// mCookie). Provide that exact symbol as a small compat shim: read the caller's libc++ string
++// carefully (the ABIs differ; never treat either std::string as our own), open the dex the way
++// Android 5's OpenMemory did (no verification) and return the released DexFile*.
++static std::string AtlReadLibcxxLocation(const void* obj) {
++  static const char kFallback[] = "memory.dex";
++  if (obj == nullptr) {
++    return kFallback;
++  }
++  const uintptr_t addr = reinterpret_cast<uintptr_t>(obj);
++  if ((addr & 3u) != 0) {
++    return kFallback;
++  }
++  uint32_t words[3];
++  memcpy(words, obj, sizeof(words));
++  const uint8_t* raw = static_cast<const uint8_t*>(obj);
++  const uint32_t w0 = words[0];
++  const uint32_t w1 = words[1];
++  const uint32_t w2 = words[2];
++  // Android libc++ (alternate string layout): {char* data, size, capacity}. The capacity word
++  // may carry the long-string flag in its top bit. HD AlfaBox passes "Anonymous-DexFile"
++  // this way: {heap pointer, 17, 18}. Keep every field bounded before reading through data.
++  const uint32_t cap = w2 & 0x7fffffffu;
++  if (w0 >= 4096u && w0 < 0xffff0000u && (w0 & 3u) == 0 && w1 <= 4096u &&
++      cap >= w1 + 1u && cap <= (16u << 20)) {
++    return std::string(reinterpret_cast<const char*>(static_cast<uintptr_t>(w0)), w1);
++  }
++  // Little-endian libc++ default layout: the low bit of word0 is the long flag.
++  if ((w0 & 1u) != 0) {
++    const uint32_t long_cap = w0 & ~1u;
++    if (w1 <= 4096u && long_cap >= w1 + 1u && long_cap <= (16u << 20) &&
++        w2 >= 4096u && w2 < 0xffff0000u && (w2 & 3u) == 0) {
++      return std::string(reinterpret_cast<const char*>(static_cast<uintptr_t>(w2)), w1);
++    }
++  } else {
++    // Short string (SSO): length is the first byte shifted right by the flag bit (<= 11).
++    const uint32_t len = (w0 & 0xffu) >> 1;
++    if (len <= 11u) {
++      return std::string(reinterpret_cast<const char*>(raw + 1), len);
++    }
++  }
++  // Alternate-layout short string: text in the first 11 bytes, length in the last byte.
++  const uint32_t last = raw[11];
++  if ((last & 0x80u) == 0 && (last & 0x7fu) <= 11u) {
++    return std::string(reinterpret_cast<const char*>(raw), last & 0x7fu);
++  }
++  return kFallback;
++}
++
++extern "C" const DexFile* atl_DexFile_OpenMemory_libcxx(
++    const uint8_t* base,
++    uint32_t size,
++    const void* libcxx_location,
++    uint32_t location_checksum,
++    void* mem_map,
++    void* libcxx_error_msg) __asm__(
++    "_ZN3art7DexFile10OpenMemoryEPKhjRKNSt3__112basic_stringIcNS3_11char_traitsIcEENS3_9allocatorIcEEEEjPNS_6MemMapEPS9_");
++
++extern "C" __attribute__((visibility("default"), used)) const DexFile* atl_DexFile_OpenMemory_libcxx(
++    const uint8_t* base,
++    uint32_t size,
++    const void* libcxx_location,
++    uint32_t location_checksum,
++    void* mem_map,
++    void* libcxx_error_msg) {
++  (void)mem_map;          // HD AlfaBox passes nullptr; the caller owns the dex memory.
++  (void)libcxx_error_msg;  // libc++ string: different ABI, never write through it.
++  std::string location = AtlReadLibcxxLocation(libcxx_location);
++  if (location.empty()) {
++    location = "memory.dex";
++  }
++  if (base == nullptr || size < sizeof(DexFile::Header) ||
++      (reinterpret_cast<uintptr_t>(base) & (alignof(DexFile::Header) - 1)) != 0 ||
++      !DexFileLoader::IsMagicValid(base)) {
++    LOG(WARNING) << "ATL DexFile::OpenMemory compat: invalid dex args base="
++                 << static_cast<const void*>(base) << " size=" << size
++                 << " location=" << location;
++    return nullptr;
++  }
++  std::string error_msg;
++  DexFileLoader loader;
++  std::unique_ptr<const DexFile> dex_file = loader.Open(
++      base, size, location, location_checksum, /*oat_dex_file=*/nullptr,
++      /*verify=*/false, /*verify_checksum=*/false, &error_msg);
++  if (dex_file == nullptr) {
++    LOG(WARNING) << "ATL DexFile::OpenMemory compat: failed to open '" << location
++                 << "': " << error_msg;
++    return nullptr;
++  }
++  const DexFile* result = dex_file.release();
++  LOG(INFO) << "ATL DexFile::OpenMemory compat: opened '" << location << "' size=" << size
++            << " dex=" << static_cast<const void*>(result);
++  return result;
++}
++
+ }  // namespace art
+-- 
+2.47.3
+

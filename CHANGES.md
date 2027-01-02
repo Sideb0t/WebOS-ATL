@@ -2,6 +2,10 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.292
+
+- **HD AlfaBox's protected dex is loaded instead of the 400-byte stub.** The Hollow packer looks up `art::DexFile::OpenMemory` in `libart.so` under its Android 5.x libc++ name (with the legacy raw `const DexFile*` return). That symbol is now exported as a compatibility shim: it reads the caller's libc++ location string defensively (never writing the caller's `error_msg`), checks the buffer size, alignment and `dex\n` magic, opens the dex with `DexFileLoader::Open` without verification (as Android 5 did) and returns the `DexFile*`. The 0.2.291 `mCookie` alias then turns the packer's `{count, DexFile*}` cookie into the modern `long[]`, so `loadClass`/`defineClass` see the real classes instead of the stub (log #171 ended in `ClassNotFoundException: ...SplashActivity`). Other apps are unchanged; whether the app now opens will be clear from its next log.
+
 ## 0.2.291
 
 - **Signed hot update of the manager.** A small fix to the manager's own Python and page files can now arrive without a full package download. The update list is a JSON manifest signed with Ed25519; the manager embeds only the public key and checks the signature, the ordered version, a strict file allowlist (`nrmgr.py`, `report.py` and the static page files; the updater itself in `hotupdate.py` is never replaced), sizes and SHA-256 of the archive and every file, runs `py_compile` on the Python files, backs up the replaced files and swaps them in atomically. Anything malformed, tampered, a downgrade or outside the allowlist is rejected and nothing is changed.
