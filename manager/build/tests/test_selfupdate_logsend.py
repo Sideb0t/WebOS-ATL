@@ -42,6 +42,10 @@ q = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
 check("issue url prefilled+truncated", "ATL-ABC123" in q["title"][0] and len(url) < 9000)
 
 # --- send_log: upload success and failure both return code+issue
+# unit test: no real ntfy index publish here (it would post fake "Demo" logs to the public topics,
+# including the fixed discovery topic atl-webos-logs-index; the index is covered by its own test below)
+_publish_index = nrmgr._publish_log_index
+nrmgr._publish_log_index = lambda rec: rec
 nrmgr._upload_log_text = lambda text, fn: ("https://litter.catbox.moe/abc.txt", "litterbox")
 ok, msg = nrmgr.send_log(appid)
 r = json.loads(msg)
@@ -51,6 +55,7 @@ nrmgr._upload_log_text = lambda text, fn: (None, "litterbox: down")
 ok, msg = nrmgr.send_log(appid)
 r = json.loads(msg)
 check("send fallback issue", ok and r["url"] is None and "Submit" in r["msg"])
+nrmgr._publish_log_index = _publish_index
 
 # --- auto toggle default off; on -> sends once per crashed run
 check("logsend default off", nrmgr.read_general()["logsend"] == "off")

@@ -2,6 +2,12 @@
 
 Release notes: the section of a version is the text of its GitHub release.
 
+## 0.2.290
+
+- **Sending the log no longer hangs.** A slow upload host could hold «Надіслати лог» for minutes: every part waited up to 30 seconds on each host, one part after another. Now an attempt gives up after 10 seconds, a stalled host cannot hold a part past 28 seconds, the parts go up three at a time, and there is a third anonymous host (envs.sh) for when the first two are down.
+- **The log number is there at once.** The index record goes out before the upload starts (`status: uploading`) and again at the end with `done`, `partial` or `failed`, the part links and a short error list. The TV shows «надіслано частину X з Y», and if every host failed it says so instead of «надіслано».
+- **One address for the newest logs.** Every send is also announced on the fixed ntfy topic `atl-webos-logs-index`, so the newest log is one request away instead of scanning `atl-webos-log-<number>` (which ran into HTTP 429). The old topics stay as before.
+
 ## 0.2.288
 
 Upstream `sarahahzub/WebOS-ATL` main (0.2.269 with PRs #80, #82, #83, #85) merged onto the Sideb0t fork; the fork's fixes and features are kept.

@@ -9,6 +9,7 @@ runtime (<manager>/rt). The IPK is built here and installed with appInstallServi
 Problem reports (report.py): each app's card has "Get report" (a zip of its last 3 runs' logs, private details
 blanked), "Copy summary" and an "Extra logging" switch (stays on until turned off); the TV window shows a QR code of the page (run/qr.png).
 """
+import concurrent.futures
 import errno
 import hashlib
 import base64
@@ -4307,50 +4308,86 @@ def self_update_install(confirm):
 
 # Send log: a redacted crash log Muse can read. There is no token on the TV (embedding one would
 # hand it to anyone with the IPK), so a GitHub issue/gist cannot be created silently from here.
-# One tap therefore tries anonymous, expiring uploads first (litterbox 72 h, then dpaste 7 days)
-# and always also returns a prefilled GitHub issue link: one tap on the phone + Submit there, and
-# the issue is readable in the repo. The log is redacted (report.redact) before anything leaves
-# the TV, capped, and nothing is sent without the tap - except the explicit auto toggle below,
-# default OFF, which the owner must turn on in General settings.
-LOG_UPLOADERS = ("litterbox", "dpaste")
+# One tap therefore tries anonymous, expiring uploads first (dpaste 7 days, envs.sh ~14 days,
+# litterbox 72 h) and always also returns a prefilled GitHub issue link: one tap on the phone +
+# Submit there, and the issue is readable in the repo. The log is redacted (report.redact) before
+# anything leaves the TV, capped, and nothing is sent without the tap - except the explicit auto
+# toggle below, default OFF, which the owner must turn on in General settings.
+# 290: the send no longer hangs on a stalled host: each attempt times out in LOG_TIMEOUT s (was
+# 30), each host is tried at most LOG_ATTEMPTS times within LOG_PART_DEADLINE, the parts are
+# uploaded in parallel and the ntfy index record is published before the uploads start (see
+# send_log). On 2027-01-02 (log #151) dpaste closed connections without replying and litterbox
+# timed out, all four parts failed and the index only arrived with urls: [].
+LOG_UPLOADERS = ("dpaste", "envs.sh", "litterbox")
+LOG_TIMEOUT = 10        # seconds per upload attempt
+LOG_ATTEMPTS = 2        # bounded retry: each host at most twice per part
+LOG_PART_DEADLINE = 28  # seconds for one part over all hosts and attempts
+LOG_PARALLEL = 3        # parts uploaded at the same time
 
-def _multipart(fields, filename, data):
+def _multipart(fields, filename, data, field="fileToUpload"):
     boundary = "atl" + secrets.token_hex(12)
     out = io.BytesIO()
     for k, v in fields.items():
         out.write(("--%s\r\nContent-Disposition: form-data; name=\"%s\"\r\n\r\n%s\r\n"
                    % (boundary, k, v)).encode())
-    out.write(("--%s\r\nContent-Disposition: form-data; name=\"fileToUpload\"; filename=\"%s\"\r\n"
-               "Content-Type: text/plain\r\n\r\n" % (boundary, filename)).encode())
+    out.write(("--%s\r\nContent-Disposition: form-data; name=\"%s\"; filename=\"%s\"\r\n"
+               "Content-Type: text/plain\r\n\r\n" % (boundary, field, filename)).encode())
     out.write(data)
     out.write(("\r\n--%s--\r\n" % boundary).encode())
     return out.getvalue(), "multipart/form-data; boundary=" + boundary
 
+def _upload_one(svc, text, filename, timeout=LOG_TIMEOUT):
+    """Upload to one anonymous host. Returns (url, None) or (None, short error)."""
+    data = text.encode("utf-8", "replace")
+    if svc == "litterbox":
+        body, ctype = _multipart({"reqtype": "fileupload", "time": "72h"}, filename, data)
+        req = urllib.request.Request("https://litterbox.catbox.moe/resources/internals/api.php",
+                                     data=body, headers={"User-Agent": "webosatl-nr/1",
+                                                         "Content-Type": ctype})
+    elif svc == "envs.sh":
+        body, ctype = _multipart({}, filename, data, field="file")
+        req = urllib.request.Request("https://envs.sh", data=body,
+                                     headers={"User-Agent": "webosatl-nr/1", "Content-Type": ctype})
+    elif svc == "dpaste":
+        body = urllib.parse.urlencode({"content": text, "syntax": "text",
+                                       "expiry_days": "7"}).encode()
+        req = urllib.request.Request("https://dpaste.com/api/v2/", data=body,
+                                     headers={"User-Agent": "webosatl-nr/1"})
+    else:
+        return None, "невідомий сервіс"
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            got = r.read(4096).decode("utf-8", "replace").strip()
+    except Exception as e:
+        return None, str(e)[:80]
+    m = re.search(r"https://\S+", got)
+    if not m:
+        return None, "порожня відповідь"
+    return m.group(0).rstrip(").,"), None
+
 def _upload_log_text(text, filename, order=None):
-    """Try the anonymous expiring uploaders; return (url, service) or (None, last error)."""
+    """Try the anonymous expiring uploaders; return (url, service) or (None, all errors).
+    A host that stalls costs at most LOG_TIMEOUT per attempt and the part at most LOG_PART_DEADLINE."""
     errors = []
-    for svc in (order or LOG_UPLOADERS):
-        try:
-            if svc == "litterbox":
-                body, ctype = _multipart({"reqtype": "fileupload", "time": "72h"}, filename,
-                                         text.encode("utf-8", "replace"))
-                req = urllib.request.Request("https://litterbox.catbox.moe/resources/internals/api.php",
-                                             data=body, headers={"User-Agent": "webosatl-nr/1",
-                                                                 "Content-Type": ctype})
-            else:
-                body = urllib.parse.urlencode({"content": text, "syntax": "text",
-                                               "expiry_days": "7"}).encode()
-                req = urllib.request.Request("https://dpaste.com/api/v2/", data=body,
-                                             headers={"User-Agent": "webosatl-nr/1"})
-            with urllib.request.urlopen(req, timeout=30) as r:
-                got = r.read(4096).decode("utf-8", "replace").strip()
-            m = re.search(r"https://\S+", got)
-            if m:
-                return m.group(0).rstrip(").,"), svc
-            errors.append("%s: порожня відповідь" % svc)
-        except Exception as e:
-            errors.append("%s: %s" % (svc, str(e)[:80]))
-    return None, "; ".join(errors)
+    hosts = tuple(order or LOG_UPLOADERS)
+    end = time.time() + LOG_PART_DEADLINE
+    for attempt in range(LOG_ATTEMPTS):
+        for svc in hosts:
+            left = end - time.time()
+            if left < 1:
+                break
+            try:
+                url, err = _upload_one(svc, text, filename, min(LOG_TIMEOUT, left))
+            except Exception as e:
+                url, err = None, str(e)[:80]
+            if url:
+                return url, svc
+            msg = "%s: %s" % (svc, err)
+            if msg not in errors:
+                errors.append(msg)
+        if time.time() >= end - 1:
+            break
+    return None, "; ".join(errors) or "час вичерпано"
 
 def _next_log_number():
     """Simple persistent 1,2,3... sequence for GitHub issue titles (ATL code stays in body)."""
@@ -4446,16 +4483,31 @@ def _split_log_parts(text,limit=240000):
 # answered GET publish + poll from the VM (tested 2026-12-19) and are plain
 # HTTPS for the TV. Publish via GET /<topic>/publish?message=..., poll all.
 NTFY_BASES=("https://ntfy.adminforge.de","https://ntfy.hostux.net","https://ntfy.envs.net")
-def _ntfy_publish(topic,msg):
-    ok=0; errs=[]
-    for base in NTFY_BASES:
+def _ntfy_post(base,topic,msg):
+    u=base+"/"+topic+"/publish?message="+urllib.parse.quote(msg)
+    with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"webosatl-nr/1"}),timeout=12) as r: r.read(256)
+
+def _ntfy_publish_all(items):
+    """items: [(topic, message)]. Every (base, topic) pair is one request in one pool, so a stalled
+    mirror or a dead topic costs at most one 12 s timeout for the whole call, not one per request.
+    Returns {topic: number of mirrors that accepted it}."""
+    jobs=[(base,topic,msg) for topic,msg in items for base in NTFY_BASES]
+    ok={}; errs=[]
+    def one(job):
+        base,topic,msg=job
         try:
-            u=base+"/"+topic+"/publish?message="+urllib.parse.quote(msg)
-            with urllib.request.urlopen(urllib.request.Request(u,headers={"User-Agent":"webosatl-nr/1"}),timeout=12) as r: r.read(256)
-            ok+=1
-        except Exception as e: errs.append(base+": "+repr(e)[:80])
-    if errs: log("ntfy publish partial",topic,ok,"; ".join(errs)[:300])
+            _ntfy_post(base,topic,msg); return topic,None
+        except Exception as e: return topic,base+": "+repr(e)[:80]
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1,min(12,len(jobs)))) as ex:
+        for topic,err in ex.map(one,jobs):
+            if err: errs.append(err)
+            else: ok[topic]=ok.get(topic,0)+1
+    if errs: log("ntfy publish partial",len(jobs)-len(errs),"/",len(jobs),"; ".join(errs)[:300])
     return ok
+
+def _ntfy_publish(topic,msg):
+    """Publish one message to the topic on every NTFY_BASES at once; returns how many took it."""
+    return _ntfy_publish_all([(topic,msg)]).get(topic,0)
 def _ntfy_poll(topic,since="all"):
     msgs=[]; errs=[]
     for base in NTFY_BASES:
@@ -4474,27 +4526,50 @@ def _ntfy_poll(topic,since="all"):
 def _log_index_topic(number,code):
     return "atl-webos-log-%s-%s"%(number,code.replace("ATL-","").lower())
 
+# ONE fixed topic every log send announces itself on (initial «uploading» + final «done»/«partial»/
+# «failed»). The log number jumps (other assistants and the fork's own sends share the counter), so
+# finding the newest log by scanning atl-webos-log-<number> meant hundreds of requests and the public
+# ntfy mirrors answered HTTP 429 Too Many Requests (2027-01-02). Reading this one topic with
+# poll=1&since=all gives the recent logs in a single request. Only the compact index record goes
+# here: number, code, app, manager version, status, parts, part URLs, short errors, ts - no log text.
+LOG_INDEX_TOPIC = "atl-webos-logs-index"
+
+def _log_index_fields(rec):
+    urls=rec.get("urls") or []
+    return {"number":rec["number"],"code":rec["code"],"app":rec["app"],
+            "manager_version":rec.get("manager_version") or manager_version(),
+            "status":rec.get("status") or "done",
+            "parts":rec["parts"],"uploaded_parts":rec.get("uploaded_parts",len(urls)),
+            "urls":urls,"errors":rec.get("errors") or []}
+
 def _publish_log_index(rec):
-    """Find-by-number rendezvous: parts live on anonymous litterbox (random URLs, only on
+    """Find-by-number rendezvous: parts live on anonymous hosts (random URLs, only on
     the TV + in the prefilled issue, so an unsubmitted issue leaves GitHub empty and the
     number finds nothing - log No3 ATL-584E62). Publish code+part links to a deterministic
     ntfy topic derived from number+code; assistant reads <base>/<topic>/json?poll=1 on NTFY_BASES.
-    Best-effort, links only (log itself already redacted + public by the tap)."""
+    Published twice per send (status uploading at the start, done/partial/failed at the end) and on
+    one fixed discovery topic LOG_INDEX_TOPIC. Best-effort, links only (log itself already redacted
+    + public by the tap)."""
     topic=_log_index_topic(rec["number"],rec["code"])
     rec["index_topic"]=topic
     rec["index_url"]=NTFY_BASES[0]+"/atl-webos-log-%s/json?poll=1"%rec["number"]
+    rec["discovery_topic"]=LOG_INDEX_TOPIC
     try:
-        body=json.dumps({"number":rec["number"],"code":rec["code"],"app":rec["app"],
-                         "parts":rec["parts"],"urls":rec["urls"],"issue_url":rec["issue_url"]},
-                        ensure_ascii=False)
-        if not _ntfy_publish(topic,body): raise OSError("ntfy index publish failed all bases")
+        fields=_log_index_fields(rec)
+        body=json.dumps(dict(fields,issue_url=rec["issue_url"]),ensure_ascii=False)
+        # the discovery record stays compact (no percent-encoded issue_url) and carries ts so several
+        # logs on the one topic can be told apart and sorted
+        disc=json.dumps(dict(fields,ts=int(rec.get("ts") or time.time())),ensure_ascii=False)
         # Number-only rendezvous too: Vitalii sends just «13» in chat, so Muse must
         # find the index from the number alone (log is already redacted and public
         # by his tap; links only here). Also code-only for older instructions.
-        for extra in ("atl-webos-log-%s"%rec["number"],
-                      "atl-webos-log-"+rec["code"].replace("ATL-","").lower()):
-            _ntfy_publish(extra,body)
+        ok=_ntfy_publish_all([(topic,body),
+                              ("atl-webos-log-%s"%rec["number"],body),
+                              ("atl-webos-log-"+rec["code"].replace("ATL-","").lower(),body),
+                              (LOG_INDEX_TOPIC,disc)])
+        if not ok.get(topic): raise OSError("ntfy index publish failed all bases")
         rec["indexed"]=True
+        rec["discovery_published"]=bool(ok.get(LOG_INDEX_TOPIC))
     except Exception as e:
         rec["indexed"]=False; rec["index_error"]=str(e)[:80]
     return rec
@@ -4518,34 +4593,86 @@ def log_history():
     return hist if isinstance(hist,list) else []
 
 
+def _short_log_errors(errors,limit=320):
+    """the errors as they go into the index record and the page message: short and bounded (the ntfy
+    message is capped at 4 KB, so a long error per part cannot be sent whole)."""
+    out=[]
+    for e in errors:
+        e=str(e)[:110]
+        if len(", ".join(out+[e]))>limit:
+            break
+        out.append(e)
+    if len(out)<len(errors):
+        out.append("+ ще %d"%(len(errors)-len(out)))
+    return out
+
 def send_log(appid):
-    """One tap «Надіслати лог»: complete log in litter/dpaste parts + numbered issue."""
+    """One tap «Надіслати лог»: complete log in anonymous parts (parallel, bounded time) + numbered issue.
+    The index record goes out before the upload starts (status uploading), so the number and code are
+    findable while the parts are still going or if every host fails; the final record is done, partial
+    or failed with the part links and a short error list."""
     title,text=build_send_log(appid)
     number=_next_log_number()
     code="ATL-"+secrets.token_hex(3).upper()
     text="Лог №%d\nКод логу: %s\n%s"%(number,code,text)
     chunks=_split_log_parts(text)
-    urls=[]; errors=[]
-    for i,chunk in enumerate(chunks):
-        part=("Лог №%d, код %s, частина %d/%d\n%s"%(number,code,i+1,len(chunks),chunk))
-        url,svc_or_err=_upload_log_text(part,"atl-log-%d-%s-part%02d.txt"%(number,code,i+1))
-        if url: urls.append(url)
-        else: errors.append("частина %d: %s"%(i+1,svc_or_err))
-    issue=log_issue_url(code,title,text,urls[0] if urls else None,number=number,urls=urls)
-    rec={"number":number,"code":code,"url":urls[0] if urls else None,"urls":urls,
-         "parts":len(chunks),"uploaded_parts":len(urls),"issue_url":issue,"app":title,
-         "bytes":len(text.encode("utf-8","replace")),"ts":int(time.time())}
+    rec={"number":number,"code":code,"url":None,"urls":[],"parts":len(chunks),"uploaded_parts":0,
+         "issue_url":log_issue_url(code,title,text,number=number,urls=[]),"app":title,
+         "manager_version":manager_version(),"bytes":len(text.encode("utf-8","replace")),
+         "ts":int(time.time()),"status":"uploading","errors":[]}
+    status("надсилаю лог №%d: частин %d…"%(number,len(chunks)))
+    _publish_log_index(rec)
+    urls=[None]*len(chunks); errors=[None]*len(chunks)
+    def one(i):
+        part=("Лог №%d, код %s, частина %d/%d\n%s"%(number,code,i+1,len(chunks),chunks[i]))
+        return _upload_log_text(part,"atl-log-%d-%s-part%02d.txt"%(number,code,i+1))
+    workers=max(1,min(LOG_PARALLEL,len(chunks)))
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+        futs={ex.submit(one,i):i for i in range(len(chunks))}
+        for fut in concurrent.futures.as_completed(futs):
+            i=futs[fut]
+            try: url,svc_or_err=fut.result()
+            except Exception as e: url,svc_or_err=None,str(e)[:120]
+            if url:
+                urls[i]=url
+                status("лог №%d: надіслано частину %d з %d…"%(number,i+1,len(chunks)))
+            else:
+                errors[i]="частина %d: %s"%(i+1,svc_or_err)
+    urls=[u for u in urls if u]; errors=[e for e in errors if e]
+    rec["urls"]=urls; rec["url"]=urls[0] if urls else None; rec["uploaded_parts"]=len(urls)
+    rec["issue_url"]=log_issue_url(code,title,text,urls[0] if urls else None,number=number,urls=urls)
+    rec["errors"]=_short_log_errors(errors)
+    rec["status"]=("done" if len(urls)==len(chunks) else ("partial" if urls else "failed"))
     _publish_log_index(rec)
     _save_log_history(rec)
-    if len(urls)==len(chunks):
+    if rec["status"]=="done":
         status("лог №%d надіслано: код %s, частин %d"%(number,code,len(chunks)))
         return True,json.dumps(dict(rec,msg="Лог №%d готовий повністю, частин: %d. Код: %s. "
             "Автоматично, без Submit і без входу в GitHub. Номер+код знаходять лог самі."
             %(number,len(chunks),code)),ensure_ascii=False)
-    status("лог №%d: завантажено %d/%d частин, код %s"%(number,len(urls),len(chunks),code))
+    if rec["status"]=="partial":
+        status("лог №%d: завантажено %d/%d частин, код %s"%(number,len(urls),len(chunks),code))
+    else:
+        status("лог №%d не завантажено (0/%d частин): %s, код %s"
+               %(number,len(chunks),(errors[0][:70] if errors else "сервіси не відповіли"),code))
     return True,json.dumps(dict(rec,msg="Лог №%d: завантажено %d/%d частин (%s). Код: %s — "
         "автоматично, без Submit; номер+код знаходять лог самі."
         %(number,len(urls),len(chunks),"; ".join(errors),code)),ensure_ascii=False)
+
+def _sendlog_done_line(ok,msg):
+    """the last line on the TV after «Надіслати лог»: the number and whether the parts really arrived"""
+    try: r=json.loads(msg)
+    except Exception: r=None
+    if not ok or not isinstance(r,dict) or not r.get("number"):
+        return "лог не надіслано, спробуй кнопкою на сторінці менеджера"
+    number=r["number"]; code=r.get("code") or ""; parts=int(r.get("parts") or 0)
+    up=r.get("uploaded_parts"); up=len(r.get("urls") or []) if up is None else int(up)
+    st=r.get("status") or ("done" if up==parts else "failed")
+    if st=="done" or up==parts: return "лог №%s надіслано"%number
+    first=(r.get("errors") or [""])[0]
+    if st=="failed" or not up:
+        return "лог №%s не завантажено: 0/%d частин — %s"%(number,parts,first[:60] or "сервіси не відповіли")
+    return "лог №%s: надіслано %d/%d частин, код %s"%(number,up,parts,code)
 
 def tv_sendlog_loop():
     """«Надіслати лог» button on the TV screen: nrui writes run/sendlog.req.
@@ -4558,10 +4685,7 @@ def tv_sendlog_loop():
         except OSError: continue
         status("надсилаю лог з телевізора…")
         ok,msg=work(send_log,"all")
-        number=""
-        try: number=str(json.loads(msg).get("number") or "")
-        except Exception: pass
-        status(("лог №%s надіслано"%number) if ok and number else "лог не надіслано, спробуй кнопкою на сторінці менеджера")
+        status(_sendlog_done_line(ok,msg))
 
 def _optin_path(): return os.path.join(RUN,"logsend-optin.json")
 def autolog_state():
@@ -4585,7 +4709,7 @@ def _auto_send(appid,why,sender):
     r=sender(appid); ok,msg=r if isinstance(r,tuple) else (True,""); number=""
     try: number=str(json.loads(msg).get("number") or "")
     except Exception: pass
-    if ok and number: status("лог №%s надіслано (%s)"%(number,why))
+    if ok and number: status(_sendlog_done_line(ok,msg)+" (%s)"%why)
     return 1 if ok else 0
 
 
@@ -4703,7 +4827,7 @@ def relay_exec(env):
     if cmd=="screenshot":
         data,err=tv_screen()
         if not data: return False,err
-        url,svc=_upload_log_text(base64.b64encode(data).decode(),"tv-screen.jpg.b64.txt",order=("dpaste","litterbox"))
+        url,svc=_upload_log_text(base64.b64encode(data).decode(),"tv-screen.jpg.b64.txt")
         return bool(url),json.dumps({"screenshot_b64_url":url,"bytes":len(data),"sha256":hashlib.sha256(data).hexdigest()[:16],"ts":int(time.time()),"foreground":foreground_app()},ensure_ascii=False) if url else svc
     if cmd=="install":
         cid=str(args.get("catalog") or ""); url=str(args.get("url") or "")
