@@ -1,4 +1,4 @@
-From 8061544e469e737ef7fb86b3d6f62a77e7d90244 Mon Sep 17 00:00:00 2001
+From 439d4bd092fee3d4f46d794b6e8c4026095ecaac Mon Sep 17 00:00:00 2001
 From: Sideb0t <167618847+Sideb0t@users.noreply.github.com>
 Date: Sat, 2 Jan 2027 15:40:23 +0100
 Subject: [PATCH] tv32: DexFile legacy long mCookie alias for Android 5.x
@@ -8,23 +8,24 @@ HD AlfaBox's Hollow packer runs with SDK_INT 21 and loads its protected vm.dex w
 
 Add the private long DexFile.mCookieLegacy alias. JNI GetFieldID for exactly DexFile's mCookie with signature J resolves to it, and JNI SetLongField on that field also translates the packer's old cookie {uint32 count, uint32 DexFile*[]} into a modern long[] cookie and stores it in the real Object mCookie field, so DexFile.loadClass/defineClass uses the OpenMemory dex. Other calls and apps are unchanged; Object mCookie keeps its type.
 ---
- art/runtime/jni/jni_internal.cc               | 76 ++++++++++++++++++-
+ art/runtime/jni/jni_internal.cc               | 88 ++++++++++++++++++-
  .../src/main/java/dalvik/system/DexFile.java  |  4 +
- 2 files changed, 79 insertions(+), 1 deletion(-)
+ 2 files changed, 91 insertions(+), 1 deletion(-)
 
 diff --git a/art/runtime/jni/jni_internal.cc b/art/runtime/jni/jni_internal.cc
-index 0a82aac9..d171b2c2 100644
+index 0a82aac9..07e928f7 100644
 --- a/art/runtime/jni/jni_internal.cc
 +++ b/art/runtime/jni/jni_internal.cc
-@@ -17,6 +17,7 @@
+@@ -17,6 +17,8 @@
  #include "jni_internal.h"
  
  #include <cstdarg>
++#include <cstdint>
 +#include <cstring>
  #include <log/log.h>
  #include <memory>
  #include <mutex>
-@@ -51,6 +52,7 @@
+@@ -51,6 +53,7 @@
  #include "java_vm_ext.h"
  #include "jni_env_ext.h"
  #include "jvalue-inl.h"
@@ -32,7 +33,7 @@ index 0a82aac9..d171b2c2 100644
  #include "mirror/class-alloc-inl.h"
  #include "mirror/class-inl.h"
  #include "mirror/class_loader.h"
-@@ -637,6 +639,57 @@ static jfieldID FindFieldID(const ScopedObjectAccess& soa, jclass jni_class, con
+@@ -637,6 +640,68 @@ static jfieldID FindFieldID(const ScopedObjectAccess& soa, jclass jni_class, con
    return jni::EncodeArtField(field);
  }
  
@@ -62,14 +63,25 @@ index 0a82aac9..d171b2c2 100644
 +  }
 +  // The packer's cookie: a 32-bit dex file count followed by one 32-bit DexFile* per dex file
 +  // (the Hollow packer always writes count = 1). Not this layout: leave the real cookie alone.
-+  uintptr_t address = static_cast<uintptr_t>(value);
-+  if (address < 4096 || (address & 3) != 0) {
++  // Guard the 64-bit JNI value before narrowing to a 32-bit pointer on armel.
++  uint64_t uvalue = static_cast<uint64_t>(value);
++  if (uvalue > 0xFFFFFFFFULL || uvalue < 4096 || (uvalue & 3) != 0) {
 +    return;
 +  }
++  uintptr_t address = static_cast<uintptr_t>(uvalue);
 +  const uint32_t* raw = reinterpret_cast<const uint32_t*>(address);
 +  uint32_t count = raw[0];
 +  if (count == 0 || count > 16) {
 +    return;
++  }
++  // Read and validate the dex pointers before allocating the LongArray (fail-closed: leave
++  // the real Object mCookie untouched if any entry is not a plausible aligned pointer).
++  uint32_t dex_ptrs[16];
++  for (uint32_t i = 0; i < count; ++i) {
++    dex_ptrs[i] = raw[1 + i];
++    if (dex_ptrs[i] < 4096 || (dex_ptrs[i] & 3) != 0) {
++      return;
++    }
 +  }
 +  Thread* self = soa.Self();
 +  StackHandleScope<1> hs(self);
@@ -82,7 +94,7 @@ index 0a82aac9..d171b2c2 100644
 +  }
 +  cookie_array->Set(0, 0);  // [0] = oat file (none: the dex comes from OpenMemory)
 +  for (uint32_t i = 0; i < count; ++i) {
-+    cookie_array->Set(static_cast<int32_t>(1 + i), static_cast<int64_t>(raw[1 + i]));
++    cookie_array->Set(static_cast<int32_t>(1 + i), static_cast<int64_t>(dex_ptrs[i]));
 +  }
 +  cookie->SetObject<false>(h_obj.Get(), cookie_array);
 +}
@@ -90,7 +102,7 @@ index 0a82aac9..d171b2c2 100644
  static void ThrowAIOOBE(ScopedObjectAccess& soa,
                          ObjPtr<mirror::Array> array,
                          jsize start,
-@@ -1644,6 +1697,20 @@ class JNI {
+@@ -1644,6 +1709,20 @@ class JNI {
      CHECK_NON_NULL_ARGUMENT(name);
      CHECK_NON_NULL_ARGUMENT(sig);
      ScopedObjectAccess soa(env);
@@ -111,7 +123,7 @@ index 0a82aac9..d171b2c2 100644
      jfieldID ret = FindFieldID(soa, java_class, name, sig, false);
      if(!ret) {
        fprintf(stderr, "STRAWTOGRASP: GetFieldID(%p, %s, %s) returning NULL\n", java_class, name, sig);
-@@ -1825,7 +1892,14 @@ class JNI {
+@@ -1825,7 +1904,14 @@ class JNI {
    }
  
    static void SetLongField(JNIEnv* env, jobject obj, jfieldID fid, jlong v) {
